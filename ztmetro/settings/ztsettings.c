@@ -2079,6 +2079,10 @@ static struct {
 static FILE *bt_pipe;
 static char bt_buf[8192];
 static size_t bt_len;
+/* What a tap asked for: it waits for the query under way (a search is cut
+ * short for it), and the device it is about, until the answer is in. */
+static char bt_next[700], bt_target[18];
+static bool bt_acting;
 
 static void bt_parse(char *text) {
 	bool devices = false;
@@ -2116,6 +2120,8 @@ static void bt_parse(char *text) {
 	}
 }
 
+static void bt_refresh(const char *first);
+
 static void bt_ready(int fd, void *data) {
 	ssize_t n = read(fd, bt_buf + bt_len, sizeof(bt_buf) - 1 - bt_len);
 	if (n > 0) {
@@ -2129,6 +2135,22 @@ static void bt_ready(int fd, void *data) {
 	bt_parse(bt_buf);
 	bt.loading = false;
 	zmc_busy(false);
+	if (bt_next[0]) {
+		char next[sizeof(bt_next)];
+		snprintf(next, sizeof(next), "%s", bt_next);
+		bt_next[0] = 0;
+		bt_acting = true;
+		bt_refresh(next);
+	} else if (bt_acting) {
+		bt_acting = false;
+		bt.status[0] = 0;
+		for (int i = 0; bt_target[0] && i < bt.n; i++) {
+			if (strcmp(bt.dev[i].mac, bt_target) == 0 && !bt.dev[i].connected) {
+				snprintf(bt.status, sizeof(bt.status), "Couldn't connect to %.60s. Is it on and nearby?",
+					bt.dev[i].name);
+			}
+		}
+	}
 	zmc_redraw();
 }
 
@@ -2145,6 +2167,20 @@ static void bt_refresh(const char *first) {
 	if (zmc.page == PAGE_BLUETOOTH) {
 		zmc_busy(true);	/* (the hub's line fills in by itself) */
 	}
+}
+
+/* What the user asked for; `target` is to be connected afterwards, or NULL. */
+static void bt_act(const char *command, const char *target) {
+	snprintf(bt_target, sizeof(bt_target), "%s", target ? target : "");
+	if (bt_pipe) {
+		snprintf(bt_next, sizeof(bt_next), "%s", command);
+		if (system("pkill -f '^bluetoothctl --timeout [0-9]+ scan on' &") != 0) {
+			/* (it ends by itself in some seconds) */
+		}
+		return;
+	}
+	bt_acting = true;
+	bt_refresh(command);
 }
 
 /* A MAC address, as bluetoothctl prints it, is safe in a command: checked. */
@@ -3623,7 +3659,8 @@ static void activate(int action, int arg) {
 	case ACT_BT_FORGET: {
 		if (arg < 0 || arg >= bt.n || !bt_mac_ok(bt.dev[arg].mac)) break;
 		struct bt_device *d = &bt.dev[arg];
-		char cmd[400];
+		char cmd[640];
+		const char *target = NULL;
 		if (action == ACT_BT_FORGET) {
 			snprintf(cmd, sizeof(cmd), "bluetoothctl remove %s >/dev/null 2>&1", d->mac);
 			snprintf(bt.status, sizeof(bt.status), "forgot %.60s", d->name);
@@ -3631,16 +3668,20 @@ static void activate(int action, int arg) {
 			snprintf(cmd, sizeof(cmd), "bluetoothctl disconnect %s >/dev/null 2>&1", d->mac);
 			snprintf(bt.status, sizeof(bt.status), "disconnecting %.60s…", d->name);
 		} else if (d->paired) {
-			snprintf(cmd, sizeof(cmd), "bluetoothctl connect %s >/dev/null 2>&1", d->mac);
+			snprintf(cmd, sizeof(cmd), "timeout 20 bluetoothctl connect %s >/dev/null 2>&1", d->mac);
+			target = d->mac;
 			snprintf(bt.status, sizeof(bt.status), "connecting to %.60s…", d->name);
 		} else {
-			/* headsets pair with "just works": no code to compare */
-			snprintf(cmd, sizeof(cmd), "bluetoothctl --agent NoInputNoOutput pair %s >/dev/null 2>&1 && "
-				"bluetoothctl trust %s >/dev/null 2>&1 && bluetoothctl connect %s >/dev/null 2>&1",
+			/* headsets pair with "just works": no code to compare. Not
+			 * pairable, the keys would not be kept for the next time. */
+			snprintf(cmd, sizeof(cmd), "bluetoothctl pairable on >/dev/null 2>&1; "
+				"timeout 30 bluetoothctl --agent NoInputNoOutput pair %s >/dev/null 2>&1; "
+				"bluetoothctl trust %s >/dev/null 2>&1; timeout 20 bluetoothctl connect %s >/dev/null 2>&1",
 				d->mac, d->mac, d->mac);
+			target = d->mac;
 			snprintf(bt.status, sizeof(bt.status), "pairing with %.60s…", d->name);
 		}
-		bt_refresh(cmd);
+		bt_act(cmd, target);
 		zmc_redraw();
 		break;
 	}
