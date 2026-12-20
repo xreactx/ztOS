@@ -392,7 +392,8 @@ bool lc_open(bool front) {
 	/* the kernel's angle is counter-clockwise */
 	s.rotation = (360 - s.camera->properties().get(properties::Rotation).value_or(0)) % 360;
 	s.camera->requestCompleted.connect(completed);
-	s.lens = lens_open(s.name);
+	/* (a front camera's is fixed: the lens on its bus is the rear one's) */
+	s.lens = front ? -1 : lens_open(s.name);
 	s.hold = false;
 	s.af = s.lens >= 0 ? Source::AF_WAIT : Source::AF_OFF;
 	s.wait = 15;		/* the exposure first */
