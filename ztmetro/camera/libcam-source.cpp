@@ -461,7 +461,8 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 	}
 	stream_stop();
 	uint8_t *out = nullptr;
-	if (stream_start(FULL, StreamRole::StillCapture)) {
+	/* (a quarter of the pixels of a Quad Bayer sensor: more would be made up) */
+	if (stream_start(s.name == "imx371" ? Size(2320, 1740) : FULL, StreamRole::StillCapture)) {
 		/* the exposure finds itself again: until it stays, or two seconds */
 		std::unique_lock<std::mutex> g(s.lock);
 		auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
