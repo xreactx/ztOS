@@ -2070,12 +2070,14 @@ static struct {
 	char status[120];
 } bt;
 
-/* "yes|no", then "@devices" and one "MAC|name|paired|connected|icon" each */
+/* "yes|no", then "@devices" and one "MAC|name|paired|connected|icon" each.
+ * (From the start of the line: a device with both radios also has
+ * "BREDR.Connected" and the like, and two answers would break its line.) */
 #define BT_QUERY "p=$(bluetoothctl show 2>/dev/null | sed -n 's/.*Powered: //p'); echo \"${p:-no}\"; " \
 	"echo @devices; bluetoothctl devices 2>/dev/null | while read -r _ mac name; do " \
 	"i=$(bluetoothctl info \"$mac\" 2>/dev/null); " \
-	"echo \"$mac|$name|$(echo \"$i\" | sed -n 's/.*Paired: //p')|$(echo \"$i\" | sed -n 's/.*Connected: //p')|" \
-	"$(echo \"$i\" | sed -n 's/.*Icon: //p')\"; done"
+	"echo \"$mac|$name|$(echo \"$i\" | sed -n 's/^[[:space:]]*Paired: //p')|$(echo \"$i\" | sed -n 's/^[[:space:]]*Connected: //p')|" \
+	"$(echo \"$i\" | sed -n 's/^[[:space:]]*Icon: //p')\"; done"
 static FILE *bt_pipe;
 static char bt_buf[8192];
 static size_t bt_len;
