@@ -39,6 +39,8 @@ enum action {
 	ACT_GO,			/* commit the typed URL */
 	ACT_MENU_PICK,		/* arg: which menu item */
 	ACT_MENU_CANCEL,
+	ACT_LOCATION,		/* the page wants the location; arg 0: share it */
+	ACT_LOCATION_CANCEL,
 	ACT_EDIT_PICK,		/* the address bar's hold menu; arg: which item */
 	ACT_SUGGEST,		/* a suggestion under the address bar; arg: which row */
 	ACT_HIST_SEARCH,	/* the history page's search box */
@@ -55,6 +57,7 @@ static const char *const MENU_ITEMS[] = { "tabs", "new inprivate tab", "add/remo
 #define MENU_FAV_TOGGLE	2	/* "add favourite" (or "remove favourite") */
 static const char *const EDIT_ITEMS[] = { "copy", "paste", "select all" };
 #define EDIT_N 3
+static const char *const LOCATION_ITEMS[] = { "share my location", "don't share" };
 
 #define MAX_TABS	12
 #define BAR_H		56	/* the bottom address bar */
@@ -751,6 +754,11 @@ static void on_playing(void *user, bool playing) {
 	t->playing = playing;
 	live_write();
 }
+static void on_location(void *user) {
+	if (user == tab()) {
+		zmc_redraw();	/* draw_web asks */
+	}
+}
 static void on_secure(void *user, bool ok) {
 	struct tab *t = user;
 	t->secure = ok;
@@ -790,6 +798,7 @@ static void on_ime(void *user, bool active, int caret_bottom) {
 static const struct wv_delegate DELEGATE_PROTO = {
 	.title = on_title, .uri = on_uri, .progress = on_progress,
 	.load = on_load, .secure = on_secure, .ime = on_ime, .playing = on_playing, .download = on_download,
+	.location = on_location,
 };
 
 /* ---- tabs ---------------------------------------------------------------- */
@@ -1016,6 +1025,15 @@ static double draw_web(cairo_t *cr, int page) {
 	}
 	if (B.edit_menu) {
 		zmc_menu(cr, by - EDIT_N * 52 - 8, EDIT_ITEMS, EDIT_N, ACT_EDIT_PICK, ACT_EDIT_CANCEL);
+	}
+	char host[256];
+	if (!B.editing && !B.menu_open && !B.edit_menu && webview_location_asked(t->view, host, sizeof(host))) {
+		zmc_menu(cr, by - 2 * 52 - 8, LOCATION_ITEMS, 2, ACT_LOCATION, ACT_LOCATION_CANCEL);
+		/* (after the menu, which dims what is there) */
+		char ask[300];
+		snprintf(ask, sizeof(ask), "%s wants to know where you are.", host);
+		zmc_fg(cr);
+		zmc_text(cr, ask, FONT_SEMILIGHT, 24, ZMC_MARGIN, 60, zmc.width - 2 * ZMC_MARGIN);
 	}
 	return zmc.height;
 }
@@ -1322,6 +1340,11 @@ static void menu_pick(int which) {
 
 static void activate(int action, int arg) {
 	switch (action) {
+	case ACT_LOCATION:
+	case ACT_LOCATION_CANCEL:
+		webview_location_answer(tab()->view, action == ACT_LOCATION && arg == 0);
+		zmc_redraw();
+		break;
 	case ACT_HIST_SEARCH:
 		B.hist_typing = true; zmc_keyboard(true); zmc_osk_box(150); zmc_redraw(); break;
 	case ACT_ADDRESS:
@@ -1418,6 +1441,12 @@ static void activate(int action, int arg) {
 }
 
 static bool back(void) {
+	if (zmc.page == P_WEB && !B.menu_open && !B.edit_menu && !B.editing &&
+			webview_location_asked(tab()->view, NULL, 0)) {
+		webview_location_answer(tab()->view, false);
+		zmc_redraw();
+		return true;
+	}
 	if (B.edit_menu || B.menu_open) {
 		B.edit_menu = B.menu_open = false;
 		zmc_redraw();
@@ -1494,7 +1523,8 @@ static void text(const char *typed) {
 
 /* draw the current page's pixels over the content area, every frame at rest */
 static void overlay(int page) {
-	if (page != P_WEB || B.editing || B.menu_open || B.edit_menu || B.n_tabs == 0 || !tab()->view) {
+	if (page != P_WEB || B.editing || B.menu_open || B.edit_menu || B.n_tabs == 0 || !tab()->view ||
+			webview_location_asked(tab()->view, NULL, 0)) {
 		/* WebKit's frames go straight to the shell, on a subsurface over
 		 * this window: not drawing the page is not enough, it has to go
 		 * under (or it stays over the address being typed, the menu) */
@@ -1529,7 +1559,8 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	int cx, cy, cw, ch;
 	content_box(&cx, &cy, &cw, &ch);
 	if (phase == 0) {
-		if (zmc.page != P_WEB || B.editing || B.menu_open || B.edit_menu || B.n_tabs == 0 || !tab()->view || B.menu_open || B.edit_menu ||
+		if (zmc.page != P_WEB || B.editing || B.menu_open || B.edit_menu || B.n_tabs == 0 || !tab()->view ||
+				webview_location_asked(tab()->view, NULL, 0) ||
 				y >= cy + ch) {
 			return false;
 		}

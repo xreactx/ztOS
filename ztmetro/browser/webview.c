@@ -60,6 +60,7 @@ struct webview {
 	WPEBuffer *pending;	/* rendered by WebKit, not yet in one of our frames */
 	WPEBuffer *on_screen;	/* in our last frame: WebKit must not draw into it */
 	void *im;		/* ZtIm: the page's text fields */
+	WebKitPermissionRequest *asks;	/* the page wants the location: not answered yet */
 	bool logged;
 	unsigned refs;
 	double doc_y, doc_max;	/* the page's scroll position and range, as its script reports them */
@@ -1362,8 +1363,9 @@ static void tune(WebKitSettings *s) {
 	if (getenv("ZTB_USER_AGENT")) webkit_settings_set_user_agent(s, getenv("ZTB_USER_AGENT"));
 }
 
-/* ---- geolocation (app mode only) -------------------------------------------
- * Only when ZTB_GEOLOCATION is set (zrn-uber): pages get the phone's GNSS.
+/* ---- geolocation ----------------------------------------------------------
+ * A page gets the phone's GNSS once the user has said so (an app with
+ * ZTB_GEOLOCATION set, as zrn-uber, has the answer already).
  * While WebKit wants positions, NMEA is read from ztos-gnss-gate on
  * 127.0.0.1:10110; the gate powers the GNSS only while a reader is connected,
  * so the GPS is on only while the page watches the location. */
@@ -1446,13 +1448,51 @@ static gboolean geo_start(WebKitGeolocationManager *m, gpointer data) {
 }
 
 static gboolean permission_request(WebKitWebView *web, WebKitPermissionRequest *req, gpointer data) {
-	(void)web; (void)data;
+	(void)web;
+	struct webview *wv = data;
 	if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(req)) {
-		if (getenv("ZTB_GEOLOCATION")) webkit_permission_request_allow(req);
-		else webkit_permission_request_deny(req);
+		if (getenv("ZTB_GEOLOCATION")) {
+			webkit_permission_request_allow(req);
+		} else if (!wv->d.location) {
+			webkit_permission_request_deny(req);
+		} else {
+			webview_location_answer(wv, false);	/* one at a time */
+			wv->asks = g_object_ref(req);
+			wv->d.location(wv->d.user);
+		}
 		return TRUE;
 	}
 	return FALSE;
+}
+
+bool webview_location_asked(struct webview *wv, char *host, size_t size) {
+	if (!wv || !wv->asks) return false;
+	if (host) {
+		const char *uri = webkit_web_view_get_uri(wv->web);
+		GUri *u = uri ? g_uri_parse(uri, G_URI_FLAGS_NONE, NULL) : NULL;
+		const char *name = u ? g_uri_get_host(u) : NULL;
+		g_snprintf(host, size, "%s", name && *name ? name : "this page");
+		if (u) g_uri_unref(u);
+	}
+	return true;
+}
+
+void webview_location_answer(struct webview *wv, bool share) {
+	if (!wv || !wv->asks) return;
+	WebKitPermissionRequest *req = wv->asks;
+	wv->asks = NULL;
+	if (share) webkit_permission_request_allow(req);
+	else webkit_permission_request_deny(req);
+	g_object_unref(req);
+}
+
+/* another page: what the old one asked is void */
+static void location_page_left(WebKitWebView *web, WebKitLoadEvent event, gpointer data) {
+	(void)web;
+	struct webview *wv = data;
+	if (event != WEBKIT_LOAD_COMMITTED || !wv->asks) return;
+	webview_location_answer(wv, false);
+	if (wv->d.location) wv->d.location(wv->d.user);
 }
 
 /* ---- the interface -------------------------------------------------------- */
@@ -1583,11 +1623,9 @@ struct webview *webview_create(struct wl_display *display, struct wl_compositor 
 			"memory-pressure-settings", pressure, NULL);
 		webkit_memory_pressure_settings_free(pressure);
 		webkit_web_context_set_cache_model(browser_context, WEBKIT_CACHE_MODEL_WEB_BROWSER);
-		if (getenv("ZTB_GEOLOCATION")) {
-			WebKitGeolocationManager *gm = webkit_web_context_get_geolocation_manager(browser_context);
-			g_signal_connect(gm, "start", G_CALLBACK(geo_start), NULL);
-			g_signal_connect(gm, "stop", G_CALLBACK(geo_stop), NULL);
-		}
+		WebKitGeolocationManager *gm = webkit_web_context_get_geolocation_manager(browser_context);
+		g_signal_connect(gm, "start", G_CALLBACK(geo_start), NULL);
+		g_signal_connect(gm, "stop", G_CALLBACK(geo_stop), NULL);
 	}
 	WebKitWebContext *context = g_object_ref(browser_context);
 	WebKitSettings *settings = webkit_settings_new();
@@ -1612,6 +1650,7 @@ struct webview *webview_create(struct wl_display *display, struct wl_compositor 
 	g_object_set_data(G_OBJECT(wv->web), "superscan-view", wv);
 	g_signal_connect(wv->web, "decide-policy", G_CALLBACK(decide_policy), wv);
 	g_signal_connect(wv->web, "permission-request", G_CALLBACK(permission_request), wv);
+	g_signal_connect(wv->web, "load-changed", G_CALLBACK(location_page_left), wv);
 	wv->view = webkit_web_view_get_wpe_view(wv->web);
 	if (wv->view) {
 		if (G_TYPE_CHECK_INSTANCE_TYPE(wv->view, zt_view_get_type())) {
@@ -1977,6 +2016,7 @@ void webview_pump(void) {
 
 void webview_destroy(struct webview *wv) {
 	if (!wv) return;
+	webview_location_answer(wv, false);
 	webview_pause(wv, true);
 	direct_destroy(wv);
 	struct webview **link = &views;

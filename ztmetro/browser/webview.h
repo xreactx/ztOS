@@ -29,6 +29,9 @@ struct wv_delegate {
 	void (*ime)(void *user, bool active, int caret_bottom);
 	/* the page started or stopped playing sound */
 	void (*playing)(void *user, bool playing);
+	/* the page asks for the phone's location, or no longer does: see
+	 * webview_location_asked */
+	void (*location)(void *user);
 	void (*download)(void *user, const char *name, const char *path, unsigned long long received,
 		unsigned long long total, int state, const char *error);
 	void *user;
@@ -53,6 +56,11 @@ void webview_show(struct webview *wv, bool on);
  * rendering, hands its picture of the page back (the GPU's copy too), and
  * keeps only what is needed to come back where it was. */
 void webview_pause(struct webview *wv, bool hidden);
+
+/* Does the page wait for an answer to "may I have the location?" (the site's
+ * name goes into `host`)? It holds for that page only, until it is left. */
+bool webview_location_asked(struct webview *wv, char *host, size_t size);
+void webview_location_answer(struct webview *wv, bool share);
 
 void webview_load(struct webview *wv, const char *url);
 void webview_reload(struct webview *wv, bool bypass_cache);
