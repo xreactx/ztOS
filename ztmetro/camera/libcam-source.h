@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* The cameras libcamera knows, as DMA-BUFs for the GPU: what ztcamera.c sees of
+ * libcam-source.cpp. */
+#ifndef LIBCAM_SOURCE_H
+#define LIBCAM_SOURCE_H
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool lc_present(void);			/* any camera at all */
+bool lc_open(bool front);		/* the viewfinder started */
+void lc_close(void);
+const char *lc_name(void);		/* the sensor's */
+#define LC_BUFS 6
+struct lc_frame {
+	int index;			/* 0 .. LC_BUFS - 1: the same memory every time */
+	int fd, w, h, stride;		/* as the sensor lies */
+	uint32_t fourcc;
+	int turn;			/* clockwise, to bring it upright */
+	bool mirror;			/* left for right, once upright */
+};
+/* The newest frame, the caller's until two later ones are given; NULL: none since. */
+const struct lc_frame *lc_next(void);
+void lc_focus(void);			/* look for the focus again */
+/* A photo at the sensor's full size, upright BGRA, malloc'ed. Every lc_frame
+ * given before is gone afterwards. */
+uint8_t *lc_photo(int *w, int *h, int *stride);
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -43,6 +43,19 @@
 
 #include "zrnmetrocore.h"
 #include "zrnmetrogpu.h"
+#ifdef HAVE_LIBCAMERA
+#include "libcam-source.h"
+#else	/* built without it: there is none */
+static bool lc_present(void) { return false; }
+static bool lc_open(bool front) { (void)front; return false; }
+static void lc_close(void) {}
+static const char *lc_name(void) { return ""; }
+#define LC_BUFS 1
+struct lc_frame { int index, fd, w, h, stride; uint32_t fourcc; int turn; bool mirror; };
+static const struct lc_frame *lc_next(void) { return NULL; }
+static void lc_focus(void) {}
+static uint8_t *lc_photo(int *w, int *h, int *stride) { (void)w; (void)h; (void)stride; return NULL; }
+#endif
 
 #define FRAME_W		640
 #define FRAME_H		480
@@ -56,7 +69,7 @@
 #define N_CONTROLS	5
 #define ROLL_DIR	"ztCamera"	/* ~/Pictures/ztCamera, where captures go */
 
-enum source_kind { SRC_SCENE, SRC_REPLAY, SRC_V4L2, SRC_RAW };
+enum source_kind { SRC_SCENE, SRC_REPLAY, SRC_V4L2, SRC_RAW, SRC_LIBCAM };
 enum mode { MODE_PHOTO, MODE_VIDEO };
 enum hit { HIT_NONE, HIT_BACK, HIT_MORE, HIT_CONTROL, HIT_SHUTTER, HIT_VIDEO,
 	HIT_FACING, HIT_LENSES, HIT_THUMB, HIT_DIAL, HIT_MENU, HIT_VIEW };
@@ -253,8 +266,55 @@ static void frame_alloc(int w, int h) {
 	src.rev++;
 }
 
+/* libcamera's frames, drawn from where they lie */
+static const struct lc_frame *lc_now;
+static void *lc_images[LC_BUFS];
+
+static void lc_forget(void) {
+	for (int i = 0; i < LC_BUFS; i++) {
+		if (lc_images[i]) {
+			zmg_dmabuf_free(lc_images[i]);
+			lc_images[i] = NULL;
+		}
+	}
+	lc_now = NULL;
+}
+
+static void lc_draw(void) {
+	const struct lc_frame *f = lc_now;
+	if (!f) {
+		return;
+	}
+	if (!lc_images[f->index]) {
+		uint32_t offset = 0, stride = f->stride;
+		lc_images[f->index] = zmg_dmabuf_import(f->w, f->h, f->fourcc, 0, 1, &f->fd, &offset, &stride);
+		if (!lc_images[f->index]) {
+			note("the GPU cannot read the camera's frames");
+			return;
+		}
+	}
+	bool side = f->turn % 180 != 0;
+	double w = side ? f->h : f->w, h = side ? f->w : f->h;
+	double k = fmax(zmc.width / w, zmc.height / h) / 2;
+	double l = zmc.width / 2 - w * k, r = zmc.width / 2 + w * k, t = zmc.height / 2 - h * k, b = zmc.height / 2 + h * k;
+	if (f->mirror) {
+		double x = l;
+		l = r;
+		r = x;
+	}
+	/* round the screen from its top left, and where the frame's corners come */
+	const struct zmg_vertex at[4] = { { l, t, 0 }, { r, t, 0 }, { r, b, 0 }, { l, b, 0 } };
+	int q = f->turn / 90;
+	zmg_dmabuf_draw(lc_images[f->index], (const struct zmg_vertex[4]){ at[q % 4], at[(q + 1) % 4],
+		at[(q + 3) % 4], at[(q + 2) % 4] }, 1);
+}
+
 static void source_stop(void) {
 	raw_close();
+	if (src.kind == SRC_LIBCAM) {
+		lc_forget();
+		lc_close();
+	}
 	if (src.fd >= 0) {
 		zmc_watch_fd(src.fd, NULL, NULL);
 		if (src.nbuf) {
@@ -377,6 +437,17 @@ static void v4l2_ready(int fd, void *data);
 static void source_start(enum source_kind want) {
 	source_stop();
 	switch (want) {
+	case SRC_LIBCAM:
+		if (lc_open(ui.front)) {
+			src.kind = SRC_LIBCAM;
+			snprintf(src.name, sizeof(src.name), "%s %s", ui.front ? "front" : "rear", lc_name());
+			break;
+		}
+		note("the %s camera did not start", ui.front ? "front" : "rear");
+		src.kind = SRC_SCENE;
+		snprintf(src.name, sizeof(src.name), "test scene 640x480");
+		frame_alloc(FRAME_W, FRAME_H);
+		break;
 	case SRC_RAW:
 		if (raw_open(raw.cam)) {
 			src.kind = SRC_RAW;
@@ -690,7 +761,7 @@ static void *save_thread(void *unused) {
 
 static void capture_photo(void) {
 	cairo_surface_t *shot = NULL;
-	if (cairo_surface_status(src.frame) != CAIRO_STATUS_SUCCESS) {
+	if (src.kind != SRC_LIBCAM && cairo_surface_status(src.frame) != CAIRO_STATUS_SUCCESS) {
 		return;
 	}
 	if (src.kind == SRC_RAW) {
@@ -701,6 +772,22 @@ static void capture_photo(void) {
 		note("taking a photo");
 		shot = raw_capture();
 		if (!shot) {
+			note("could not take a photo");
+			return;
+		}
+	} else if (src.kind == SRC_LIBCAM) {
+		static const cairo_user_data_key_t pixels;
+		int w, h, stride;
+		lc_forget();
+		uint8_t *px = lc_photo(&w, &h, &stride);
+		if (!px) {
+			note("could not take a photo");
+			return;
+		}
+		shot = cairo_image_surface_create_for_data(px, CAIRO_FORMAT_ARGB32, w, h, stride);
+		if (cairo_surface_set_user_data(shot, &pixels, px, free) != CAIRO_STATUS_SUCCESS) {
+			cairo_surface_destroy(shot);
+			free(px);
 			note("could not take a photo");
 			return;
 		}
@@ -767,6 +854,10 @@ static void save_finish(void) {
 }
 
 static void record_start(void) {
+	if (src.kind == SRC_LIBCAM) {
+		note("no video from this camera yet");
+		return;
+	}
 	time_t now = time(NULL);
 	struct tm tm;
 	localtime_r(&now, &tm);
@@ -1396,6 +1487,8 @@ static void overlay(int page) {
 	/* the viewfinder: the frame's middle, filling the screen */
 	if (src.kind == SRC_RAW) {
 		raw_draw();
+	} else if (src.kind == SRC_LIBCAM) {
+		lc_draw();
 	} else if (src.frame) {
 		int fw = cairo_image_surface_get_width(src.frame), fh = cairo_image_surface_get_height(src.frame);
 		double k = fmax((double)zmc.width / fw, (double)zmc.height / fh);
@@ -1493,6 +1586,10 @@ static enum hit hit_at(double x, double y) {
 }
 
 static void source_cycle(void) {
+	if (src.kind == SRC_LIBCAM) {
+		note("the camera is the only source here");
+		return;
+	}
 	if (ui.recording) {
 		note("stop recording before changing source");
 		return;
@@ -1543,6 +1640,15 @@ static void facing_toggle(void) {
 		ui.front = raw.cam == RAW_FRONT;
 		ir_parked = raw.cam == RAW_IR;
 		source_start(SRC_RAW);
+		return;
+	}
+	if (src.kind == SRC_LIBCAM) {
+		if (ui.recording) {
+			note("stop recording before changing camera");
+			return;
+		}
+		ui.front = !ui.front;
+		source_start(SRC_LIBCAM);
 		return;
 	}
 	if (src.kind != SRC_SCENE) {
@@ -1741,6 +1847,8 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		if (!off) {
 			if (src.kind == SRC_RAW) {
 				aperture_toggle();
+			} else if (src.kind == SRC_LIBCAM) {
+				note("this camera has one lens");
 			} else {
 				source_cycle();
 			}
@@ -1781,6 +1889,9 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		} else if (ui.timer_left > 0) {
 			ui.timer_left = -1;	/* a tap cancels the self-timer */
 			chrome_redraw_mark();
+			} else if (src.kind == SRC_LIBCAM && !ui.reviewing && !moved) {
+			lc_focus();
+			zmc_haptic("tick");
 		}
 		break;
 	default:
@@ -1840,6 +1951,12 @@ static void tick(void) {
 				note("camera: %s", why);
 				source_start(SRC_SCENE);
 			} else if (raw.seq != was) {
+				frame_arrived();
+			}
+		} else if (src.kind == SRC_LIBCAM) {
+			const struct lc_frame *f = lc_next();
+			if (f) {
+				lc_now = f;
 				frame_arrived();
 			}
 		} else if (src.kind == SRC_SCENE) {
@@ -1906,7 +2023,7 @@ static void arrived(int page) {
 	roll_scan();
 	thumb_load();
 	source_start(device_path ? SRC_V4L2 : replay_path ? SRC_REPLAY :
-		access(RAW_DEV, F_OK) == 0 ? SRC_RAW : SRC_SCENE);
+		access(RAW_DEV, F_OK) == 0 ? SRC_RAW : lc_present() ? SRC_LIBCAM : SRC_SCENE);
 	if (src.kind == SRC_SCENE) {
 		snprintf(src.name, sizeof(src.name), "test scene 640x480");
 	}
@@ -2015,7 +2132,8 @@ int main(int argc, char **argv) {
 		if (dial_arg < -1 || dial_arg >= N_CONTROLS) return 2;
 		return render_png(out_png, dial_arg);
 	}
-	if (!device_path && !replay_path && access("/dev/video0", R_OK | W_OK) == 0) {
+	/* (libcamera first: /dev/video0 may be a raw output it looks after) */
+	if (!device_path && !replay_path && !lc_present() && access("/dev/video0", R_OK | W_OK) == 0) {
 		device_path = "/dev/video0";
 	}
 	int status = zmc_run(&camera, 0);

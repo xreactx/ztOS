@@ -72,8 +72,13 @@ APP_LIBS = $(DM_WRAP_LDFLAGS) $(shell pkg-config --libs $(APP_PKGS)) $(IAL_LIBS)
 
 # ztCamera: the camera, in the Lumia Camera look (see camera/CAMERA-DRIVERS.md
 # for why its viewfinder runs against a source that is not a sensor)
-camera/ztcamera: camera/ztcamera.c $(CORE_DEPS)
-	$(APP_BUILD) -o $@ camera/ztcamera.c $(CORE) $(APP_LIBS)
+# Real cameras come by way of libcamera where this system has it.
+LIBCAM := $(shell pkg-config --exists libcamera 2>/dev/null && echo camera/libcam-source.o)
+LIBCAM_LIBS = $(shell pkg-config --libs libcamera) -Wl,-rpath,/usr/local/lib -lstdc++
+camera/libcam-source.o: camera/libcam-source.cpp camera/libcam-source.h
+	$(CXX) -std=c++20 $(CFLAGS) -Wall -Icamera $(shell pkg-config --cflags libcamera) -c -o $@ camera/libcam-source.cpp
+camera/ztcamera: camera/ztcamera.c camera/raw-source.h $(LIBCAM) $(CORE_DEPS)
+	$(APP_BUILD) $(if $(LIBCAM),-DHAVE_LIBCAMERA) -o $@ camera/ztcamera.c $(CORE) $(LIBCAM) $(APP_LIBS) $(if $(LIBCAM),$(LIBCAM_LIBS))
 
 # the passcode daemon (root) and its tool; Settings and the shell speak to it
 # through passcoded/passcode-proto.h
