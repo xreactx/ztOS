@@ -229,8 +229,8 @@ static int nav_h = NAV_BAR_H;
 #define FOV_DEG		34	/* vertical field of view of the one projection */
 /* the press, as everywhere (ZMC_TILT_* in core/zrnmetrocore.h) */
 #define TILT_DEG	14	/* how far a pressed tile leans toward the finger */
-#define TORCH_PATH	"/sys/class/leds/white:torch/brightness"	/* leds/zrn-flash.ko */
-#define TORCH_LEVEL	9	/* of 15: the top of Samsung's torch table */
+#define TORCH_S9	"/sys/class/leds/white:torch/brightness"	/* leds/zrn-flash.ko */
+#define TORCH_S9_LEVEL	9	/* of 15: the top of Samsung's torch table */
 #define TILT_IN_MS	70
 #define TILT_OUT_MS	200	/* back up on Log(10) (Windows Phone's TiltUp) */
 #define MAGNET_RANGE	188.0	/* points: WP's 250 px threshold on its 480-px-wide screen */
@@ -4053,6 +4053,74 @@ static void draw_icon(cairo_t *cr, const char *name, double cx, double cy, doubl
 	draw_icon_vector(cr, name, cx, cy, s);
 }
 
+
+/* ---- torch ---------------------------------------------------------------- */
+
+/* The rear light as a torch: the Galaxy S9's white:torch (leds/zrn-flash.ko)
+ * at Samsung's level, or else every *:torch or *:flash LED (the OnePlus 6T's
+ * white and yellow flash pair, leds-qcom-flash in torch mode) at its
+ * max_brightness. Looked for again while none is found: the LED drivers are
+ * modules and may come after the shell. */
+#define TORCH_MAX_LEDS	4
+static struct { char path[96]; int level; } torch_led[TORCH_MAX_LEDS];
+static int torch_n;
+
+static void torch_find(void) {
+	if (torch_n > 0) {
+		return;
+	}
+	if (access(TORCH_S9, F_OK) == 0) {
+		snprintf(torch_led[0].path, sizeof(torch_led[0].path), "%s", TORCH_S9);
+		torch_led[0].level = TORCH_S9_LEVEL;
+		torch_n = 1;
+		return;
+	}
+	DIR *dir = opendir("/sys/class/leds");
+	struct dirent *entry;
+	while (dir && torch_n < TORCH_MAX_LEDS && (entry = readdir(dir))) {
+		const char *colon = strrchr(entry->d_name, ':');
+		if (!colon || (strcmp(colon, ":torch") != 0 && strcmp(colon, ":flash") != 0)) {
+			continue;
+		}
+		char file[96];
+		int level = 0;
+		snprintf(file, sizeof(file), "/sys/class/leds/%s/max_brightness", entry->d_name);
+		FILE *f = fopen(file, "r");
+		if (f) {
+			if (fscanf(f, "%d", &level) != 1) {
+				level = 0;
+			}
+			fclose(f);
+		}
+		snprintf(torch_led[torch_n].path, sizeof(torch_led[0].path), "/sys/class/leds/%s/brightness", entry->d_name);
+		torch_led[torch_n].level = level > 0 ? level : 1;
+		torch_n++;
+	}
+	if (dir) {
+		closedir(dir);
+	}
+}
+
+/* there is a torch, and the shell may switch it */
+static bool torch_usable(void) {
+	torch_find();
+	return torch_n > 0 && access(torch_led[0].path, W_OK) == 0;
+}
+
+/* false if not even the first LED could be switched */
+static bool torch_set(bool on) {
+	torch_find();
+	bool ok = false;
+	for (int i = 0; i < torch_n; i++) {
+		FILE *f = fopen(torch_led[i].path, "w");
+		if (!f) {
+			continue;
+		}
+		fprintf(f, "%d\n", on ? torch_led[i].level : 0);
+		ok = fclose(f) == 0 || ok;
+	}
+	return ok;
+}
 
 /* ---- haptics -------------------------------------------------------------- */
 
@@ -9112,7 +9180,7 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 	 * Bluetooth or the flashlight while their drivers are not there: shown,
 	 * faint, and not pretending to switch */
 	bool missing = q == Q_LOCATION ||
-		(q == Q_FLASHLIGHT && access(TORCH_PATH, W_OK) != 0) ||
+		(q == Q_FLASHLIGHT && !torch_usable()) ||
 		(q == Q_BLUETOOTH && access("/sys/class/bluetooth/hci0", F_OK) != 0);
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
@@ -9323,7 +9391,7 @@ static void notes_build(struct zt_server *server) {
 static uint64_t shade_tile_sig(struct zt_server *server, int i, double w, double h) {
 	int q = server->quick[i];
 	bool missing = q == Q_LOCATION ||
-		(q == Q_FLASHLIGHT && access(TORCH_PATH, W_OK) != 0) ||
+		(q == Q_FLASHLIGHT && !torch_usable()) ||
 		(q == Q_BLUETOOTH && access("/sys/class/bluetooth/hci0", F_OK) != 0);
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
@@ -12700,15 +12768,12 @@ static void shade_activate(struct zt_server *server, int index) {
 			damage(server);
 			break;
 		}
-		/* the rear flash LED at a torch's current (leds/zrn-flash.ko) */
-		FILE *f = fopen(TORCH_PATH, "w");
-		if (!f) {
-			break;	/* not loaded: the tile is drawn faint */
+		/* the rear flash at a torch's current (torch_find) */
+		if (!torch_set(!server->shade_torch)) {
+			break;	/* not loaded, or not ours to switch: the tile is drawn faint */
 		}
 		hap(server, HAP_TAP, HG_SYSTEM);
 		server->shade_torch = !server->shade_torch;
-		fprintf(f, "%d\n", server->shade_torch ? TORCH_LEVEL : 0);
-		fclose(f);
 		draw_shade(server);
 		damage(server);
 		break;
