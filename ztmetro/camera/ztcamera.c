@@ -57,6 +57,8 @@ struct lc_frame { int index, fd, w, h, stride; uint32_t fourcc; int turn; bool m
 static const struct lc_frame *lc_next(void) { return NULL; }
 static void lc_focus(void) {}
 static void lc_lens(int setting) { (void)setting; }
+static unsigned lc_count(void) { return 0; }
+static void lc_tap(void (*fn)(const uint8_t *, void *), void *arg) { (void)fn; (void)arg; }
 static const uint8_t *lc_pixels(const struct lc_frame *f) { (void)f; return NULL; }
 static uint8_t *lc_photo(int *w, int *h, int *stride) { (void)w; (void)h; (void)stride; return NULL; }
 #endif
@@ -874,24 +876,27 @@ static void ctl_changed(int c) {
 
 /* ---- video from a real camera ----------------------------------------------
  * The frames go to ffmpeg, which makes H.264 of them in software (x264, at
- * its fastest, 1280 wide), adds the microphone and writes an MP4. Not the
+ * its fastest, 960 wide), adds the microphone and writes an MP4. Not the
  * hardware encoder: on the OnePlus 6T's kernel Venus faults on its first
  * frame and takes the multimedia bus, the storage behind it and then the
  * whole phone down with it. A thread does the writing; while it is still busy with one
  * frame the next ones are dropped, so a slow encoder never slows the
  * viewfinder. Stopping closes the pipe; ffmpeg finishes the file on its own
  * and the thread waits for it, so the app never does. */
+#define ENC_Q	3	/* frames that may wait for ffmpeg: its hiccups, not its pace */
 static struct {
 	pid_t pid;
 	int fd;			/* ffmpeg's stdin */
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
-	uint8_t *buf;		/* the frame waiting to be written */
+	uint8_t *buf[ENC_Q];	/* frames waiting to be written, from bufs[head] */
+	int head, count;
 	size_t len;
-	bool running, full, quit, failed, done;
+	bool running, quit, failed, done, copying;
 	int status;		/* ffmpeg's, once done */
-	unsigned written, dropped;
+	unsigned written, dropped, seen, made0, made;
+	double copy_ms;		/* all the copies' time together */
 	char path[384];
 } enc = { .pid = -1, .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
 
@@ -899,14 +904,15 @@ static void *enc_writer(void *arg) {
 	(void)arg;
 	pthread_mutex_lock(&enc.lock);
 	for (;;) {
-		while (!enc.full && !enc.quit) {
+		/* (a copy still going on is a frame still to come) */
+		while (!enc.count && !(enc.quit && !enc.copying)) {
 			pthread_cond_wait(&enc.cond, &enc.lock);
 		}
-		if (!enc.full && enc.quit) {
+		if (!enc.count) {
 			break;
 		}
+		const uint8_t *p = enc.buf[enc.head];
 		pthread_mutex_unlock(&enc.lock);
-		const uint8_t *p = enc.buf;
 		size_t left = enc.len;
 		bool ok = true;
 		while (left) {
@@ -920,7 +926,8 @@ static void *enc_writer(void *arg) {
 			left -= got;
 		}
 		pthread_mutex_lock(&enc.lock);
-		enc.full = false;
+		enc.head = (enc.head + 1) % ENC_Q;
+		enc.count--;
 		if (ok) {
 			enc.written++;
 		} else {
@@ -951,6 +958,8 @@ static void *enc_writer(void *arg) {
 	pthread_mutex_unlock(&enc.lock);
 	return NULL;
 }
+
+static void enc_tap(const uint8_t *px, void *arg);
 
 /* ffmpeg for this frame size. The frame is turned upright by the MP4's
  * display matrix, so no pixel is moved (ffmpeg counts counter-clockwise). */
@@ -994,9 +1003,10 @@ static bool enc_start(const struct lc_frame *f) {
 		argv[n++] = "-i";
 		argv[n++] = "default";
 	}
-	/* the frame's own width (a stride may be wider), then 1280 wide at most */
-	static char vf[96];
-	snprintf(vf, sizeof(vf), "crop=%d:%d:0:0,scale='min(1280,iw)':-2:flags=fast_bilinear,format=yuv420p",
+	/* the frame's own width (a stride may be wider), then 960 wide at most:
+	 * at 1280 the 6T's CPU, the software ISP sharing it, kept 14-30 fps */
+	static char vf[160];
+	snprintf(vf, sizeof(vf), "crop=%d:%d:0:0,scale='min(960,iw)':-2:flags=fast_bilinear:threads=4,format=yuv420p",
 		f->w, f->h);
 	argv[n++] = "-vf";
 	argv[n++] = vf;
@@ -1008,8 +1018,10 @@ static bool enc_start(const struct lc_frame *f) {
 	argv[n++] = "zerolatency";
 	argv[n++] = "-crf";
 	argv[n++] = "23";
+	/* every frame kept: frames the queue lets through together are read at
+	 * the same moment, and vfr would keep only one of them */
 	argv[n++] = "-fps_mode";
-	argv[n++] = "vfr";
+	argv[n++] = "passthrough";
 	if (audio) {
 		argv[n++] = "-c:a";
 		argv[n++] = "aac";
@@ -1049,40 +1061,56 @@ static bool enc_start(const struct lc_frame *f) {
 	enc.pid = pid;
 	enc.fd = fds[1];
 	enc.len = (size_t)f->stride * f->h;
-	free(enc.buf);
-	enc.buf = malloc(enc.len);
-	enc.full = enc.quit = enc.failed = enc.done = false;
-	enc.written = enc.dropped = 0;
-	if (!enc.buf || pthread_create(&enc.thread, NULL, enc_writer, NULL) != 0) {
+	bool got = true;
+	for (int i = 0; i < ENC_Q; i++) {
+		free(enc.buf[i]);
+		enc.buf[i] = malloc(enc.len);
+		got = got && enc.buf[i];
+	}
+	enc.head = enc.count = 0;
+	enc.quit = enc.failed = enc.done = false;
+	enc.written = enc.dropped = enc.seen = 0;
+	enc.made0 = lc_count();
+	enc.copy_ms = 0;
+	if (!got || pthread_create(&enc.thread, NULL, enc_writer, NULL) != 0) {
 		close(enc.fd);
 		kill(pid, SIGTERM);
 		waitpid(pid, NULL, 0);
 		return false;
 	}
 	enc.running = true;
+	if (src.kind == SRC_LIBCAM) {
+		lc_tap(enc_tap, NULL);
+	}
 	return true;
 }
 
-/* a frame from the camera, while recording: copied for the writer, or dropped */
-static void enc_feed(const struct lc_frame *f) {
-	const uint8_t *px = lc_pixels(f);
-	if (!px || (size_t)f->stride * f->h != enc.len) {
-		return;
-	}
+/* a frame from the camera, on libcamera's thread while recording: copied
+ * for the writer, or dropped when ffmpeg already has ENC_Q waiting */
+static void enc_tap(const uint8_t *px, void *arg) {
+	(void)arg;
 	pthread_mutex_lock(&enc.lock);
-	bool busy = enc.full, failed = enc.failed;
-	pthread_mutex_unlock(&enc.lock);
-	if (failed) {
-		return;
-	}
-	if (busy) {
+	enc.seen++;
+	bool full = enc.count == ENC_Q, failed = enc.failed || enc.quit;
+	uint8_t *slot = enc.buf[(enc.head + enc.count) % ENC_Q];
+	if (full && !failed) {
 		enc.dropped++;
+	}
+	enc.copying = !full && !failed;
+	pthread_mutex_unlock(&enc.lock);
+	if (full || failed) {
 		return;
 	}
-	memcpy(enc.buf, px, enc.len);
+	/* the writer only touches buf[head] .. while count > 0: this slot is free */
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	memcpy(slot, px, enc.len);
+	clock_gettime(CLOCK_MONOTONIC, &b);
 	pthread_mutex_lock(&enc.lock);
-	enc.full = true;
-	pthread_cond_signal(&enc.cond);
+	enc.copy_ms += (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+	enc.count++;
+	enc.copying = false;
+	pthread_cond_broadcast(&enc.cond);
 	pthread_mutex_unlock(&enc.lock);
 }
 
@@ -1091,6 +1119,13 @@ static void enc_stop(void) {
 	if (!enc.running) {
 		return;
 	}
+	lc_tap(NULL, NULL);	/* no more frames; one being copied is let finish */
+	enc.made = lc_count() - enc.made0;
+	pthread_mutex_lock(&enc.lock);
+	while (enc.copying) {
+		pthread_cond_wait(&enc.cond, &enc.lock);
+	}
+	pthread_mutex_unlock(&enc.lock);
 	pthread_mutex_lock(&enc.lock);
 	enc.quit = true;
 	pthread_cond_signal(&enc.cond);
@@ -1114,13 +1149,18 @@ static void enc_poll(void) {
 	}
 	pthread_join(enc.thread, NULL);
 	enc.running = false;
+	fprintf(stderr, "ztcamera: video %s: camera made %u, %u frames from the camera, %u to ffmpeg, %u dropped (ffmpeg busy), copy %.1f ms each\n",
+		strrchr(enc.path, '/') + 1, enc.made, enc.seen, enc.written, enc.dropped,
+		enc.seen > enc.dropped ? enc.copy_ms / (enc.seen - enc.dropped) : 0.0);
 	if (WIFEXITED(enc.status) && WEXITSTATUS(enc.status) == 0 && !failed) {
 		note("saved %s", strrchr(enc.path, '/') + 1);
 	} else {
 		note("video not saved: see ~/.local/state/ztcamera-video.log");
 	}
-	free(enc.buf);
-	enc.buf = NULL;
+	for (int i = 0; i < ENC_Q; i++) {
+		free(enc.buf[i]);
+		enc.buf[i] = NULL;
+	}
 }
 
 static void record_start(void) {
@@ -1204,8 +1244,7 @@ static void frame_arrived(void) {
 		chrome_redraw_mark();
 	}
 	if (ui.recording && src.kind == SRC_LIBCAM) {
-		enc_feed(lc_now);
-		return;
+		return;		/* the frames go to ffmpeg from the camera's thread (enc_tap) */
 	}
 	if (ui.recording && now - ui.rec_last_write >= 1000 / REC_FPS) {
 		const uint8_t *data = cairo_image_surface_get_data(src.frame);

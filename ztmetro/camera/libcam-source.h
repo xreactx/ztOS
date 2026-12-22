@@ -24,6 +24,11 @@ struct lc_frame {
 const struct lc_frame *lc_next(void);
 /* where a given frame's pixels can be read (fourcc: XRGB8888, BGRA in memory) */
 const uint8_t *lc_pixels(const struct lc_frame *f);
+/* every frame, as it comes, on libcamera's own thread (for recording: the
+ * screen's tick would miss some); NULL stops it. The pixels are good for the
+ * call only. */
+void lc_tap(void (*fn)(const uint8_t *px, void *arg), void *arg);
+unsigned lc_count(void);			/* frames the camera has given since it started */
 void lc_focus(void);			/* look for the focus again */
 /* the focus dial: 0 auto, 1 macro, 2 normal, 3 infinity (a lens held there) */
 void lc_lens(int setting);

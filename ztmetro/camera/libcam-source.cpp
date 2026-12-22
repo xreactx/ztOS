@@ -68,6 +68,8 @@ struct Source {
 	enum { AF_OFF, AF_WAIT, AF_SWEEP, AF_REFINE, AF_HOLD } af = AF_OFF;
 	int pos = 0, best = 0, lo = 0, hi = 0, wait = 0, low = 0;
 	double score = 0, held = 0;
+	void (*tap)(const uint8_t *, void *) = nullptr;
+	void *tap_arg = nullptr;
 	int fixed = -1;			/* a lens position the focus dial holds, or -1: autofocus */
 } s;
 
@@ -257,9 +259,11 @@ void completed(Request *r) {
 		return;
 	}
 	Request *old;
+	void (*tap)(const uint8_t *, void *);
+	void *tap_arg;
+	const uint8_t *px = pixels(r);
 	{
 		std::lock_guard<std::mutex> g(s.lock);
-		const uint8_t *px = pixels(r);
 		if (s.hold) {		/* a photo: is the exposure still moving? */
 			uint64_t sum = 0, n = 0;
 			for (int y = s.h / 64; y < s.h; y += s.h / 32) {
@@ -273,6 +277,12 @@ void completed(Request *r) {
 		old = s.ready;
 		s.ready = r;
 		s.seq++;
+		tap = s.tap;
+		tap_arg = s.tap_arg;
+	}
+	/* r stays ours until two newer frames have been given out */
+	if (tap) {
+		tap(px, tap_arg);
 	}
 	s.came.notify_all();
 	again(old);
@@ -454,6 +464,17 @@ const uint8_t *lc_pixels(const lc_frame *f) {
 		return nullptr;
 	}
 	return pixels(s.requests[f->index].get());
+}
+
+void lc_tap(void (*fn)(const uint8_t *px, void *arg), void *arg) {
+	std::lock_guard<std::mutex> g(s.lock);
+	s.tap = fn;
+	s.tap_arg = arg;
+}
+
+unsigned lc_count(void) {
+	std::lock_guard<std::mutex> g(s.lock);
+	return s.seq;
 }
 
 void lc_lens(int setting) {
