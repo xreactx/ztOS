@@ -344,6 +344,291 @@ static void read_sys_file(const char *path, char *out, size_t size) {
 	}
 }
 
+/* What this phone's hardware is, read from the system once: the chip, its
+ * CPU clusters, memory, storage, GPU, panel and battery. Nothing here names a
+ * phone, so every page shows the phone ztOS runs on, not the one it was
+ * written on. A part the system does not describe is left empty. */
+#define HW_MAX_CLUSTERS 4
+struct hw_cluster {
+	char cores[24];		/* "Cores 0-3" */
+	char core_name[48];	/* "Cortex-A55", "Kryo Silver (Cortex-A55)" */
+	char policy[64];	/* its cpufreq policy folder */
+	int min_mhz, max_mhz;
+};
+struct hw_info {
+	char soc[64];		/* "Qualcomm Snapdragon 845 (SDM845)" */
+	char soc_short[48];	/* "Snapdragon 845" */
+	int cores;
+	struct hw_cluster cluster[HW_MAX_CLUSTERS];
+	int nr_clusters;
+	char ram[16];		/* "8 GB": the size it is sold as */
+	char storage[24];	/* "UFS 2.1", "eMMC" */
+	char gpu[64];		/* "Qualcomm Adreno 630" */
+	char gpu_short[48];	/* "Adreno 630" */
+	char gpu_freqs[96];	/* "257 - 710 MHz" */
+	char display[48];	/* "1080x2340, DSI" */
+	char battery[96];	/* "3640 mAh Li-ion, 70% of its design capacity" */
+	char gauge[64];		/* "Texas Instruments bq27411" */
+};
+
+static void hw_upper(char *s) { for (; *s; s++) *s = (char)toupper((unsigned char)*s); }
+
+/* the device tree's compatible strings, one after another */
+static int hw_compatible(const char *path, char out[][64], int max) {
+	char buf[512];
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	int count = 0;
+	for (size_t i = 0; i < n && count < max; i += strlen(buf + i) + 1)
+		if (buf[i]) snprintf(out[count++], 64, "%s", buf + i);
+	return count;
+}
+
+static void hw_soc(struct hw_info *h) {
+	char family[48], machine[48];
+	read_sys_file("/sys/devices/soc0/family", family, sizeof(family));
+	read_sys_file("/sys/devices/soc0/machine", machine, sizeof(machine));
+	if (!strcmp(family, "Snapdragon") && machine[0]) {
+		if (!strncmp(machine, "SDM", 3) && isdigit((unsigned char)machine[3])) {
+			snprintf(h->soc_short, sizeof(h->soc_short), "Snapdragon %s", machine + 3);
+			snprintf(h->soc, sizeof(h->soc), "Qualcomm Snapdragon %s (%s)", machine + 3, machine);
+		} else {
+			snprintf(h->soc_short, sizeof(h->soc_short), "Snapdragon %s", machine);
+			snprintf(h->soc, sizeof(h->soc), "Qualcomm Snapdragon (%s)", machine);
+		}
+		return;
+	}
+	if (family[0] && machine[0]) {
+		snprintf(h->soc_short, sizeof(h->soc_short), "%s", machine);
+		snprintf(h->soc, sizeof(h->soc), "%s %s", family, machine);
+		return;
+	}
+	/* no soc0: the device tree names the chip last, "vendor,chip" */
+	char compat[8][64];
+	int n = hw_compatible("/sys/firmware/devicetree/base/compatible", compat, 8);
+	if (n < 1) return;
+	char *chip = strchr(compat[n - 1], ',');
+	if (!chip) return;
+	*chip++ = 0;
+	const char *vendor = !strcmp(compat[n - 1], "qcom") ? "Qualcomm" :
+		!strcmp(compat[n - 1], "samsung") ? "Samsung" :
+		!strcmp(compat[n - 1], "mediatek") ? "MediaTek" : compat[n - 1];
+	if (!strncmp(chip, "exynos", 6) && chip[6]) {
+		snprintf(h->soc_short, sizeof(h->soc_short), "Exynos %s", chip + 6);
+	} else {
+		snprintf(h->soc_short, sizeof(h->soc_short), "%s", chip);
+		hw_upper(h->soc_short);
+	}
+	snprintf(h->soc, sizeof(h->soc), "%s %s", vendor, h->soc_short);
+}
+
+/* a core's design, from its MIDR: implementer and part number */
+static const char *hw_core_name(unsigned long midr) {
+	unsigned impl = (midr >> 24) & 0xff, part = (midr >> 4) & 0xfff;
+	static const struct { unsigned impl, part; const char *name; } cores[] = {
+		{ 0x41, 0xd03, "Cortex-A53" }, { 0x41, 0xd04, "Cortex-A35" },
+		{ 0x41, 0xd05, "Cortex-A55" }, { 0x41, 0xd07, "Cortex-A57" },
+		{ 0x41, 0xd08, "Cortex-A72" }, { 0x41, 0xd09, "Cortex-A73" },
+		{ 0x41, 0xd0a, "Cortex-A75" }, { 0x41, 0xd0b, "Cortex-A76" },
+		{ 0x41, 0xd0d, "Cortex-A77" }, { 0x41, 0xd41, "Cortex-A78" },
+		{ 0x41, 0xd44, "Cortex-X1" }, { 0x41, 0xd46, "Cortex-A510" },
+		{ 0x41, 0xd47, "Cortex-A710" }, { 0x41, 0xd48, "Cortex-X2" },
+		{ 0x51, 0x800, "Kryo Gold (Cortex-A73)" }, { 0x51, 0x801, "Kryo Silver (Cortex-A53)" },
+		{ 0x51, 0x802, "Kryo Gold (Cortex-A75)" }, { 0x51, 0x803, "Kryo Silver (Cortex-A55)" },
+		{ 0x51, 0x804, "Kryo Gold (Cortex-A76)" }, { 0x51, 0x805, "Kryo Silver (Cortex-A55)" },
+		{ 0x53, 0x001, "Exynos M1" },
+	};
+	for (size_t i = 0; i < sizeof(cores) / sizeof(cores[0]); i++)
+		if (cores[i].impl == impl && cores[i].part == part) return cores[i].name;
+	return "";
+}
+
+static int hw_cluster_cmp(const void *a, const void *b) {
+	return ((const struct hw_cluster *)a)->max_mhz - ((const struct hw_cluster *)b)->max_mhz;
+}
+
+static void hw_clusters(struct hw_info *h) {
+	DIR *d = opendir("/sys/devices/system/cpu/cpufreq");
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d)) && h->nr_clusters < HW_MAX_CLUSTERS) {
+		if (strncmp(e->d_name, "policy", 6)) continue;
+		struct hw_cluster *c = &h->cluster[h->nr_clusters];
+		char path[160], buf[64];
+		snprintf(c->policy, sizeof(c->policy), "/sys/devices/system/cpu/cpufreq/%s", e->d_name);
+		snprintf(path, sizeof(path), "%s/cpuinfo_max_freq", c->policy);
+		read_sys_file(path, buf, sizeof(buf));
+		c->max_mhz = atoi(buf) / 1000;
+		snprintf(path, sizeof(path), "%s/cpuinfo_min_freq", c->policy);
+		read_sys_file(path, buf, sizeof(buf));
+		c->min_mhz = atoi(buf) / 1000;
+		snprintf(path, sizeof(path), "%s/related_cpus", c->policy);
+		read_sys_file(path, buf, sizeof(buf));
+		int first = atoi(buf), last = first;
+		for (char *t = strtok(buf, " "); t; t = strtok(NULL, " ")) last = atoi(t);
+		if (last > first) snprintf(c->cores, sizeof(c->cores), "Cores %d-%d", first, last);
+		else snprintf(c->cores, sizeof(c->cores), "Core %d", first);
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", first);
+		read_sys_file(path, buf, sizeof(buf));
+		if (buf[0]) snprintf(c->core_name, sizeof(c->core_name), "%s", hw_core_name(strtoul(buf, NULL, 16)));
+		h->nr_clusters++;
+	}
+	closedir(d);
+	qsort(h->cluster, h->nr_clusters, sizeof(h->cluster[0]), hw_cluster_cmp);
+}
+
+/* "1.5 GB" or "8 GB": the size a phone is sold with, above what the kernel
+ * keeps for itself */
+static void hw_ram(struct hw_info *h) {
+	struct sysinfo si;
+	if (sysinfo(&si) != 0) return;
+	double gib = (double)si.totalram * si.mem_unit / (1024.0 * 1024 * 1024);
+	static const double sizes[] = { 0.5, 1, 1.5, 2, 3, 4, 6, 8, 10, 12, 16, 18, 24, 32 };
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+		if (gib <= sizes[i]) {
+			snprintf(h->ram, sizeof(h->ram), sizes[i] == (int)sizes[i] ? "%.0f GB" : "%.1f GB", sizes[i]);
+			return;
+		}
+	snprintf(h->ram, sizeof(h->ram), "%.0f GB", ceil(gib));
+}
+
+static void hw_storage(struct hw_info *h) {
+	DIR *d = opendir("/sys/bus/platform/devices");
+	struct dirent *e;
+	while (d && (e = readdir(d))) {
+		if (!strstr(e->d_name, "ufs")) continue;
+		char path[192], v[16];
+		snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s/device_descriptor/specification_version", e->d_name);
+		read_sys_file(path, v, sizeof(v));
+		if (v[0]) {	/* 0x0210: UFS 2.1 */
+			unsigned bcd = (unsigned)strtoul(v, NULL, 16);
+			snprintf(h->storage, sizeof(h->storage), "UFS %u.%u", (bcd >> 8) & 0xff, (bcd >> 4) & 0xf);
+			break;
+		}
+	}
+	if (d) closedir(d);
+	if (!h->storage[0] && access("/sys/block/mmcblk0", F_OK) == 0)
+		snprintf(h->storage, sizeof(h->storage), "eMMC");
+}
+
+static void hw_gpu_info(struct hw_info *h) {
+	char path[192], buf[128];
+	/* Mali (kbase) says what it is itself: "Mali-G72 18 cores r0p3 0x6221" */
+	read_sys_file("/sys/class/misc/mali0/device/gpuinfo", buf, sizeof(buf));
+	int mp;
+	char name[32];
+	if (sscanf(buf, "%31s %d cores", name, &mp) == 2) {
+		snprintf(h->gpu_short, sizeof(h->gpu_short), "%s MP%d", name, mp);
+		snprintf(h->gpu, sizeof(h->gpu), "ARM %s MP%d", name, mp);
+	} else {
+		/* else the device tree: "qcom,adreno-630.2", "arm,mali-bifrost" */
+		char compat[4][64];
+		snprintf(path, sizeof(path), "%s/device/of_node/compatible", hw_gpu());
+		int n = hw_compatible(path, compat, 4);
+		for (int i = 0; i < n && !h->gpu[0]; i++) {
+			int model;
+			char family[32];
+			if (sscanf(compat[i], "qcom,adreno-%d", &model) == 1) {
+				snprintf(h->gpu_short, sizeof(h->gpu_short), "Adreno %d", model);
+				snprintf(h->gpu, sizeof(h->gpu), "Qualcomm Adreno %d", model);
+			} else if (sscanf(compat[i], "arm,mali-%31s", family) == 1) {
+				family[0] = (char)toupper((unsigned char)family[0]);
+				snprintf(h->gpu_short, sizeof(h->gpu_short), "Mali (%s)", family);
+				snprintf(h->gpu, sizeof(h->gpu), "ARM Mali (%s)", family);
+			}
+		}
+	}
+	/* its clocks: the lowest and highest it may run at */
+	snprintf(path, sizeof(path), "%s/available_frequencies", hw_gpu());
+	FILE *f = fopen(path, "r");
+	if (f) {
+		long lo = 0, hi = 0, v;
+		while (fscanf(f, "%ld", &v) == 1) {
+			if (!lo || v < lo) lo = v;
+			if (v > hi) hi = v;
+		}
+		fclose(f);
+		if (hi) snprintf(h->gpu_freqs, sizeof(h->gpu_freqs), lo == hi ? "%ld MHz" : "%ld - %ld MHz",
+			lo / 1000000, hi / 1000000);
+	}
+}
+
+/* the first connected panel or screen: its size and how it is attached */
+static void hw_display(struct hw_info *h) {
+	DIR *d = opendir("/sys/class/drm");
+	struct dirent *e;
+	while (d && (e = readdir(d))) {
+		char *conn = strchr(e->d_name, '-');
+		if (strncmp(e->d_name, "card", 4) || !conn) continue;
+		char path[192], status[32], mode[32];
+		snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
+		read_sys_file(path, status, sizeof(status));
+		if (strcmp(status, "connected")) continue;
+		snprintf(path, sizeof(path), "/sys/class/drm/%s/modes", e->d_name);
+		read_sys_file(path, mode, sizeof(mode));
+		if (!mode[0]) continue;
+		char type[16];
+		snprintf(type, sizeof(type), "%s", conn + 1);
+		type[strcspn(type, "-")] = 0;	/* "DSI-1" -> "DSI" */
+		snprintf(h->display, sizeof(h->display), "%s, %s panel", mode, type);
+		break;
+	}
+	if (d) closedir(d);
+}
+
+static void hw_battery_info(struct hw_info *h) {
+	char buf[64], tech[32], health[32], maker[48];
+	read_sys_file(hw_file(hw_battery(), "charge_full_design"), buf, sizeof(buf));
+	long design = atol(buf);
+	read_sys_file(hw_file(hw_battery(), "charge_full"), buf, sizeof(buf));
+	long full = atol(buf);
+	read_sys_file(hw_file(hw_battery(), "technology"), tech, sizeof(tech));
+	read_sys_file(hw_file(hw_battery(), "health"), health, sizeof(health));
+	char size[24] = "";
+	if (design > 0) snprintf(size, sizeof(size), "%ld mAh", design / 1000);
+	else {
+		read_sys_file(hw_file(hw_battery(), "energy_full_design"), buf, sizeof(buf));
+		if (atol(buf) > 0) snprintf(size, sizeof(size), "%.1f Wh", atol(buf) / 1e6);
+	}
+	char state[48] = "";
+	if (health[0]) snprintf(state, sizeof(state), "health %s", health);
+	else if (design > 0 && full > 0) snprintf(state, sizeof(state), "now holds %ld mAh (%ld%%)", full / 1000, full * 100 / design);
+	snprintf(h->battery, sizeof(h->battery), "%s%s%s%s%s", size, size[0] && tech[0] ? " " : "", tech,
+		state[0] && (size[0] || tech[0]) ? ", " : "", state);
+
+	/* the fuel gauge: its maker and its driver's name for it */
+	read_sys_file(hw_file(hw_battery(), "manufacturer"), maker, sizeof(maker));
+	const char *node = strrchr(hw_battery(), '/');
+	char chip[32] = "";
+	if (node) {
+		snprintf(chip, sizeof(chip), "%s", node + 1);
+		char *dash = strrchr(chip, '-');	/* "bq27411-0" -> "bq27411" */
+		if (dash && isdigit((unsigned char)dash[1])) *dash = 0;
+		if (!strcmp(chip, "battery")) chip[0] = 0;
+	}
+	snprintf(h->gauge, sizeof(h->gauge), "%s%s%s", maker, maker[0] && chip[0] ? " " : "", chip);
+}
+
+static const struct hw_info *hw_info(void) {
+	static struct hw_info h;
+	static bool loaded;
+	if (!loaded) {
+		loaded = true;
+		hw_soc(&h);
+		h.cores = (int)sysconf(_SC_NPROCESSORS_CONF);
+		hw_clusters(&h);
+		hw_ram(&h);
+		hw_storage(&h);
+		hw_gpu_info(&h);
+		hw_display(&h);
+		hw_battery_info(&h);
+	}
+	return &h;
+}
+
 /* The whole UI's animation speed, percent of what was measured on the Lumia */
 static const int menu_speeds[] = { 50, 75, 100, 125, 150, 200 };
 #define N_MENU_SPEEDS 6
@@ -1062,13 +1347,14 @@ static double draw_main(cairo_t *cr) {
 		app.battery_saver ? "battery saver on" : "profiles, boost, sleep");
 	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
 
-	snprintf(detail, sizeof(detail), "Exynos 9810 (8 cores), %s", app.cpu_gov);
+	const struct hw_info *hw = hw_info();
+	snprintf(detail, sizeof(detail), "%s%s%d cores, %s", hw->soc_short, hw->soc_short[0] ? ", " : "", hw->cores, app.cpu_gov);
 	y = zmc_entry(cr, y, "processor", detail, ACT_OPEN_PAGE, PAGE_CPU);
 
-	snprintf(detail, sizeof(detail), "3.5 GB RAM, swappiness %d", app.swappiness);
+	snprintf(detail, sizeof(detail), "%s%sRAM, swappiness %d", hw->ram, hw->ram[0] ? " " : "", app.swappiness);
 	y = zmc_entry(cr, y, "virtual memory", detail, ACT_OPEN_PAGE, PAGE_VM);
 
-	snprintf(detail, sizeof(detail), "Mali-G72 MP18 (%s), 60 FPS", app.gpu_gov);
+	snprintf(detail, sizeof(detail), "%s%s%s%s", hw->gpu_short[0] ? hw->gpu_short : "GPU", hw->gpu_short[0] ? " (" : " ", app.gpu_gov, hw->gpu_short[0] ? ")" : "");
 	y = zmc_entry(cr, y, "graphics", detail, ACT_OPEN_PAGE, PAGE_GPU);
 
 	y = zmc_entry(cr, y, "date + region", "date, time zone and regional formats", ACT_OPEN_PAGE, PAGE_DATE);
@@ -2843,7 +3129,8 @@ static double draw_battery(cairo_t *cr) {
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	char est[64];
-	snprintf(est, sizeof(est), "%s, %.2f V, Maxim MAX17055", stat[0] ? stat : "Discharging", v);
+	const char *gauge = hw_info()->gauge;
+	snprintf(est, sizeof(est), "%s, %.2f V%s%s", stat[0] ? stat : "Discharging", v, gauge[0] ? ", " : "", gauge);
 	zmc_text(cr, est, FONT_REGULAR, 14, MARGIN, y, 0);
 	y += 36;
 
@@ -2858,7 +3145,7 @@ static double draw_battery(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Battery information", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "3000 mAh Li-Ion, Health Good", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	zmc_text(cr, hw_info()->battery[0] ? hw_info()->battery : "Not reported", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 
 	return y + 60;
 }
@@ -2866,34 +3153,34 @@ static double draw_battery(cairo_t *cr) {
 static double draw_cpu(cairo_t *cr) {
 	double y = zmc_header(cr, "processor");
 
-	char p0_f[32], p4_f[32], load[64];
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", p0_f, sizeof(p0_f));
-	read_sys_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq", p4_f, sizeof(p4_f));
+	const struct hw_info *hw = hw_info();
+	char load[64];
 	read_sys_file("/proc/loadavg", load, sizeof(load));
-	double f0 = p0_f[0] ? atoi(p0_f) / 1000.0 : 1794.0;
-	double f4 = p4_f[0] ? atoi(p4_f) / 1000.0 : 2704.0;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "SoC Architecture", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Samsung Exynos 9810 (10nm LPP)", FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
+	char soc[96];
+	snprintf(soc, sizeof(soc), "%s, %d cores", hw->soc[0] ? hw->soc : "Unknown", hw->cores);
+	zmc_text(cr, soc, FONT_SEMILIGHT, 20, MARGIN, y + 18, 0);
 	y += 56;
 
-	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "LITTLE Cluster (Cores 0-3, Cortex-A55)", FONT_REGULAR, 13, MARGIN, y, 0);
-	char c0_str[64];
-	snprintf(c0_str, sizeof(c0_str), "%.0f MHz (350 - 1794 MHz)", f0);
-	zmc_fg(cr);
-	zmc_text(cr, c0_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
-	y += 52;
-
-	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "BIG Cluster (Cores 4-7, M3 Cheetah)", FONT_REGULAR, 13, MARGIN, y, 0);
-	char c4_str[64];
-	snprintf(c4_str, sizeof(c4_str), "%.0f MHz (400 - 2704 MHz)", f4);
-	zmc_fg(cr);
-	zmc_text(cr, c4_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
-	y += 52;
+	for (int i = 0; i < hw->nr_clusters; i++) {
+		const struct hw_cluster *c = &hw->cluster[i];
+		const char *size = hw->nr_clusters < 2 ? "CPU" : i == 0 ? "LITTLE Cluster" :
+			i == hw->nr_clusters - 1 ? "BIG Cluster" : "Middle Cluster";
+		char title[128], path[96], cur[32], freq[64];
+		snprintf(title, sizeof(title), "%s (%s%s%s)", size, c->cores, c->core_name[0] ? ", " : "", c->core_name);
+		snprintf(path, sizeof(path), "%s/scaling_cur_freq", c->policy);
+		read_sys_file(path, cur, sizeof(cur));
+		if (cur[0]) snprintf(freq, sizeof(freq), "%d MHz (%d - %d MHz)", atoi(cur) / 1000, c->min_mhz, c->max_mhz);
+		else snprintf(freq, sizeof(freq), "%d - %d MHz", c->min_mhz, c->max_mhz);
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, title, FONT_REGULAR, 13, MARGIN, y, 0);
+		zmc_fg(cr);
+		zmc_text(cr, freq, FONT_REGULAR, 16, MARGIN, y + 20, 0);
+		y += 52;
+	}
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "CPU Governor (tap to switch)", FONT_REGULAR, 13, MARGIN, y, 0);
@@ -2920,7 +3207,9 @@ static double draw_vm(cairo_t *cr) {
 	double used_ram = total_ram - free_ram;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "Physical Memory (LPDDR4X)", FONT_REGULAR, 13, MARGIN, y, 0);
+	char ram_title[48];
+	snprintf(ram_title, sizeof(ram_title), "Physical Memory%s%s%s", hw_info()->ram[0] ? " (" : "", hw_info()->ram, hw_info()->ram[0] ? ")" : "");
+	zmc_text(cr, ram_title, FONT_REGULAR, 13, MARGIN, y, 0);
 	char ram_str[64];
 	snprintf(ram_str, sizeof(ram_str), "%.2f GB used of %.2f GB", used_ram, total_ram);
 	zmc_fg(cr);
@@ -2938,7 +3227,9 @@ static double draw_vm(cairo_t *cr) {
 		double total_disk = (double)fs.f_blocks * fs.f_frsize / 1e9;
 		double free_disk = (double)fs.f_bavail * fs.f_frsize / 1e9;
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-		zmc_text(cr, "UFS 2.1 Storage", FONT_REGULAR, 13, MARGIN, y, 0);
+		char disk_title[48];
+		snprintf(disk_title, sizeof(disk_title), "%s%sStorage", hw_info()->storage, hw_info()->storage[0] ? " " : "");
+		zmc_text(cr, disk_title, FONT_REGULAR, 13, MARGIN, y, 0);
 		char disk_str[64];
 		snprintf(disk_str, sizeof(disk_str), "%.1f GB free of %.1f GB", free_disk, total_disk);
 		zmc_fg(cr);
@@ -2954,18 +3245,19 @@ static double draw_gpu(cairo_t *cr) {
 
 	char cur_f[32];
 	read_sys_file(hw_file(hw_gpu(), "cur_freq"), cur_f, sizeof(cur_f));
-	double mhz = cur_f[0] ? atoi(cur_f) / 1000000.0 : 260.0;
+	const struct hw_info *hw = hw_info();
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "GPU Engine", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "ARM Mali-G72 MP18 (Bifrost)", FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
+	zmc_text(cr, hw->gpu[0] ? hw->gpu : "Unknown", FONT_SEMILIGHT, 21, MARGIN, y + 18, 0);
 	y += 56;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Clock frequency", FONT_REGULAR, 13, MARGIN, y, 0);
 	char f_str[64];
-	snprintf(f_str, sizeof(f_str), "%.0f MHz (260, 455, 572 MHz)", mhz);
+	if (cur_f[0]) snprintf(f_str, sizeof(f_str), "%.0f MHz%s%s%s", atol(cur_f) / 1e6, hw->gpu_freqs[0] ? " (" : "", hw->gpu_freqs, hw->gpu_freqs[0] ? ")" : "");
+	else snprintf(f_str, sizeof(f_str), "%s", hw->gpu_freqs[0] ? hw->gpu_freqs : "Not reported");
 	zmc_fg(cr);
 	zmc_text(cr, f_str, FONT_REGULAR, 16, MARGIN, y + 20, 0);
 	y += 52;
@@ -2980,7 +3272,7 @@ static double draw_gpu(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Display Hardware", FONT_REGULAR, 13, MARGIN, y, 0);
 	zmc_fg(cr);
-	zmc_text(cr, "Super AMOLED 1440x2960 @ 60.00 Hz", FONT_REGULAR, 15, MARGIN, y + 20, 0);
+	zmc_text(cr, hw->display[0] ? hw->display : "Not reported", FONT_REGULAR, 15, MARGIN, y + 20, 0);
 	y += 52;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
