@@ -21,6 +21,9 @@ long perfial_cap(int policy, int online);
  * reads in degrees (true) or millidegrees */
 const char *perfial_thermal(const char *name);
 bool perfial_celsius(void);
+/* the hottest sensor of a group ("big", "little", "gpu") in degrees C: the
+ * one the file names, or the kernel's zones of those cores; -1 none */
+int perfial_temp(const char *name);
 /* the GPU's devfreq node and the battery's current_now */
 const char *perfial_gpu(void);
 const char *perfial_battery_current(void);

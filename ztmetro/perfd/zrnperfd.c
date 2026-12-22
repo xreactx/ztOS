@@ -879,14 +879,7 @@ static bool thermal_update(void) {
 	perfial_load();
 	int hot = -1;
 	for (int i = 0; i < 3; i++) {
-		const char *path = perfial_thermal(names[i]);
-		FILE *f = path ? fopen(path, "r") : NULL;
-		temps[i] = -1;
-		if (f) {
-			if (fscanf(f, "%d", &temps[i]) != 1) temps[i] = -1;
-			else if (!perfial_celsius()) temps[i] /= 1000;
-			fclose(f);
-		}
+		temps[i] = perfial_temp(names[i]);
 		if (temps[i] > hot) hot = temps[i];
 	}
 	int level = thermal_level;
