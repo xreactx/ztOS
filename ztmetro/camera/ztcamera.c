@@ -963,6 +963,44 @@ static void enc_tap(const uint8_t *px, void *arg);
 
 /* ffmpeg for this frame size. The frame is turned upright by the MP4's
  * display matrix, so no pixel is moved (ffmpeg counts counter-clockwise). */
+/* The phone's own microphone: of the sound server's inputs, the ALSA one it
+ * ranks highest. "default" may be a Bluetooth headset's, and one playing
+ * music (A2DP) has no microphone: its input records silence. */
+static const char *enc_mic(void) {
+	static char best[192];
+	char name[192] = "", line[256];
+	bool alsa = false;
+	long prio = -1, top = -1;
+	best[0] = 0;
+	FILE *p = popen("pactl list sources 2>/dev/null", "r");
+	if (!p) {
+		return "default";
+	}
+	for (;;) {
+		bool end = !fgets(line, sizeof(line), p);
+		char *t = line + strspn(line, " \t");
+		if (end || strncmp(t, "Name: ", 6) == 0) {
+			if (alsa && name[0] && !strstr(name, ".monitor") && prio > top) {
+				top = prio;
+				snprintf(best, sizeof(best), "%s", name);
+			}
+			if (end) {
+				break;
+			}
+			snprintf(name, sizeof(name), "%s", t + 6);
+			name[strcspn(name, "\n")] = 0;
+			alsa = false;
+			prio = -1;
+		} else if (strncmp(t, "device.api = \"alsa\"", 19) == 0) {
+			alsa = true;
+		} else if (strncmp(t, "priority.session = \"", 20) == 0) {
+			prio = strtol(t + 20, NULL, 10);
+		}
+	}
+	pclose(p);
+	return best[0] ? best : "default";
+}
+
 static bool enc_start(const struct lc_frame *f) {
 	const char *home = getenv("HOME");
 	char log[320], size[32], rot[16];
@@ -1001,7 +1039,7 @@ static bool enc_start(const struct lc_frame *f) {
 		argv[n++] = "-f";
 		argv[n++] = "pulse";
 		argv[n++] = "-i";
-		argv[n++] = "default";
+		argv[n++] = enc_mic();
 	}
 	/* the frame's own width (a stride may be wider), then 960 wide at most:
 	 * at 1280 the 6T's CPU, the software ISP sharing it, kept 14-30 fps */
