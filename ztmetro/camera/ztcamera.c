@@ -35,7 +35,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +56,8 @@ static const char *lc_name(void) { return ""; }
 struct lc_frame { int index, fd, w, h, stride; uint32_t fourcc; int turn; bool mirror; };
 static const struct lc_frame *lc_next(void) { return NULL; }
 static void lc_focus(void) {}
+static void lc_lens(int setting) { (void)setting; }
+static const uint8_t *lc_pixels(const struct lc_frame *f) { (void)f; return NULL; }
 static uint8_t *lc_photo(int *w, int *h, int *stride) { (void)w; (void)h; (void)stride; return NULL; }
 #endif
 
@@ -853,9 +857,297 @@ static void save_finish(void) {
 	note("saved %s", strrchr(save.path, '/') + 1);
 }
 
+/* A dial moved. On the test scene every dial changes the picture (it is
+ * drawn from them); a real camera through libcamera's software ISP takes no
+ * exposure, gain or white balance from outside (only contrast and gamma), so
+ * there only focus is real: the lens is ours to move. */
+static void ctl_changed(int c) {
+	if (src.kind != SRC_LIBCAM) {
+		return;
+	}
+	if (c == 1) {
+		lc_lens(ui.ctl[1]);
+	} else {
+		note("%s: automatic on this camera for now", ctl_name[c]);
+	}
+}
+
+/* ---- video from a real camera ----------------------------------------------
+ * The frames go to ffmpeg, which makes H.264 of them in software (x264, at
+ * its fastest, 1280 wide), adds the microphone and writes an MP4. Not the
+ * hardware encoder: on the OnePlus 6T's kernel Venus faults on its first
+ * frame and takes the multimedia bus, the storage behind it and then the
+ * whole phone down with it. A thread does the writing; while it is still busy with one
+ * frame the next ones are dropped, so a slow encoder never slows the
+ * viewfinder. Stopping closes the pipe; ffmpeg finishes the file on its own
+ * and the thread waits for it, so the app never does. */
+static struct {
+	pid_t pid;
+	int fd;			/* ffmpeg's stdin */
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	uint8_t *buf;		/* the frame waiting to be written */
+	size_t len;
+	bool running, full, quit, failed, done;
+	int status;		/* ffmpeg's, once done */
+	unsigned written, dropped;
+	char path[384];
+} enc = { .pid = -1, .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+
+static void *enc_writer(void *arg) {
+	(void)arg;
+	pthread_mutex_lock(&enc.lock);
+	for (;;) {
+		while (!enc.full && !enc.quit) {
+			pthread_cond_wait(&enc.cond, &enc.lock);
+		}
+		if (!enc.full && enc.quit) {
+			break;
+		}
+		pthread_mutex_unlock(&enc.lock);
+		const uint8_t *p = enc.buf;
+		size_t left = enc.len;
+		bool ok = true;
+		while (left) {
+			ssize_t got = write(enc.fd, p, left);
+			if (got < 0 && errno == EINTR) continue;
+			if (got <= 0) {
+				ok = false;
+				break;
+			}
+			p += got;
+			left -= got;
+		}
+		pthread_mutex_lock(&enc.lock);
+		enc.full = false;
+		if (ok) {
+			enc.written++;
+		} else {
+			enc.failed = true;
+			enc.quit = true;
+		}
+	}
+	pthread_mutex_unlock(&enc.lock);
+	close(enc.fd);
+	/* ffmpeg ends at the frames' end; if it has not in 10 s it is asked to
+	 * finish the file (SIGINT, as at a terminal), and at 15 s made to */
+	int status = -1;
+	for (int t = 0;; t++) {
+		pid_t got = waitpid(enc.pid, &status, WNOHANG);
+		if (got == enc.pid || (got < 0 && errno != EINTR)) {
+			break;
+		}
+		if (t == 100) {
+			kill(enc.pid, SIGINT);
+		} else if (t == 150) {
+			kill(enc.pid, SIGKILL);
+		}
+		usleep(100000);
+	}
+	pthread_mutex_lock(&enc.lock);
+	enc.status = status;
+	enc.done = true;
+	pthread_mutex_unlock(&enc.lock);
+	return NULL;
+}
+
+/* ffmpeg for this frame size. The frame is turned upright by the MP4's
+ * display matrix, so no pixel is moved (ffmpeg counts counter-clockwise). */
+static bool enc_start(const struct lc_frame *f) {
+	const char *home = getenv("HOME");
+	char log[320], size[32], rot[16];
+	snprintf(log, sizeof(log), "%s/.local/state/ztcamera-video.log", home ? home : "/tmp");
+	snprintf(size, sizeof(size), "%dx%d", f->stride / 4, f->h);
+	snprintf(rot, sizeof(rot), "%d", (360 - f->turn) % 360);
+	/* the microphone, when a sound server is there to give it */
+	char pulse[256];
+	const char *run = getenv("XDG_RUNTIME_DIR");
+	snprintf(pulse, sizeof(pulse), "%s/pulse/native", run ? run : "/run/user/1000");
+	bool audio = access(pulse, F_OK) == 0;
+	const char *argv[64];
+	int n = 0;
+	argv[n++] = "ffmpeg";
+	argv[n++] = "-hide_banner";
+	argv[n++] = "-loglevel";
+	argv[n++] = "warning";
+	argv[n++] = "-y";
+	argv[n++] = "-noautorotate";	/* the rotation stays a note in the file */
+	argv[n++] = "-display_rotation";
+	argv[n++] = rot;
+	if (f->mirror) {
+		argv[n++] = "-display_hflip";
+	}
+	argv[n++] = "-f";
+	argv[n++] = "rawvideo";
+	argv[n++] = "-pix_fmt";
+	argv[n++] = "bgr0";
+	argv[n++] = "-s";
+	argv[n++] = size;
+	argv[n++] = "-use_wallclock_as_timestamps";
+	argv[n++] = "1";
+	argv[n++] = "-i";
+	argv[n++] = "pipe:0";
+	if (audio) {
+		argv[n++] = "-f";
+		argv[n++] = "pulse";
+		argv[n++] = "-i";
+		argv[n++] = "default";
+	}
+	/* the frame's own width (a stride may be wider), then 1280 wide at most */
+	static char vf[96];
+	snprintf(vf, sizeof(vf), "crop=%d:%d:0:0,scale='min(1280,iw)':-2:flags=fast_bilinear,format=yuv420p",
+		f->w, f->h);
+	argv[n++] = "-vf";
+	argv[n++] = vf;
+	argv[n++] = "-c:v";
+	argv[n++] = "libx264";
+	argv[n++] = "-preset";
+	argv[n++] = "ultrafast";
+	argv[n++] = "-tune";
+	argv[n++] = "zerolatency";
+	argv[n++] = "-crf";
+	argv[n++] = "23";
+	argv[n++] = "-fps_mode";
+	argv[n++] = "vfr";
+	if (audio) {
+		argv[n++] = "-c:a";
+		argv[n++] = "aac";
+		argv[n++] = "-b:a";
+		argv[n++] = "128k";
+		argv[n++] = "-shortest";	/* the microphone never ends: the frames do */
+	}
+	argv[n++] = "-movflags";
+	argv[n++] = "+faststart";
+	argv[n++] = enc.path;
+	argv[n] = NULL;
+
+	int fds[2];
+	if (pipe2(fds, O_CLOEXEC) < 0) {
+		return false;
+	}
+	fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return false;
+	}
+	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
+		dup2(fds[0], STDIN_FILENO);
+		int l = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+		if (l >= 0) {
+			dup2(l, STDOUT_FILENO);
+			dup2(l, STDERR_FILENO);
+		}
+		execvp("ffmpeg", (char *const *)argv);
+		_exit(127);
+	}
+	close(fds[0]);
+	signal(SIGPIPE, SIG_IGN);	/* an ffmpeg that dies is a failed write, not our end */
+	enc.pid = pid;
+	enc.fd = fds[1];
+	enc.len = (size_t)f->stride * f->h;
+	free(enc.buf);
+	enc.buf = malloc(enc.len);
+	enc.full = enc.quit = enc.failed = enc.done = false;
+	enc.written = enc.dropped = 0;
+	if (!enc.buf || pthread_create(&enc.thread, NULL, enc_writer, NULL) != 0) {
+		close(enc.fd);
+		kill(pid, SIGTERM);
+		waitpid(pid, NULL, 0);
+		return false;
+	}
+	enc.running = true;
+	return true;
+}
+
+/* a frame from the camera, while recording: copied for the writer, or dropped */
+static void enc_feed(const struct lc_frame *f) {
+	const uint8_t *px = lc_pixels(f);
+	if (!px || (size_t)f->stride * f->h != enc.len) {
+		return;
+	}
+	pthread_mutex_lock(&enc.lock);
+	bool busy = enc.full, failed = enc.failed;
+	pthread_mutex_unlock(&enc.lock);
+	if (failed) {
+		return;
+	}
+	if (busy) {
+		enc.dropped++;
+		return;
+	}
+	memcpy(enc.buf, px, enc.len);
+	pthread_mutex_lock(&enc.lock);
+	enc.full = true;
+	pthread_cond_signal(&enc.cond);
+	pthread_mutex_unlock(&enc.lock);
+}
+
+/* let ffmpeg finish the file: the thread waits for it, not us */
+static void enc_stop(void) {
+	if (!enc.running) {
+		return;
+	}
+	pthread_mutex_lock(&enc.lock);
+	enc.quit = true;
+	pthread_cond_signal(&enc.cond);
+	pthread_mutex_unlock(&enc.lock);
+}
+
+/* every tick: has ffmpeg finished (or failed while recording)? */
+static void record_stop(const char *why);
+static void enc_poll(void) {
+	if (!enc.running) {
+		return;
+	}
+	pthread_mutex_lock(&enc.lock);
+	bool done = enc.done, failed = enc.failed;
+	pthread_mutex_unlock(&enc.lock);
+	if (failed && ui.recording) {
+		record_stop("recording failed");
+	}
+	if (!done) {
+		return;
+	}
+	pthread_join(enc.thread, NULL);
+	enc.running = false;
+	if (WIFEXITED(enc.status) && WEXITSTATUS(enc.status) == 0 && !failed) {
+		note("saved %s", strrchr(enc.path, '/') + 1);
+	} else {
+		note("video not saved: see ~/.local/state/ztcamera-video.log");
+	}
+	free(enc.buf);
+	enc.buf = NULL;
+}
+
 static void record_start(void) {
 	if (src.kind == SRC_LIBCAM) {
-		note("no video from this camera yet");
+		if (enc.running) {
+			note("still saving the last video");
+			return;
+		}
+		if (!lc_now) {
+			note("no picture from the camera yet");
+			return;
+		}
+		time_t t = time(NULL);
+		struct tm tm;
+		localtime_r(&t, &tm);
+		snprintf(enc.path, sizeof(enc.path), "%s/VID_%02d%02d%02d_%02d%02d%02d.mp4",
+			roll_dir, tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
+			tm.tm_hour, tm.tm_min, tm.tm_sec);
+		if (!enc_start(lc_now)) {
+			note("cannot record: no ffmpeg");
+			return;
+		}
+		ui.recording = true;
+		ui.rec_start = ui.rec_last_write = zmc_now_ms();
+		ui.rec_bytes = 0;
+		zmc_haptic("heavy");
+		chrome_redraw_mark();
 		return;
 	}
 	time_t now = time(NULL);
@@ -881,6 +1173,16 @@ static void record_stop(const char *why) {
 		return;
 	}
 	ui.recording = false;
+	if (src.kind == SRC_LIBCAM || enc.running) {
+		enc_stop();
+		if (why && strcmp(why, "recorded") != 0) {
+			note("%s", why);
+		} else {
+			note("saving video (%u frames, %u dropped)", enc.written, enc.dropped);
+		}
+		chrome_redraw_mark();
+		return;
+	}
 	if (ui.rec_fd >= 0) {
 		close(ui.rec_fd);
 		ui.rec_fd = -1;
@@ -900,6 +1202,10 @@ static void frame_arrived(void) {
 		ui.frames = 0;
 		ui.fps_clock = now;
 		chrome_redraw_mark();
+	}
+	if (ui.recording && src.kind == SRC_LIBCAM) {
+		enc_feed(lc_now);
+		return;
 	}
 	if (ui.recording && now - ui.rec_last_write >= 1000 / REC_FPS) {
 		const uint8_t *data = cairo_image_surface_get_data(src.frame);
@@ -1756,6 +2062,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 			int v = dial_index_at(c, x, y);
 			if (v != ui.ctl[c]) {
 				ui.ctl[c] = v;
+				ctl_changed(c);
 				zmc_haptic("tick");
 			}
 		} else if (down == HIT_SHUTTER && ui.mode == MODE_PHOTO) {
@@ -1777,6 +2084,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 		int v = dial_index_at(c, x, y);
 		if (v != ui.ctl[c]) {
 			ui.ctl[c] = v;
+			ctl_changed(c);
 			zmc_haptic("tick");
 		}
 		return true;
@@ -1944,6 +2252,7 @@ static void tick(void) {
 	if (now - last_scene >= FPS_MS) {
 		last_scene = now;
 		save_finish();
+		enc_poll();
 		if (src.kind == SRC_RAW) {
 			uint32_t was = raw.seq;
 			const char *why = raw_poll();
@@ -2138,6 +2447,9 @@ int main(int argc, char **argv) {
 	}
 	int status = zmc_run(&camera, 0);
 	record_stop(NULL);
+	if (enc.running) {	/* let the last video be finished before leaving */
+		pthread_join(enc.thread, NULL);
+	}
 	source_stop();
 	return status;
 }

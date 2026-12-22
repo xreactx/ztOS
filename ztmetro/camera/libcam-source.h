@@ -22,7 +22,11 @@ struct lc_frame {
 };
 /* The newest frame, the caller's until two later ones are given; NULL: none since. */
 const struct lc_frame *lc_next(void);
+/* where a given frame's pixels can be read (fourcc: XRGB8888, BGRA in memory) */
+const uint8_t *lc_pixels(const struct lc_frame *f);
 void lc_focus(void);			/* look for the focus again */
+/* the focus dial: 0 auto, 1 macro, 2 normal, 3 infinity (a lens held there) */
+void lc_lens(int setting);
 /* A photo at the sensor's full size, upright BGRA, malloc'ed. Every lc_frame
  * given before is gone afterwards. */
 uint8_t *lc_photo(int *w, int *h, int *stride);

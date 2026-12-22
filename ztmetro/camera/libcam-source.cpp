@@ -68,7 +68,12 @@ struct Source {
 	enum { AF_OFF, AF_WAIT, AF_SWEEP, AF_REFINE, AF_HOLD } af = AF_OFF;
 	int pos = 0, best = 0, lo = 0, hi = 0, wait = 0, low = 0;
 	double score = 0, held = 0;
+	int fixed = -1;			/* a lens position the focus dial holds, or -1: autofocus */
 } s;
+
+/* where the focus dial's macro, normal and infinity hold the lens: the motor's
+ * range is 0 (far) .. LENS_MAX (near) */
+const int LENS_AT[4] = { -1, 1800, 560, 40 };
 
 int upright_w() { return s.rotation % 180 ? s.h : s.w; }
 int upright_h() { return s.rotation % 180 ? s.w : s.h; }
@@ -395,8 +400,11 @@ bool lc_open(bool front) {
 	/* (a front camera's is fixed: the lens on its bus is the rear one's) */
 	s.lens = front ? -1 : lens_open(s.name);
 	s.hold = false;
-	s.af = s.lens >= 0 ? Source::AF_WAIT : Source::AF_OFF;
+	s.af = s.lens >= 0 && s.fixed < 0 ? Source::AF_WAIT : Source::AF_OFF;
 	s.wait = 15;		/* the exposure first */
+	if (s.lens >= 0 && s.fixed >= 0) {
+		lens_move(s.fixed);
+	}
 	if (!stream_start(VIEW, StreamRole::Viewfinder)) {
 		lc_close();
 		return false;
@@ -441,9 +449,31 @@ const lc_frame *lc_next(void) {
 	return nullptr;
 }
 
+const uint8_t *lc_pixels(const lc_frame *f) {
+	if (!f || f->index < 0 || (size_t)f->index >= s.requests.size()) {
+		return nullptr;
+	}
+	return pixels(s.requests[f->index].get());
+}
+
+void lc_lens(int setting) {
+	std::lock_guard<std::mutex> g(s.lock);
+	s.fixed = setting > 0 && setting < 4 ? LENS_AT[setting] : -1;
+	if (s.lens < 0) {
+		return;
+	}
+	if (s.fixed >= 0) {
+		s.af = Source::AF_OFF;
+		lens_move(s.fixed);
+	} else {
+		s.af = Source::AF_WAIT;
+		s.wait = 0;
+	}
+}
+
 void lc_focus(void) {
 	std::lock_guard<std::mutex> g(s.lock);
-	if (s.lens >= 0) {
+	if (s.lens >= 0 && s.fixed < 0) {
 		s.af = Source::AF_WAIT;
 		s.wait = 0;
 	}
