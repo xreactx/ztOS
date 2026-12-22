@@ -228,6 +228,9 @@ case $1 in
                timeout 3 lxc-attach "${lxc_args[@]}" -- /system/bin/service check waydroidplatform 2>/dev/null | grep -q ': found$'; then
                 settings
                 /usr/local/libexec/ztos-waydroid-audio
+                # the shell's sign that Android is up (ztmetro.c, WD_READY_MARKER):
+                # made here, as root, since /run is not the user's to write in
+                install -m644 /dev/null /run/ztos-waydroid-boot-ready
                 exit 0
             fi
             sleep 1

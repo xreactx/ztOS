@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Start Android at desktop login, wait briefly for readiness, then restore idle freeze.
 set -u
-marker=/run/ztos-waydroid-boot-ready
-rm -f "$marker"
+# its marker (/run/ztos-waydroid-boot-ready) is made by `ztos-waydroid-recover
+# ready`, as root: /run is not ours to write in, and is empty at every boot
 
 if ! sudo -n /usr/local/libexec/ztos-waydroid-recover prepare; then
 	logger -t ztos-waydroid-boot 'container prepare failed; lazy launch remains available'
@@ -26,7 +26,6 @@ fi
 
 if timeout --signal=TERM --kill-after=2 45 \
 	 sudo -n /usr/local/libexec/ztos-waydroid-recover ready; then
-	install -m644 /dev/null "$marker"
 	if ! ztos-waydroid-power idle; then
 		logger -t ztos-waydroid-boot 'Android ready; idle freeze deferred to normal policy'
 	fi
