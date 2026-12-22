@@ -6869,8 +6869,16 @@ static void draw_item(struct zt_server *server, int i) {
 			cairo_set_source_rgb(cr, 1, 1, 1);
 			wd_badge_glyph(cr, g_wd_badge, LIST_ICON - 15, 3, 12);
 		} else if (android_command(it->command)) {
-			/* (an Android app: the robot, where the runtime's badge goes) */
-			cairo_set_source_rgb(cr, 1, 1, 1);
+			/* (an Android app: the robot, where the runtime's badge goes,
+			 * in Android's green, #3DDC84; white on a green accent, where
+			 * the green would not show) */
+			uint32_t a = server->accent;
+			int ar = (a >> 16) & 0xff, ag = (a >> 8) & 0xff, ab = a & 0xff;
+			if (ag > ar && ag > ab) {
+				cairo_set_source_rgb(cr, 1, 1, 1);
+			} else {
+				cairo_set_source_rgb(cr, 0x3d / 255.0, 0xdc / 255.0, 0x84 / 255.0);
+			}
 			android_glyph(cr, LIST_ICON - 15, 3, 12);
 		}
 		set_rgb(cr, shell_fg_color(server));	/* the name: themed, dark on light */
