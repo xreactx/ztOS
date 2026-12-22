@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@
 #include <unistd.h>
 
 #include "zrnmetrocore.h"
+#include "ztos-hw.h"
 
 enum page { PAGE_SERVICES, PAGE_DEVICES, PAGE_DETAIL };
 enum action { ACT_OPEN = 1, ACT_ITEM, ACT_RESTART, ACT_STARTSTOP, ACT_BOOT, ACT_LOAD, ACT_RADIO };
@@ -622,34 +624,106 @@ static bool exists(const char *path) {
 	return access(path, F_OK) == 0;
 }
 
-/* unit: the service or module behind it, whose page a tap opens.
+/* A path, or a pattern (any backlight, any *.gpu) that something matches. */
+static bool present_path(const char *path) {
+	if (!strpbrk(path, "*?[")) {
+		return exists(path);
+	}
+	glob_t g;
+	bool found = glob(path, GLOB_NOSORT, NULL, &g) == 0 && g.gl_pathc > 0;
+	globfree(&g);
+	return found;
+}
+
+/* an input device's bitmap file has this bit set ("<words> ... <lowest>") */
+static bool input_has_bit(const char *leaf, int bit) {
+	glob_t g;
+	char pattern[96];
+	bool found = false;
+	snprintf(pattern, sizeof(pattern), "/sys/class/input/input*/%s", leaf);
+	if (glob(pattern, GLOB_NOSORT, NULL, &g) != 0) {
+		return false;
+	}
+	for (size_t i = 0; i < g.gl_pathc && !found; i++) {
+		char line[256] = "";
+		zmc_read_file(g.gl_pathv[i], line, sizeof(line));
+		/* words of the bitmap, the highest first: the last holds bits 0..63 */
+		char *words[16];
+		int n = 0;
+		for (char *t = strtok(line, " "); t && n < 16; t = strtok(NULL, " ")) {
+			words[n++] = t;
+		}
+		int word = bit / 64;
+		if (word < n) {
+			unsigned long long v = strtoull(words[n - 1 - word], NULL, 16);
+			found = (v >> (bit % 64)) & 1;
+		}
+	}
+	globfree(&g);
+	return found;
+}
+
+/* a screen you touch: an input device that is "direct" (INPUT_PROP_DIRECT) */
+static bool has_touchscreen(void) { return input_has_bit("properties", 1); }
+/* a vibration motor: an input device with force feedback (FF_RUMBLE) */
+static bool has_rumble(void) { return input_has_bit("capabilities/ff", 0x50); }
+/* any supply of type Battery */
+static bool has_battery(void) {
+	glob_t g;
+	bool found = false;
+	if (glob("/sys/class/power_supply/*/type", GLOB_NOSORT, NULL, &g) != 0) {
+		return false;
+	}
+	for (size_t i = 0; i < g.gl_pathc && !found; i++) {
+		char type[32] = "";
+		zmc_read_file(g.gl_pathv[i], type, sizeof(type));
+		found = strncmp(type, "Battery", 7) == 0;
+	}
+	globfree(&g);
+	return found;
+}
+
+/* Each part: what shows it is there (paths or patterns, ztOSIAL's
+ * capability, or a check), so the same list fits every phone.
+ * unit: the service or module behind it, whose page a tap opens; "a|b"
+ * names alternatives (a phone's own one first), the first one listed wins.
  * radio: 1 Wi-Fi, 2 Bluetooth, switched on and off from the row. */
 static const struct device {
-	const char *what, *paths[4], *missing, *unit;
+	const char *what, *paths[5], *missing, *unit;
 	int radio;
+	const char *capability;
+	bool (*check)(void);
 } devices[] = {
-	{ "Display", { "/sys/class/drm/card0-DSI-1", "/sys/class/drm/card1-DSI-1", "/sys/class/graphics/fb0" }, "no panel driver" },
-	{ "Display brightness", { "/sys/class/backlight/s9p-panel/brightness" }, "no backlight device: dimmed in software" },
-	{ "Graphics (Mali-G72)", { "/sys/class/devfreq/17500000.gpu", "/sys/bus/platform/drivers/panfrost" }, "no GPU driver" },
-	{ "Touch screen", { "/sys/bus/i2c/drivers/s6sy761" }, "no touch driver" },
-	{ "Wi-Fi", { "/sys/class/net/wlp1s0", "/sys/class/net/wlan0" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
-	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "zrn-bluetooth.service", 2 },
-	{ "Mobile network", { "/dev/umts_ipc0", "/sys/module/zrn_modem" }, "no modem driver", "ztoscorenetworking-modem.service" },
-	{ "Battery", { "/sys/class/power_supply/max170xx_battery" }, "no fuel gauge" },
-	{ "Charger", { "/sys/class/power_supply/max77705-charger" }, "no charger driver", "zrn-charge.service" },
+	{ "Display", { "/sys/class/drm/card*-DSI-*", "/sys/class/graphics/fb0" }, "no panel driver" },
+	{ "Display brightness", { "/sys/class/backlight/*/brightness" }, "no backlight device: dimmed in software" },
+	{ "Graphics", { "/sys/class/devfreq/*.gpu", "/sys/bus/platform/drivers/panfrost", "/dev/dri/renderD128" }, "no GPU driver" },
+	{ "Touch screen", { "/sys/bus/i2c/drivers/s6sy761" }, "no touch driver", NULL, 0, NULL, has_touchscreen },
+	{ "Wi-Fi", { "/sys/class/net/wlp1s0", "/sys/class/net/wlan*" }, "no Wi-Fi interface", "NetworkManager.service", 1 },
+	{ "Bluetooth", { "/sys/class/bluetooth/hci0" }, "no controller", "zrn-bluetooth.service|bluetooth.service", 2 },
+	{ "Mobile network", { "/dev/umts_ipc0", "/sys/module/zrn_modem", "/sys/class/net/rmnet_ipa0", "/sys/class/net/wwan0" },
+		"no modem driver", "ModemManager.service|ztoscorenetworking-modem.service", 0, "modem" },
+	{ "Battery", { "/sys/class/power_supply/max170xx_battery" }, "no fuel gauge", NULL, 0, NULL, has_battery },
+	{ "Charger", { "/sys/class/power_supply/*charger*", "/sys/class/power_supply/usb" }, "no charger driver", "zrn-charge.service" },
 	{ "Sound", { "/proc/asound/ZrnAbox", "/proc/asound/card0" }, "no sound card", "ztoscirrusaudio.service" },
-	{ "Sensors", { "/sys/module/zrn_bbd", "/run/ztoscsf-sensors/light" }, "no sensor hub", "ztoscsf-sensord.service" },
-	{ "Vibration", { "/sys/module/zrn_haptic" }, "no haptics driver", "zrn_haptic" },
-	{ "Notification light", { "/sys/module/zrn_led" }, "no LED driver", "zrn_led" },
-	{ "Flashlight", { "/sys/class/leds/white:torch" }, "no flash driver" },
+	{ "Sensors", { "/sys/module/zrn_bbd", "/run/ztoscsf-sensors/light", "/run/ztoscsf-sensors/status" }, "no sensor service",
+		"sensor-bridge.service|ztoscsf-sensord.service", 0, "sensors" },
+	{ "Vibration", { "/sys/module/zrn_haptic" }, "no haptics driver", "zrn_haptic", 0, "haptics", has_rumble },
+	{ "Notification light", { "/sys/module/zrn_led", "/sys/class/leds/*:indicator", "/sys/class/leds/*:status" }, "none found", "zrn_led" },
+	{ "Flashlight", { "/sys/class/leds/*:torch", "/sys/class/leds/*:flash" }, "no flash driver" },
 	{ "Camera", { "/dev/video0" }, "not supported yet" },
-	{ "Fingerprint", { NULL }, "not supported: held by the secure world" },
+	{ "Fingerprint", { NULL }, "not supported" },
 	{ "Processor idle states", { "/sys/devices/system/cpu/cpu0/cpuidle" }, "cores only wait for interrupts", "zrn-cpuidle.service" },
 };
 
 static bool device_present(const struct device *d) {
-	for (int i = 0; i < 4 && d->paths[i]; i++) {
-		if (exists(d->paths[i])) {
+	if (d->capability && hw_has(d->capability) == 1) {
+		return true;
+	}
+	if (d->check && d->check()) {
+		return true;
+	}
+	for (int i = 0; i < 5 && d->paths[i]; i++) {
+		if (present_path(d->paths[i])) {
 			return true;
 		}
 	}
@@ -718,11 +792,16 @@ static double draw_services(cairo_t *cr) {
 	return y + 20;
 }
 
+/* the item of this unit, or of the first of "a|b" that is listed */
 static int item_named(const char *id) {
-	for (int i = 0; id && i < n_items; i++) {
-		if (strcmp(items[i].id, id) == 0) {
-			return i;
+	while (id && *id) {
+		size_t len = strcspn(id, "|");
+		for (int i = 0; i < n_items; i++) {
+			if (strlen(items[i].id) == len && strncmp(items[i].id, id, len) == 0) {
+				return i;
+			}
 		}
+		id += len + (id[len] == '|');
 	}
 	return -1;
 }

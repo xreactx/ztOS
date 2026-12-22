@@ -10,9 +10,11 @@
 #ifndef ZTOS_HW_H
 #define ZTOS_HW_H
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef HAVE_ZTOS_IAL
 #include <ztos-ial.h>
 #endif
@@ -88,9 +90,28 @@ static inline const char *hw_charger(void)
 				if ((f = fopen(probe, "r"))) {
 					fclose(f);
 					snprintf(path, sizeof(path), "/sys/class/power_supply/%s", names[i]);
+					return path;
+				}
+			}
+			/* else any supply that is not a battery and has an online state
+			 * (the OnePlus 6T's is pmi8998-charger) */
+			DIR *d = opendir("/sys/class/power_supply");
+			struct dirent *e;
+			while (d && (e = readdir(d))) {
+				char probe[300], type[32] = "";
+				if (e->d_name[0] == '.') continue;
+				snprintf(probe, sizeof(probe), "/sys/class/power_supply/%s/type", e->d_name);
+				if (!(f = fopen(probe, "r"))) continue;
+				if (!fgets(type, sizeof(type), f)) type[0] = 0;
+				fclose(f);
+				if (!strncmp(type, "Battery", 7)) continue;
+				snprintf(probe, sizeof(probe), "/sys/class/power_supply/%s/online", e->d_name);
+				if (access(probe, F_OK) == 0) {
+					snprintf(path, sizeof(path), "/sys/class/power_supply/%s", e->d_name);
 					break;
 				}
 			}
+			if (d) closedir(d);
 		}
 	}
 	return path;
