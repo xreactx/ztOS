@@ -247,12 +247,17 @@ def write_dbus_service(package):
 
 def write_desktops(registry):
     directory = Path(os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share')))/'applications'
+    # the runtime in the name only where an app is in both, to tell them apart
+    # (the app list marks Android apps itself)
+    runtimes = {}
+    for metadata in registry.values():
+        runtimes.setdefault(metadata['package'], set()).add(metadata.get('runtime', 'atl'))
     for metadata in registry.values():
         package, runtime = metadata['package'], metadata.get('runtime', 'atl')
         if runtime == 'atl':
             write_dbus_service(package)
         name = metadata['name'].replace('\n', ' ').replace('\r', ' ').replace('|', '/')
-        if runtime == 'waydroid':
+        if runtime == 'waydroid' and len(runtimes[package]) > 1:
             name += ' (Waydroid)'
         icon = metadata.get('icon', 'applications-other')
         desktop = directory/('ztos-android-'+package+'-'+runtime+'.desktop')

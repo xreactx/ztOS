@@ -5851,6 +5851,37 @@ static bool wd_app_id(const char *id) {
 /* the badge's glyph, s square at x, y, filled in the source colour: an
  * hourglass (its two bulbs between two bars), or a warning triangle with
  * its "!" cut out (what is under it shows through) */
+/* an Android app's mark, Waydroid or ATL: the robot's head (a half disc, two
+ * antennae, the eyes cut out), in an s by s square at x, y */
+static bool android_command(const char *command) {
+	if (command && !strncmp(command, "/usr/local/bin/", 15)) {
+		command += 15;
+	}
+	return command && !strncmp(command, "ztos-android launch ", 20);
+}
+
+static void android_glyph(cairo_t *cr, double x, double y, double s) {
+	double cx = x + s * 0.5, base = y + s * 0.86, r = s * 0.46;
+	cairo_save(cr);
+	cairo_new_path(cr);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_width(cr, s * 0.08);
+	cairo_move_to(cr, cx - r * 0.55, base - r * 0.83);
+	cairo_line_to(cr, cx - r * 0.85, base - r * 1.25);
+	cairo_move_to(cr, cx + r * 0.55, base - r * 0.83);
+	cairo_line_to(cr, cx + r * 0.85, base - r * 1.25);
+	cairo_stroke(cr);
+	cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+	cairo_arc(cr, cx, base, r, M_PI, 2 * M_PI);
+	cairo_close_path(cr);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx - r * 0.42, base - r * 0.45, r * 0.11, 0, 2 * M_PI);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx + r * 0.42, base - r * 0.45, r * 0.11, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
 static void wd_badge_glyph(cairo_t *cr, int kind, double x, double y, double s) {
 	cairo_save(cr);
 	cairo_new_path(cr);
@@ -6837,6 +6868,10 @@ static void draw_item(struct zt_server *server, int i) {
 			/* (the runtime's badge in the square's corner, in its ink) */
 			cairo_set_source_rgb(cr, 1, 1, 1);
 			wd_badge_glyph(cr, g_wd_badge, LIST_ICON - 15, 3, 12);
+		} else if (android_command(it->command)) {
+			/* (an Android app: the robot, where the runtime's badge goes) */
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			android_glyph(cr, LIST_ICON - 15, 3, 12);
 		}
 		set_rgb(cr, shell_fg_color(server));	/* the name: themed, dark on light */
 		draw_text(cr, it->name, FONT_SEMILIGHT, 22, LIST_ICON + 13, 7, w - LIST_ICON - 13, 0, false);
