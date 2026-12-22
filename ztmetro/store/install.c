@@ -207,7 +207,15 @@ static void helper_poll(enum step next_ok) {
 			st.step = next_ok;
 		}
 	} else if (starts_with(what, "failed")) {
-		finish(false, what[6] ? what + 7 : NULL);
+		const char *why = what[6] ? what + 7 : "it did not work";
+		if (st.step == S_DEPS) {
+			/* the app itself was not the trouble yet: say what was going in */
+			char both[600];
+			snprintf(both, sizeof(both), "could not install what it needs (%.80s): %s", st.needs, why);
+			finish(false, both);
+		} else {
+			finish(false, why);
+		}
 	} else {
 		tell();
 	}

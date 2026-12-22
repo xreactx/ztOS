@@ -63,10 +63,31 @@ pacman_run() {
 	if pacman --noconfirm --noprogressbar "$@" >> "$log" 2>&1; then
 		return 0
 	fi
-	if grep -q -e 'failed retrieving file' -e 'error 404' "$log"; then
-		fail "the package lists are out of date: update the phone first"
+	fail "$(pacman_why)"
+}
+
+# What went wrong, in words the person can act on: pacman's own last line is
+# often only "failed to commit transaction", which hides the cause above it.
+pacman_why() {
+	if grep -q 'Landlock is not supported' "$log"; then
+		echo "downloads are blocked: pacman's sandbox needs Landlock, which this phone's kernel lacks"
+	elif grep -q 'switching to sandbox user' "$log"; then
+		echo "downloads are blocked: pacman could not switch to its download user"
+	elif grep -qi -e 'could not resolve host' -e 'failed to connect' -e 'connection timed out' -e 'network is unreachable' "$log"; then
+		echo "could not reach the package server: is the phone online?"
+	elif grep -q -e 'failed retrieving file' -e 'error 404' "$log"; then
+		echo "the package lists are out of date: update the phone first"
+	elif grep -q 'not enough free disk space' "$log"; then
+		echo "not enough free space on the phone"
+	elif grep -q 'target not found' "$log"; then
+		echo "not in the repos ($(sed -n 's/^error: target not found: //p' "$log" | head -3 | tr '\n' ' ')): update the phone, it may be new"
+	elif grep -q -e 'invalid or corrupted package' -e 'signature from .* is' -e 'unknown trust' "$log"; then
+		echo "a package's signature did not check out: update the phone's keys (archlinuxarm-keyring)"
+	else
+		grep '^error:' "$log" | grep -v -e 'failed to commit transaction' -e 'failed to prepare transaction' |
+			tail -1 | cut -c8- | tr -d '\n' | cut -c1-120 | grep . ||
+			grep '^error:' "$log" | tail -1 | cut -c8- | tr -d '\n' | cut -c1-120
 	fi
-	fail "$(grep '^error:' "$log" | tail -1 | cut -c8- | tr -d '\n' | cut -c1-120)"
 }
 
 case $mode/$what in
