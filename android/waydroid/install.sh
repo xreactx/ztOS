@@ -29,7 +29,9 @@ if [[ ${1:---strip} == --strip ]]; then
     "$here/strip-image.sh" "$images/system.img.stock" "$output" | tee "$backup/strip.log"
     mv -T "$output" "$images/system.img"
 fi
-python3 - "$here/waydroid.cfg" <<'PY'
+# then the phone's own (its device overlay's /etc/ztos/waydroid.cfg, if any):
+# the S9's 360x672 app area is not every phone's
+python3 - "$here/waydroid.cfg" /etc/ztos/waydroid.cfg <<'PY'
 import configparser
 import os
 import sys
@@ -37,7 +39,7 @@ path = '/var/lib/waydroid/waydroid.cfg'
 config = configparser.ConfigParser()
 config.read(path)
 new = configparser.ConfigParser()
-new.read(sys.argv[1])
+new.read(sys.argv[1:])  # later files win; a missing one is skipped
 # the ARM64 image's own ABI and names: not for another architecture's image
 arm_only = ('ro.zygote', 'ro.product.cpu.abilist', 'ro.product.cpu.abilist64', 'ro.product.cpu.abilist32',
             'ro.product.device_for_attestation', 'ro.product.name_for_attestation',
