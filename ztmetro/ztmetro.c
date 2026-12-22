@@ -170,6 +170,7 @@ static int nav_h = NAV_BAR_H;
 #define SWIPE		56	/* how far a system gesture has to travel */
 #define SLOP		8	/* movement that turns a tap into a drag */
 #define LONG_PRESS_MS	450
+#define POWER_HOLD_MS	800	/* the power key held this long: the power menu */
 /* A tile or row leans in only once the finger has stayed put this long: shown
  * at once, the start of every scroll pressed the tile under it first */
 #define PRESS_DELAY_MS	80
@@ -1210,6 +1211,10 @@ struct zt_server {
 	int hwkey_held;			/* the nav button whose own key is down; -1: none */
 	bool hwkey_long;		/* ... and held long enough to count as a long press */
 	struct wl_event_source *hwkey_timer;
+	/* the power key: a short press turns the screen off when it is let go,
+	 * a hold of POWER_HOLD_MS brings the power menu up instead */
+	bool power_down, power_long;
+	struct wl_event_source *power_timer;
 
 	/* on-screen keyboard */
 	struct wlr_keyboard vkbd;
@@ -15269,7 +15274,14 @@ static void dialog_handle_action(struct zt_server *server, const char *act) {
         auth_finish(server); return;
     }
 	wlr_log(WLR_INFO, "dialog: executing action '%s'", act);
-	if (strcmp(act, "reboot_recovery") == 0) {
+	if (strcmp(act, "power_off") == 0 || strcmp(act, "power_restart") == 0) {
+		/* the session may (logind, active seat); sudo as the device allows */
+		bool off = act[6] == 'o';
+		note_add(server, "System", off ? "Powering off" : "Restarting", "");
+		run_detached("/bin/sh", "-c", off ?
+			"systemctl poweroff 2>/dev/null || sudo -n systemctl poweroff" :
+			"systemctl reboot 2>/dev/null || sudo -n systemctl reboot", NULL);
+	} else if (strcmp(act, "reboot_recovery") == 0) {
 		pipe_tell("/run/ztoscoru.ctl", "reboot_recovery\n");
 		run_detached("reboot", "recovery", NULL, NULL);
 		run_detached("systemctl", "reboot", NULL, NULL);
@@ -19532,6 +19544,21 @@ static int hwkey_nav(uint32_t keycode) {
 	return -1;
 }
 
+/* The power key held: the power menu, over whatever is up (the lock too).
+ * A tap below it puts it away. */
+static int power_held_fired(void *data) {
+	struct zt_server *server = data;
+	if (!server->power_down || server->power_long || !server->screen_on) {
+		return 0;
+	}
+	server->power_long = true;
+	wlr_log(WLR_INFO, "power key held: the power menu");
+	activity(server);
+	dialog_show(server, "power", "Tap below to cancel.",
+		"power off", "power_off", "restart", "power_restart");
+	return 0;
+}
+
 static int hwkey_held_fired(void *data) {
 	struct zt_server *server = data;
 	if (server->hwkey_held >= 0 && !server->hwkey_long) {
@@ -19635,15 +19662,33 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (event->keycode == KEY_POWER) {
-		/* the power key sleeps and wakes the screen, and goes no further */
+		/* the power key wakes the screen at once; with the screen on, a short
+		 * press turns it off when let go and a hold brings up the power menu
+		 * (power_held_fired); it goes no further */
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-			/* blank at the ear: the screen goes off properly (the display
-			 * is already dark; screen_set does the rest) */
-			server->prox_blank = false;
-			server->prox_guard_until = 0;
-			screen_set(server, !server->screen_on);
-			if (server->screen_on) {
-				activity(server);
+			if (!server->screen_on || server->prox_blank) {
+				/* blank at the ear: the screen goes off properly (the
+				 * display is already dark; screen_set does the rest) */
+				bool wake = !server->screen_on;
+				server->prox_blank = false;
+				server->prox_guard_until = 0;
+				screen_set(server, wake);
+				if (wake) {
+					activity(server);
+				}
+				return;
+			}
+			server->power_down = true;
+			server->power_long = false;
+			wl_event_source_timer_update(server->power_timer, POWER_HOLD_MS);
+		} else if (server->power_down) {
+			server->power_down = false;
+			wl_event_source_timer_update(server->power_timer, 0);
+			if (!server->power_long) {
+				if (server->dialog_open && !strcmp(server->dialog_act1, "power_off")) {
+					dialog_close(server);
+				}
+				screen_set(server, false);
 			}
 		}
 		return;
@@ -24997,6 +25042,7 @@ int main(int argc, char *argv[]) {
 
 	server.long_press_timer = wl_event_loop_add_timer(server.loop, long_press_fired, &server);
 	server.hwkey_timer = wl_event_loop_add_timer(server.loop, hwkey_held_fired, &server);
+	server.power_timer = wl_event_loop_add_timer(server.loop, power_held_fired, &server);
 	server.press_timer = wl_event_loop_add_timer(server.loop, press_fired, &server);
 	server.key_repeat_timer = wl_event_loop_add_timer(server.loop, key_repeat_fired, &server);
 	server.repeat_index = -1;
