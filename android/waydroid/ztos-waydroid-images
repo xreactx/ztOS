@@ -126,6 +126,17 @@ def have_images():
     return (IMAGES / 'system.img').exists() and (IMAGES / 'vendor.img').exists()
 
 
+def configured_images():
+    """Where an existing Waydroid config takes its images from ('' without one)."""
+    import configparser
+    config = configparser.ConfigParser()
+    try:
+        config.read(CONFIG)
+        return config.get('waydroid', 'images_path', fallback='')
+    except configparser.Error:
+        return ''
+
+
 def installed():
     if INSTALLED.exists():
         return True
@@ -145,6 +156,12 @@ def main():
             not (IMAGES / 'system.img.stock').exists():
         # images and a Waydroid made by hand, never touched by install.sh
         say('images already in place (not set up by ztOS): kept as they are')
+    elif CONFIG.exists() and not STARTED.exists() and \
+            os.path.realpath(configured_images()) != os.path.realpath(IMAGES):
+        # a Waydroid made by hand on images of its own (a GApps one, say): its
+        # settings are not ours to change. install.sh's would break it (its
+        # ro.zygote=zygote64 needs the init file strip-image.sh adds).
+        say(f'Waydroid set up by hand on {configured_images()}: kept as it is')
     else:
         STARTED.parent.mkdir(parents=True, exist_ok=True)
         STARTED.write_text('started\n')
