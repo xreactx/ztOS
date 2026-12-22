@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -786,6 +788,39 @@ static void dirs_init(void) {
 
 /* What the folders look like from outside: when this is the same as last time,
  * nothing was installed or removed. */
+/* Until an application folder changes, or PERIOD_S at most: an app installed
+ * (an Android one: Waydroid writes its launcher file) shows in the list at
+ * once, not at the next pass. A folder that is not there yet (Flatpak's) is
+ * not watched; the passes still find it. Watches are made again each time, so
+ * a folder that came, or was made anew, is watched from then on. */
+static void wait_for_change(void) {
+	int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	int watched = 0;
+	for (int i = 0; fd >= 0 && i < n_app_dirs; i++) {
+		if (inotify_add_watch(fd, app_dirs[i], IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM |
+				IN_CLOSE_WRITE | IN_ATTRIB) >= 0) {
+			watched++;
+		}
+	}
+	if (!watched) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		sleep(PERIOD_S);
+		return;
+	}
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	if (poll(&pfd, 1, PERIOD_S * 1000) > 0) {
+		/* an install writes several files: let them all land, then scan once */
+		char buf[4096];
+		do {
+			while (read(fd, buf, sizeof(buf)) > 0) {
+			}
+		} while (poll(&pfd, 1, 300) > 0);
+	}
+	close(fd);
+}
+
 static uint64_t dirs_stamp(void) {
 	uint64_t stamp = 1469598103934665603ull;
 	for (int i = 0; i < n_app_dirs; i++) {
@@ -950,6 +985,6 @@ int main(int argc, char **argv) {
 		if (getppid() == 1) {
 			return 0;	/* the shell that started us is gone */
 		}
-		sleep(PERIOD_S);
+		wait_for_change();
 	}
 }

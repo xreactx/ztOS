@@ -1,0 +1,14 @@
+[Unit]
+Description=Bring Android apps into the app list as they are installed or removed
+
+# Waydroid writes (or removes) ~/.local/share/applications/waydroid.PKG.desktop
+# when an app is installed inside Android (Aptoide, Aurora Store) or removed:
+# sync then, not at network.py's once-a-minute pass, which stays as the fallback.
+# The sync writes its own entries in the same folder only when something
+# changed, so it triggers itself at most once more, and that run changes nothing.
+[Path]
+PathChanged=%h/.local/share/applications
+Unit=ztos-android-sync.service
+
+[Install]
+WantedBy=default.target

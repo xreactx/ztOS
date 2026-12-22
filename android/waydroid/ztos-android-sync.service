@@ -1,0 +1,7 @@
+[Unit]
+Description=Bring Android apps into the app list (ztos-android sync)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ztos-android sync
+Nice=10
