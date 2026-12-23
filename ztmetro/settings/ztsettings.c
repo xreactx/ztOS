@@ -2420,7 +2420,11 @@ static void bt_ready(int fd, void *data) {
 	pclose(bt_pipe);
 	bt_pipe = NULL;
 	bt_buf[bt_len] = 0;
+	/* an answer from before a tap still waiting (bt_next): the switch
+	 * keeps showing what the tap asked for */
+	bool asked = bt.on;
 	bt_parse(bt_buf);
+	if (bt_next[0]) bt.on = asked;
 	bt.loading = false;
 	zmc_busy(false);
 	if (bt_next[0]) {
@@ -2565,10 +2569,28 @@ static double draw_bluetooth(cairo_t *cr) {
 	return y + 20;
 }
 
-/* While the page is open: look again every 15 s (8 s of searching). */
+/* Whether Bluetooth is on, as ztos-bt-state wrote it (every 2 s). */
+static bool bt_file_on(void) {
+	char path[160], line[64] = "";
+	const char *run = getenv("XDG_RUNTIME_DIR");
+	snprintf(path, sizeof(path), "%s/ztos-bt", run ? run : "/tmp");
+	zmc_read_file(path, line, sizeof(line));	/* first line: on=0|1 */
+	return strcmp(line, "on=1") == 0;
+}
+
+/* While the page is open, every 2 s: Bluetooth switched elsewhere (the
+ * shade, Devices) shows here within seconds, on or off. Every 16 s it looks
+ * again in full, with 8 s of searching while it is on. */
+static int bt_ticks;
+
 static void bt_tick(void) {
-	if (zmc.page == PAGE_BLUETOOTH && bt.on && bt_menu < 0) {
-		bt_refresh("bluetoothctl --timeout 8 scan on >/dev/null 2>&1");
+	if (zmc.page != PAGE_BLUETOOTH || bt_menu >= 0) {
+		return;
+	}
+	if (++bt_ticks % 8 == 0) {
+		bt_refresh(bt.on ? "bluetoothctl --timeout 8 scan on >/dev/null 2>&1" : NULL);
+	} else if (!bt_pipe && !bt_acting && !bt_next[0] && bt_file_on() != bt.on) {
+		bt_refresh(NULL);
 	}
 }
 
@@ -3930,9 +3952,11 @@ static void activate(int action, int arg) {
 	case ACT_BT_POWER:
 		bt.on = !bt.on;
 		bt.status[0] = 0;
-		bt_refresh(bt.on ? "bluetoothctl power on >/dev/null 2>&1; bluetoothctl discoverable on >/dev/null 2>&1; "
+		/* bt_act: a search under way (8 s from opening the page) is cut
+		 * short for it; bt_refresh would drop the tap */
+		bt_act(bt.on ? "bluetoothctl power on >/dev/null 2>&1; bluetoothctl discoverable on >/dev/null 2>&1; "
 			"bluetoothctl --timeout 8 scan on >/dev/null 2>&1" :
-			"bluetoothctl power off >/dev/null 2>&1");
+			"bluetoothctl power off >/dev/null 2>&1", NULL);
 		break;
 	case ACT_BT_MENU_CLOSE:
 		bt_menu = -1;
@@ -4603,7 +4627,8 @@ static void arrived(int page) {
 		bt.status[0] = 0;
 		bt_menu = -1;
 		bt_refresh("bluetoothctl discoverable on >/dev/null 2>&1; bluetoothctl --timeout 8 scan on >/dev/null 2>&1");
-		zmc_every(15000, bt_tick);
+		bt_ticks = 0;
+		zmc_every(2000, bt_tick);
 	} else if (page == PAGE_MAIN) {
 		bt_refresh(NULL);	/* the hub's line says whether it is on */
 	}

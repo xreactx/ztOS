@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "zrnmetrocore.h"
@@ -814,6 +815,30 @@ static bool bluetooth_on(void) {
 	return strcmp(line, "on=1") == 0;
 }
 
+/* The Bluetooth switch as drawn. ztos-bt-state writes its file every 2 s, so
+ * after a change (here or elsewhere) the file can be behind: a tap goes by the
+ * switch the user saw, not by a newer read of the file, or "on" could be sent
+ * as "off". After a tap the switch shows the new state until the file agrees,
+ * for at most 6 s (a change that failed shows the truth again). */
+static int bt_want = -1;
+static double bt_want_at;
+static bool bt_drawn;	/* the switch on the screen now */
+
+static double now_s(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static bool bluetooth_shown(void) {
+	bool on = bluetooth_on();
+	if (bt_want >= 0 && on != (bt_want == 1) && now_s() - bt_want_at < 6) {
+		return bt_want == 1;
+	}
+	bt_want = -1;
+	return on;
+}
+
 static double draw_devices(cairo_t *cr) {
 	double y = zmc_pivot_next(cr, "devices", "services", ACT_OPEN, PAGE_SERVICES);
 	for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
@@ -823,14 +848,14 @@ static double draw_devices(cairo_t *cr) {
 		const char *detail = in ? "working" : d->missing;
 		if (d->radio == 1 && in && !wifi_on) {
 			detail = "switched off";
-		} else if (d->radio == 2 && in && !bluetooth_on()) {
+		} else if (d->radio == 2 && in && !bluetooth_shown()) {
 			detail = "switched off";
 		}
 		double top = y;
 		y = row(cr, y, d->what, detail, in ? ST_RUNNING : ST_MISSING, 0, 0);
 		double hit_w = zmc.width;
 		if (d->radio && in) {
-			bool on = d->radio == 1 ? wifi_on : bluetooth_on();
+			bool on = d->radio == 1 ? wifi_on : (bt_drawn = bluetooth_shown());
 			zmc_toggle(cr, zmc.width - ZMC_MARGIN - 56, top + 12, on);
 			zmc_add_hit(zmc.width - 96, top - 2, 96, 52, ACT_RADIO, d->radio);
 			hit_w -= 96;
@@ -937,7 +962,13 @@ static void activate(int action, int arg) {
 			job_run(-1, "Wi-Fi", wifi_on ? "nmcli radio wifi off" : "nmcli radio wifi on");
 			wifi_on = !wifi_on;	/* shown at once; the next refresh confirms it */
 		} else {
-			job_run(-1, "Bluetooth", bluetooth_on() ? "bluetoothctl power off" : "bluetoothctl power on");
+			bool on = !bt_drawn;	/* the opposite of the switch the user saw */
+			bool idle = job.pid <= 0;	/* job_run starts nothing while a job runs */
+			job_run(-1, "Bluetooth", on ? "bluetoothctl power on" : "bluetoothctl power off");
+			if (idle && job.pid > 0) {
+				bt_want = on;
+				bt_want_at = now_s();
+			}
 		}
 	}
 }
