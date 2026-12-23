@@ -300,7 +300,15 @@ static float g_turn_gap_ms = 170.0f, g_app_in_ms = 520.0f;
 #define FONT_REGULAR	"Segoe UI, Selawik, Open Sans, Noto Sans, sans-serif"
 #define FONT_SEMIBOLD	"Segoe UI Semibold, Selawik Semibold, Open Sans Semibold, sans-serif"
 
-enum tile_size { TILE_SMALL, TILE_MEDIUM, TILE_WIDE };
+/* in Start's cells, across x down: small 1x1, medium 2x2, wide 4x2, large 4x4
+ * (Windows Phone 8.1's large tile: two wide ones, one over the other) */
+enum tile_size { TILE_SMALL, TILE_MEDIUM, TILE_WIDE, TILE_LARGE };
+static inline int tile_cw(enum tile_size size) {
+	return size == TILE_SMALL ? 1 : size == TILE_MEDIUM ? 2 : 4;
+}
+static inline int tile_ch(enum tile_size size) {
+	return size == TILE_SMALL ? 1 : size == TILE_LARGE ? 4 : 2;
+}
 
 /* Something the shell drew, as a texture. */
 struct zt_layer {
@@ -5144,7 +5152,7 @@ static void load_tiles(struct zt_server *server) {
 			} else {
 				at_r = at_c = -1;
 			}
-			add_tile(server, s[0] == 's' ? TILE_SMALL : s[0] == 'w' ? TILE_WIDE : TILE_MEDIUM,
+			add_tile(server, s[0] == 's' ? TILE_SMALL : s[0] == 'w' ? TILE_WIDE : s[0] == 'l' ? TILE_LARGE : TILE_MEDIUM,
 				trim(color), trim(label), trim(icon), trim(command));
 			if (at_r >= 0 && at_c >= 0 && at_r < MAX_TILES * 2 - 2 && at_c < MAX_UNITS &&
 					server->n_tiles > 0) {
@@ -5247,8 +5255,8 @@ static int place_tiles_free(struct zt_server *server, bool *taken, double unit, 
 				continue;
 			}
 			struct tile *t = &server->tiles[i];
-			int cw = t->size == TILE_SMALL ? 1 : t->size == TILE_MEDIUM ? 2 : 4;
-			int ch = t->size == TILE_SMALL ? 1 : 2;
+			int cw = tile_cw(t->size);
+			int ch = tile_ch(t->size);
 			int r = -1, c = -1;
 			if (pass == 0) {
 				/* its own place */
@@ -5334,8 +5342,8 @@ static void place_tiles(struct zt_server *server) {
 	}
 	for (int i = 0; i < server->n_tiles && !any_pos; i++) {
 		struct tile *t = &server->tiles[i];
-		int cw = t->size == TILE_SMALL ? 1 : t->size == TILE_MEDIUM ? 2 : 4;
-		int ch = t->size == TILE_SMALL ? 1 : 2;
+		int cw = tile_cw(t->size);
+		int ch = tile_ch(t->size);
 		/* A small tile goes into a medium tile's place, four to each: top
 		 * left, top right, bottom left, bottom right; the first such place
 		 * with room, so that small tiles always stand as a block and never
@@ -5362,6 +5370,9 @@ static void place_tiles(struct zt_server *server) {
 		}
 		for (int cell = 0; t->size != TILE_SMALL; cell++) {
 			int r = cell / server->units, c = cell % server->units;
+			if (r + ch > TILE_ROWS) {
+				break;	/* no room left in the grid (a tile too many: not shown) */
+			}
 			/* medium and wide tiles sit on even cells, like the original */
 			if (c + cw > server->units || (cw > 1 && c % 2) || (ch > 1 && r % 2)) {
 				continue;
@@ -5426,7 +5437,7 @@ static void place_tiles(struct zt_server *server) {
 
 /* Start as it is now, into the tiles file. */
 static void save_tiles(struct zt_server *server) {
-	static const char *sizes[] = { "small", "medium", "wide" };
+	static const char *sizes[] = { "small", "medium", "wide", "large" };
 	char path[512], tmp[520];
 	const char *home = getenv("HOME");
 	snprintf(path, sizeof(path), "%s/.config/ztmetro", home ? home : "");
@@ -5960,6 +5971,10 @@ static void draw_tile(struct zt_server *server, int i) {
 	double k = t->icon[0] == '@' ? 0.86 : 1.0;
 	if (t->size == TILE_SMALL) {
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.56 * k);
+	} else if (t->size == TILE_LARGE) {
+		/* the wide tile's icon, a little above the middle of the square */
+		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h * 0.46, t->h / 2 * 0.46 * k);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
 	} else {
 		/* icon slightly above centre, label at the bottom left */
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h * 0.44, t->h * 0.46 * k);
@@ -6068,8 +6083,8 @@ static int tile_for_key(struct zt_server *server, const char *key) {
 static bool retro_on(struct zt_server *server);
 
 /* where back line k sits on a tile, points */
-#define BACK_LINE_SIZE(t)	((t)->size == TILE_WIDE ? 17.0 : (t)->live_value[0] ? 12.5 : 15.0)
-#define BACK_VALUE_SIZE(t)	((t)->size == TILE_WIDE ? 32.0 : 20.0)
+#define BACK_LINE_SIZE(t)	((t)->size >= TILE_WIDE ? 17.0 : (t)->live_value[0] ? 12.5 : 15.0)
+#define BACK_VALUE_SIZE(t)	((t)->size >= TILE_WIDE ? 32.0 : 20.0)
 #define BACK_LINE_Y(t, k)	((t)->back_y + (k) * (BACK_LINE_SIZE(t) + 5))
 
 static void draw_tile_back(struct zt_server *server, int i) {
@@ -14526,7 +14541,7 @@ static void tile_drag(struct zt_server *server, struct touch_point *p) {
 	double gutter = round(server->width * 0.02), margin = 2 * gutter;
 	double unit = (server->width - 2 * margin - (server->units - 1) * gutter) / server->units;
 	double pitch = unit + gutter;
-	int cw = t->size == TILE_SMALL ? 1 : t->size == TILE_MEDIUM ? 2 : 4;
+	int cw = tile_cw(t->size);
 	int r, c;
 	if (cw == 1) {
 		c = (int)floor((left + t->w / 2 - margin + gutter / 2) / pitch);
@@ -14563,11 +14578,12 @@ static void tile_drag(struct zt_server *server, struct touch_point *p) {
 	damage(server);
 }
 
-/* The next size: small, medium, wide, and small again. */
+/* The next size: small, medium, wide, large, and small again. */
 static void tile_resize(struct zt_server *server, int index) {
 	tiles_rest(server);
 	struct tile *t = &server->tiles[index];
-	t->size = t->size == TILE_SMALL ? TILE_MEDIUM : t->size == TILE_MEDIUM ? TILE_WIDE : TILE_SMALL;
+	t->size = t->size == TILE_SMALL ? TILE_MEDIUM : t->size == TILE_MEDIUM ? TILE_WIDE :
+		t->size == TILE_WIDE ? TILE_LARGE : TILE_SMALL;
 	tiles_replace(server);
 	t->off_x = t->off_y = 0;	/* it changes shape where it stands */
 	draw_tile(server, index);
@@ -23575,7 +23591,7 @@ static void render_frame(struct zt_server *server) {
 			float bx = cx + (float)t->w / 2 * grow - BADGE / 2.0f - 4;
 			bx = fminf(bx, (float)server->width - BADGE - 2);	/* on the screen */
 			float a = (server->edit_t - 0.3f) / 0.7f;
-			struct zt_layer *size_badge = t->size == TILE_WIDE ? &server->badge_shrink : &server->badge_grow;
+			struct zt_layer *size_badge = t->size == TILE_LARGE ? &server->badge_shrink : &server->badge_grow;
 			if (diffuse > 0.0f) {
 				frost_note_layer(server, &scan, &server->badge_unpin, bx,
 					cy - (float)t->h / 2 * grow - BADGE / 2.0f + 4, a);
