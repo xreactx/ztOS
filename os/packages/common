@@ -32,6 +32,8 @@ pango
 librsvg
 pixman
 gdk-pixbuf2
+# PDF Reader (ztreader) draws pages with it
+poppler-glib
 # djxl: Settings turns GNOME's .jxl backgrounds into PNG (librsvg does .svg)
 libjxl
 # the Secret Service (org.freedesktop.secrets) for apps that keep secrets

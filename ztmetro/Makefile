@@ -19,7 +19,7 @@ $(info removed programs built for another machine, to build them here: $(FOREIGN
 endif
 
 all: auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps settings/ztsettings devtest/zrndevtest devices/ztdevices perfd/zrnperfd touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd \
-	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles splash/ztos-splash \
+	coru/ztoscoru notifyd/ztnotifyd phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader splash/ztos-splash \
 	store/ztstore power/ztpower camera/ztcamera sound/ztsound osial/ztosial \
 	passcoded/zrn-passcoded passcoded/zrn-passcode keyring/zrn-keyring
 
@@ -111,6 +111,12 @@ devices/ztdevices: devices/ztdevices.c $(CORE_DEPS)
 # File browser: the same ZrnMetroCore pages, tilt and turnstile transitions.
 files/ztfiles: files/ztfiles.c $(CORE_DEPS)
 	$(APP_BUILD) $(shell pkg-config --cflags gio-2.0) -o $@ files/ztfiles.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs gio-2.0)
+
+photos/ztphotos: photos/ztphotos.c $(CORE_DEPS)
+	$(APP_BUILD) -pthread -o $@ photos/ztphotos.c $(CORE) $(APP_LIBS) -pthread
+
+reader/ztreader: reader/ztreader.c $(CORE_DEPS)
+	$(APP_BUILD) -pthread $(shell pkg-config --cflags poppler-glib) -o $@ reader/ztreader.c $(CORE) $(APP_LIBS) $(shell pkg-config --libs poppler-glib) -pthread
 
 # OSIAL Management: ztOSIAL's interfaces, whether they answer, and the device's capabilities
 osial/ztosial: osial/ztosial.c $(CORE_DEPS)
@@ -258,6 +264,13 @@ install: check-arch
 	install -Dm755 files/ztfiles /usr/local/bin/ztfiles
 	install -Dm644 files/ztfiles.desktop /usr/local/share/applications/ztfiles.desktop
 	install -Dm644 files/ztfiles.svg /usr/local/share/icons/hicolor/scalable/apps/ztfiles.svg
+	install -Dm755 photos/ztphotos /usr/local/bin/ztphotos
+	install -Dm644 photos/ztphotos.desktop /usr/local/share/applications/ztphotos.desktop
+	install -Dm644 photos/ztphotos.svg /usr/local/share/icons/hicolor/scalable/apps/ztphotos.svg
+	install -Dm755 reader/ztreader /usr/local/bin/ztreader
+	install -Dm644 reader/ztreader.desktop /usr/local/share/applications/ztreader.desktop
+	install -Dm644 reader/ztreader.svg /usr/local/share/icons/hicolor/scalable/apps/ztreader.svg
+	-update-desktop-database /usr/local/share/applications	# (the picture and PDF types: Files opens them with these)
 	install -Dm755 sound/ztsound /usr/local/bin/ztsound
 	install -Dm644 sound/ztsound.desktop /usr/local/share/applications/ztsound.desktop
 	install -Dm644 sound/ztsound.svg /usr/local/share/icons/hicolor/scalable/apps/ztsound.svg
@@ -325,7 +338,7 @@ install-desktop: $(DESKTOP)
 
 clean:
 	rm -f sound/ztsound osial/ztosial auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps xdg-shell-protocol.h settings/ztsettings devtest/zrndevtest devices/ztdevices power/ztpower perfd/zrnperfd passcoded/zrn-passcoded passcoded/zrn-passcode touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd coru/ztoscoru notifyd/ztnotifyd splash/ztos-splash \
-		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
+		phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
 		core/xdg-shell-client-protocol.h core/xdg-shell-protocol.c
 
 # Uses a private Wayland seat; does not touch the running compositor or display.

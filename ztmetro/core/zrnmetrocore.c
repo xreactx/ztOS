@@ -3008,6 +3008,24 @@ static double page_y(double y) {
 }
 
 static int32_t app_touch_id = -1;	/* a finger the app took (zmc_app.touch) */
+/* more fingers alongside it, for an app that asks for them (.multitouch) */
+#define APP_MORE 3
+static int32_t app_more[APP_MORE] = { -1, -1, -1 };
+
+static int app_more_slot(int32_t id) {
+	for (int i = 0; i < APP_MORE; i++) if (app_more[i] == id) return i;
+	return -1;
+}
+
+/* the app's other fingers go too (touch_cancel) */
+static void app_more_cancel(void) {
+	for (int i = 0; i < APP_MORE; i++) {
+		if (app_more[i] < 0) continue;
+		int32_t id = app_more[i];
+		app_more[i] = -1;
+		zmc.app->touch(3, id, 0, 0, 0);
+	}
+}
 
 static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
 		struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
@@ -3018,6 +3036,13 @@ static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint
 		/* a finger does not wait for the page to finish gliding in */
 		zmc.anim_start = now_ms() - zmc.anim_total;
 		present();
+	}
+	/* another finger while the app has one: its, if it wants more */
+	if (zmc.app->multitouch && app_touch_id >= 0) {
+		int slot = app_more_slot(-1);
+		if (slot >= 0 && zmc.app->touch(0, id, wl_fixed_to_double(x), wl_fixed_to_double(y), time))
+			app_more[slot] = id;
+		return;
 	}
 	/* the app's own territory: it takes the finger whole */
 	if (zmc.app->touch && !zmc.anim_active && !zmc.touching && app_touch_id < 0 &&
@@ -3095,6 +3120,20 @@ static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32
 	}
 	if (id == app_touch_id) {
 		app_touch_id = -1;
+		zmc.app->touch(2, id, 0, 0, time);
+		/* a finger still down carries on as the app's first */
+		for (int i = 0; i < APP_MORE; i++) {
+			if (app_more[i] >= 0) {
+				app_touch_id = app_more[i];
+				app_more[i] = -1;
+				break;
+			}
+		}
+		return;
+	}
+	int more = app_more_slot(id);
+	if (id >= 0 && more >= 0) {
+		app_more[more] = -1;
 		zmc.app->touch(2, id, 0, 0, time);
 		return;
 	}
@@ -3177,7 +3216,7 @@ static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int3
 	if (board_touch_motion(id, wl_fixed_to_double(x), wl_fixed_to_double(y))) {
 		return;
 	}
-	if (id == app_touch_id) {
+	if (id == app_touch_id || (id >= 0 && app_more_slot(id) >= 0)) {
 		zmc.app->touch(1, id, wl_fixed_to_double(x), wl_fixed_to_double(y), time);
 		return;
 	}
@@ -3246,6 +3285,7 @@ static void touch_cancel(void *data, struct wl_touch *touch) {
 		app_touch_id = -1;
 		zmc.app->touch(3, id, 0, 0, 0);
 	}
+	app_more_cancel();
 	zmc.touching = false;
 	if (zmc.press_to > 0) {
 		press_set(0);
@@ -3818,6 +3858,7 @@ static bool zmc_apply_resize(void) {
 		app_touch_id = -1;
 		zmc.app->touch(3, id, 0, 0, 0);
 	}
+	app_more_cancel();
 	if (zmc.touching && zmc.sliding && zmc.app->slide && zmc.slider.w > 0) {
 		int value = (int)lround((zmc.last_y - zmc.slider.x) / zmc.slider.w * 100);
 		zmc.app->slide(zmc.slider.action, value < 0 ? 0 : value > 100 ? 100 : value, true);

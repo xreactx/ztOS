@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=PDF Reader
+Comment=Read PDF documents
+Exec=ztreader %f
+Terminal=false
+Type=Application
+Icon=ztreader
+Categories=Office;Viewer;
+MimeType=application/pdf;

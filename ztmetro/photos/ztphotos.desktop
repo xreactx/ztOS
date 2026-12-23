@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Photos
+Comment=See your pictures
+Exec=ztphotos %f
+Terminal=false
+Type=Application
+Icon=ztphotos
+Categories=Graphics;Viewer;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/svg+xml;image/jxl;image/avif;image/x-icon;image/vnd.microsoft.icon;image/x-tga;image/x-portable-pixmap;image/x-portable-anymap;
