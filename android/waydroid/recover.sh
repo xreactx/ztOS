@@ -137,6 +137,29 @@ case $1 in
         ztos_as_user WAYLAND_DISPLAY=wayland-0 \
             timeout 60 waydroid app remove "$2"
         ;;
+    # An app Android still has, back in front (ztmetro's switcher, a card
+    # whose window Android took away): its task brought forward as a home
+    # screen does, with none of a launch's checks (prepare, ready, `waydroid
+    # app launch`: ~5 s, 2026-12-23). Exit 3: Android is not up, launch it.
+    front)
+        [[ $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] || exit 2
+        case $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) in
+            RUNNING) ;;
+            FROZEN|FREEZING)
+                # (lxc's own: `waydroid container unfreeze` is ~0.8 s of Python)
+                lxc-unfreeze "${lxc_args[@]}" 2>/dev/null ||
+                    timeout 5 waydroid container unfreeze || true
+                ;;
+            *) exit 3 ;;
+        esac
+        [[ $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) == RUNNING ]] || exit 3
+        android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
+            cmd input keyevent KEYCODE_WAKEUP
+            c=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER '"$2"' | tail -n 1)
+            case $c in */*) ;; *) exit 3 ;; esac
+            am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n "$c"' \
+            >/dev/null 2>&1	# (lxc-attach takes over the files it writes to: the shell's log was root's)
+        ;;
     close)
         [[ $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] || exit 2
         env XDG_RUNTIME_DIR="$ZTOS_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="unix:path=$ZTOS_RUNTIME_DIR/bus" WAYLAND_DISPLAY=wayland-0 \

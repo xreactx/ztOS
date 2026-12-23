@@ -410,6 +410,7 @@ struct zt_toplevel {
 	bool waydroid_ime;	/* Android IME visibility drives the host keyboard */
 	bool waydroid_boot;	/* temporary boot surface, never an app */
 	uint32_t commit_ms;	/* when it last committed a buffer */
+	uint32_t shown_ms;	/* when it last came in front (the switcher's order) */
 	char launch_command[256];	/* survives launcher exit / D-Bus handoff */
 	/* an SDK app, first time up: kept out of sight behind "Loading..." until
 	 * it says "ready" (its pages built, its entrance prepared), so that its
@@ -11154,6 +11155,8 @@ static void waydroid_power_request(const char *state) {
 	}
 }
 
+static void ghost_snap(struct zt_server *server, struct zt_toplevel *t);
+
 static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel) {
     bg_reload();
     if (toplevel) toplevel->background_hidden = false;
@@ -11169,6 +11172,9 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 		}
 	}
 	wl_event_source_timer_update(server->launch_timer, 0);
+	if (previous && previous != toplevel) {
+		ghost_snap(server, previous);	/* (an Android app: its card, if Android takes its window) */
+	}
 	server->shown = toplevel;
 	waydroid_rewaking = false;
 	const char *runtime_app_id = toplevel && toplevel->xdg_toplevel ?
@@ -11281,6 +11287,7 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 		return;
 	}
 	wlr_log(WLR_INFO, "showing app '%s'", app_name(toplevel));
+	toplevel->shown_ms = now_ms();
 	wl_list_remove(&toplevel->link);
 	wl_list_insert(&server->toplevels, &toplevel->link);
 	struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
@@ -11393,6 +11400,12 @@ static void close_inherited(void) {
 	close_range(3, ~0U, 0);
 }
 
+/* A ghost's app (the switcher) brought back: its Android task forward at
+ * once (ztos-waydroid-recover front, ~0.9 s from frozen) rather than through
+ * a launch's checks (~5 s), the launch itself only if Android is not up. The
+ * command waited for stays the app's own, so that its window is the one. */
+static char g_front_pkg[128];
+
 static void launch_core(struct zt_server *server, const char *command) {
     struct zt_toplevel *existing;
     wl_list_for_each(existing, &server->toplevels, link) {
@@ -11466,6 +11479,10 @@ static void launch_core(struct zt_server *server, const char *command) {
 	snprintf(e_speed, sizeof(e_speed), "ZTMETRO_MENU_SPEED=%u", server->menu_speed);
 	snprintf(e_slow, sizeof(e_slow), "ZTMETRO_SLOW_MOTION=%s", server->slow_motion ? "1" : "0");
 	snprintf(line, sizeof(line), "exec %s", command);	/* exec, so that the pid we remember is the app's own */
+	if (g_front_pkg[0]) {
+		snprintf(line, sizeof(line), "sudo -n /usr/local/libexec/ztos-waydroid-recover front %s || exec %s",
+			g_front_pkg, command);
+	}
 	extern char **environ;
 	int n_env = 0;
 	while (environ[n_env]) n_env++;
@@ -11684,13 +11701,229 @@ static void snap(struct zt_server *server, float *value, float to) {
 	animate(server, value, to, 1, 0, true);
 }
 
+/* ---- Android apps whose window Android took away -------------------------
+ *
+ * Waydroid draws only the Android task in front: an Android app opened over
+ * another takes the other's window away, that app still running behind it
+ * (2026-12-23: Aptoide's card went from the switcher when 2048 opened, its
+ * process alive, and coming back to it went through a launch). Such an app
+ * keeps its card, a ghost: its icon on the accent, under its name. Picked,
+ * it is launched, which brings Android's task back as it was left; thrown
+ * off (or the trash can), it is force-stopped as a card with a window is. */
+#define GHOST_MAX	6
+struct wd_ghost {
+	bool used;
+	char app_id[128];	/* "waydroid.PACKAGE" */
+	char command[256];	/* its launch */
+	uint32_t shown_ms;	/* when it was last in front */
+	struct zt_layer face;	/* (made as the switcher opens) */
+};
+static struct wd_ghost g_ghost[GHOST_MAX];
+static int g_card_ghost[MAX_CARDS];	/* card i: a ghost's slot, or -1 for a window */
+
+static struct zt_server *g_ghost_server;	/* (for GL, where a call has no server) */
+
+/* Each Android app's last frame, by its app_id: Android may show an app
+ * again in a new window for a moment (opening another app, 2026-12-23) and
+ * take that one away, so the frame is the app's, not a window's. */
+#define SNAP_MAX	8
+struct app_snap {
+	char app_id[128];
+	GLuint tex;
+	int w, h;
+	uint32_t ms;
+};
+static struct app_snap g_snaps[SNAP_MAX];
+
+static struct app_snap *snap_find(const char *app_id) {
+	for (int i = 0; i < SNAP_MAX; i++) {
+		if (g_snaps[i].tex && !strcmp(g_snaps[i].app_id, app_id)) {
+			return &g_snaps[i];
+		}
+	}
+	return NULL;
+}
+
+static void snap_forget(const char *app_id) {
+	struct app_snap *sn = snap_find(app_id);
+	if (sn && g_ghost_server && gl_begin(g_ghost_server)) {
+		glDeleteTextures(1, &sn->tex);
+		gl_end(g_ghost_server);
+	}
+	if (sn) {
+		sn->tex = 0;
+	}
+}
+
+/* An Android app leaving the front: its window's frame, copied at the size
+ * of a card. Android takes the window away once another of its apps is in
+ * front, and the copy is then the ghost's card (the owner, 2026-12-23: "the
+ * previous apk card is blue"). */
+static GLuint g_snap_prog[2], g_snap_fbo;
+static void ghost_snap(struct zt_server *server, struct zt_toplevel *t) {
+	const char *id = t && t->mapped ? t->xdg_toplevel->app_id : NULL;
+	if (!id || strncmp(id, "waydroid.", 9) || t->waydroid_boot || t->waydroid_ime || !t->commit_ms) {
+		return;
+	}
+	struct wlr_texture *texture = wlr_surface_get_texture(t->xdg_toplevel->base->surface);
+	if (!texture || !wlr_texture_is_gles2(texture) || !gl_begin(server)) {
+		return;
+	}
+	g_ghost_server = server;
+	struct wlr_gles2_texture_attribs a;
+	wlr_gles2_texture_get_attribs(texture, &a);
+	int ext = a.target != GL_TEXTURE_2D;
+	if (!g_snap_prog[ext]) {
+		static const char *vertex =
+			"attribute vec2 pos;\n"
+			"varying vec2 uv;\n"
+			"void main() { uv = pos; gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0); }\n";
+		char fragment[400];
+		snprintf(fragment, sizeof(fragment), "%sprecision mediump float;\n"
+			"varying vec2 uv;\nuniform %s tex;\n"
+			"void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n",
+			ext ? "#extension GL_OES_EGL_image_external : require\n" : "",
+			ext ? "samplerExternalOES" : "sampler2D");
+		g_snap_prog[ext] = gl_link(vertex, fragment);
+	}
+	int w = (int)round(area_w(server) * CARD_SCALE * server->scale);
+	int h = (int)round(area_h(server) * CARD_SCALE * server->scale);
+	if (!g_snap_prog[ext] || w < 8 || h < 8) {
+		gl_end(server);
+		return;
+	}
+	struct app_snap *sn = snap_find(id);
+	if (!sn) {
+		sn = &g_snaps[0];	/* a free one, or the oldest */
+		for (int i = 0; i < SNAP_MAX; i++) {
+			if (!g_snaps[i].tex) {
+				sn = &g_snaps[i];
+				break;
+			}
+			if (g_snaps[i].ms < sn->ms) {
+				sn = &g_snaps[i];
+			}
+		}
+		snprintf(sn->app_id, sizeof(sn->app_id), "%s", id);
+	}
+	sn->ms = now_ms();
+	if (!sn->tex || sn->w != w || sn->h != h) {
+		if (!sn->tex) glGenTextures(1, &sn->tex);
+		glBindTexture(GL_TEXTURE_2D, sn->tex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		sn->w = w;
+		sn->h = h;
+	}
+	if (!g_snap_fbo) glGenFramebuffers(1, &g_snap_fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, g_snap_fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sn->tex, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+		static const GLfloat corners[8] = { 0, 0, 1, 0, 0, 1, 1, 1 };
+		glViewport(0, 0, w, h);
+		glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_BLEND);
+		glUseProgram(g_snap_prog[ext]);
+		glUniform1i(glGetUniformLocation(g_snap_prog[ext], "tex"), 0);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(a.target, a.tex);
+		glTexParameteri(a.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(a.target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		glEnableVertexAttribArray(0);
+		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, corners);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		glDisableVertexAttribArray(0);
+		glBindTexture(a.target, 0);
+		glUseProgram(0);
+	} else {
+		wlr_log(WLR_ERROR, "ghost: the %dx%d snapshot framebuffer is not complete", w, h);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	gl_end(server);
+}
+
+static void ghost_drop(const char *app_id) {
+	for (int i = 0; i < GHOST_MAX; i++) {
+		if (g_ghost[i].used && !strcmp(g_ghost[i].app_id, app_id)) {
+			g_ghost[i].used = false;
+			wlr_log(WLR_INFO, "ghost: '%s' gone", app_id);
+		}
+	}
+}
+
+/* A Waydroid window unmapped: a ghost, unless it was closed (thrown off,
+ * the trash can: background_hidden), was in front (the app itself ended, or
+ * Android woke: waydroid_rewake), or never drew. */
+static void ghost_keep(struct zt_server *server, struct zt_toplevel *t) {
+	const char *id = t->xdg_toplevel->app_id;
+	if (!id || strncmp(id, "waydroid.", 9) || !strcmp(id, "waydroid.InputMethod") || t->waydroid_boot ||
+			t->waydroid_ime || t->background_hidden || !t->commit_ms || !t->launch_command[0] ||
+			server->shown == t || server->leaving == t) {
+		return;
+	}
+	ghost_drop(id);
+	int slot = 0;
+	for (int i = 0; i < GHOST_MAX; i++) {
+		if (!g_ghost[i].used) {
+			slot = i;
+			break;
+		}
+		if (g_ghost[i].shown_ms < g_ghost[slot].shown_ms) {
+			slot = i;	/* (full: the oldest goes) */
+		}
+	}
+	struct wd_ghost *g = &g_ghost[slot];
+	g->used = true;
+	snprintf(g->app_id, sizeof(g->app_id), "%s", id);
+	snprintf(g->command, sizeof(g->command), "%s", t->launch_command);
+	g->shown_ms = t->shown_ms ? t->shown_ms : now_ms();
+	wlr_log(WLR_INFO, "ghost: '%s' kept, its window taken away behind another (%s)", id, snap_find(id) ? "its last frame" : "no frame: its icon");
+}
+
+static int ghost_item(struct zt_server *server, const struct wd_ghost *g) {
+	for (int j = 0; j < server->n_items; j++) {
+		if (!server->items[j].header && !strcmp(server->items[j].command, g->command)) {
+			return j;
+		}
+	}
+	return -1;
+}
+
+static const char *ghost_name(struct zt_server *server, const struct wd_ghost *g) {
+	int j = ghost_item(server, g);
+	return j >= 0 ? server->items[j].name : g->app_id + 9;
+}
+
+/* Its card at the switcher's size: the accent, the icon large in the middle. */
+static void ghost_face(struct zt_server *server, struct wd_ghost *g) {
+	double w = round(area_w(server) * CARD_SCALE), h = round(area_h(server) * CARD_SCALE);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
+	set_rgb(cr, server->accent);
+	cairo_paint(cr);
+	int j = ghost_item(server, g);
+	char key[80];
+	snprintf(key, sizeof(key), "@%s", j >= 0 ? server->items[j].key : "");
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_glyph(server, cr, key, ghost_name(server, g), w / 2, h / 2, w * 0.36);
+	if (g_wd_badge) {
+		double bs = w * 0.12;	/* the runtime's badge, top right */
+		wd_badge_glyph(cr, g_wd_badge, w - bs * 1.5, bs * 0.5, bs);
+	}
+	zt_buffer_show(server, &g->face, buffer, cr, w, h);
+}
+
 static void switcher_close(struct zt_server *server) {
 	if (!server->switcher) {
 		return;
 	}
 	server->switcher = false;
 	for (int i = 0; i < server->n_cards; i++) {
-		if (server->cards[i] == server->shown) {
+		if (server->cards[i] && server->cards[i] == server->shown) {
 			server->switch_moving = false;
 		animate(server, &server->switch_x, (float)i, SWITCH_MS, 0, false);
 		}
@@ -11730,7 +11963,46 @@ static void switcher_open(struct zt_server *server) {
 		const char *tid = t->xdg_toplevel->app_id;
 		if (t->mapped && !t->background_hidden && !t->waydroid_boot && t->commit_ms &&
 				!(tid && !strcmp(tid, "Waydroid")) && server->n_cards < MAX_CARDS) {
+			g_card_ghost[server->n_cards] = -1;
 			server->cards[server->n_cards++] = t;
+			if (tid && !strncmp(tid, "waydroid.", 9)) {
+				ghost_drop(tid);	/* (its window is back) */
+			}
+		}
+	}
+	for (;;) {
+		/* the newest ghost not yet placed, before the first window that was
+		 * in front less recently than it */
+		int gi = -1;
+		for (int i = 0; i < GHOST_MAX; i++) {
+			bool placed = false;
+			for (int k = 0; k < server->n_cards; k++) {
+				placed = placed || g_card_ghost[k] == i;
+			}
+			if (g_ghost[i].used && !placed && (gi < 0 || g_ghost[i].shown_ms > g_ghost[gi].shown_ms)) {
+				gi = i;
+			}
+		}
+		if (gi < 0 || server->n_cards >= MAX_CARDS) {
+			break;
+		}
+		int at = server->n_cards;
+		for (int k = 0; k < server->n_cards; k++) {
+			uint32_t ms = server->cards[k] ? server->cards[k]->shown_ms : g_ghost[g_card_ghost[k]].shown_ms;
+			if ((int32_t)(ms - g_ghost[gi].shown_ms) < 0) {
+				at = k;
+				break;
+			}
+		}
+		for (int k = server->n_cards; k > at; k--) {
+			server->cards[k] = server->cards[k - 1];
+			g_card_ghost[k] = g_card_ghost[k - 1];
+		}
+		server->cards[at] = NULL;
+		g_card_ghost[at] = gi;
+		server->n_cards++;
+		if (!snap_find(g_ghost[gi].app_id)) {
+			ghost_face(server, &g_ghost[gi]);
 		}
 	}
 	if (server->n_cards == 0) {
@@ -11744,8 +12016,9 @@ static void switcher_open(struct zt_server *server) {
 		/* on the switcher's backdrop, which is the theme's background */
 		double ink = shell_light(server) ? 0 : 1;
 		cairo_set_source_rgb(cr, ink, ink, ink);
-		const char *label = app_name(server->cards[i]);
-        if (server->cards[i]->android_runtime) {
+		const char *label = server->cards[i] ? app_name(server->cards[i]) :
+			ghost_name(server, &g_ghost[g_card_ghost[i]]);
+        if (server->cards[i] && server->cards[i]->android_runtime) {
             char command[256];
             bool waydroid = !strncmp(label, "waydroid.", 9);
             android_window_command(server, waydroid ? label + 9 : label,
@@ -11771,10 +12044,30 @@ static void switcher_open(struct zt_server *server) {
 }
 
 /* Card i was tapped: it comes forward and grows back to the whole screen. */
+static void launch(struct zt_server *server, const char *command);
+
 static void switcher_pick(struct zt_server *server, int i) {
 	struct zt_toplevel *t = server->cards[i];
 	hap(server, HAP_TAP, HG_NAV);
 	server->switcher = false;
+	if (!t) {
+		/* a ghost: its app launched, which brings its task back in front */
+		char command[256];
+		snprintf(command, sizeof(command), "%s", g_ghost[g_card_ghost[i]].command);
+		wlr_log(WLR_INFO, "switcher: '%s' back from a ghost", g_ghost[g_card_ghost[i]].app_id);
+		server->switch_moving = false;
+		snap(server, &server->switch_t, 0.0f);
+		if (server->shown) {
+			show_toplevel(server, NULL);
+		}
+		const char *pkg = g_ghost[g_card_ghost[i]].app_id + 9;
+		if (strspn(pkg, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") == strlen(pkg)) {
+			snprintf(g_front_pkg, sizeof(g_front_pkg), "%s", pkg);	/* (it goes into sh -c) */
+		}
+		launch(server, command);
+		g_front_pkg[0] = 0;
+		return;
+	}
 	if (t != server->shown) {
 		show_toplevel(server, t);
 		/* no turnstile: the card itself is the way in */
@@ -11790,15 +12083,24 @@ static void switcher_pick(struct zt_server *server, int i) {
 }
 
 /* An app has gone: its card goes with it. */
+static void card_remove(struct zt_server *server, int i);
+
 static void switcher_forget(struct zt_server *server, struct zt_toplevel *toplevel) {
 	for (int i = 0; i < server->n_cards; i++) {
-		if (server->cards[i] != toplevel) {
-			continue;
+		if (server->cards[i] == toplevel) {
+			card_remove(server, i);
+			return;
 		}
+	}
+}
+
+static void card_remove(struct zt_server *server, int i) {
+	{
 		struct zt_layer title = server->card_title[i];
 		for (int j = i; j < server->n_cards - 1; j++) {
 			server->cards[j] = server->cards[j + 1];
 			server->card_title[j] = server->card_title[j + 1];
+			g_card_ghost[j] = g_card_ghost[j + 1];
 		}
 		server->n_cards--;
 		server->card_title[server->n_cards] = title;	/* kept, to be drawn on again */
@@ -13722,6 +14024,9 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		return;
 	}
 	toplevel->mapped = true;
+	if (app_id && !strncmp(app_id, "waydroid.", 9)) {
+		ghost_drop(app_id);	/* (its window is back: it is a card again) */
+	}
     bool matches = true;
     if (app_id && !strncmp(app_id, "waydroid.", 9)) {
         android_window_command(server, app_id + 9, "waydroid",
@@ -13812,6 +14117,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		}
 		return;
 	}
+	ghost_keep(server, toplevel);
 	switcher_forget(server, toplevel);
 	if (server->leaving == toplevel) {
 		server->leaving = NULL;
@@ -16276,6 +16582,18 @@ static void card_close(struct zt_server *server, struct zt_toplevel *gone) {
 	hap(server, HAP_CLICK, HG_NAV);
 }
 
+/* A ghost's card thrown off: its Android app force-stopped (ztos-android
+ * close thaws the container first), the ghost and its card gone at once. */
+static void ghost_close(struct zt_server *server, int i) {
+	struct wd_ghost *g = &g_ghost[g_card_ghost[i]];
+	wlr_log(WLR_INFO, "switcher: kill '%s' (a ghost)", g->app_id);
+	run_detached("ztos-android", "close", g->app_id + 9, NULL);
+	snap_forget(g->app_id);
+	ghost_drop(g->app_id);
+	card_remove(server, i);
+	hap(server, HAP_CLICK, HG_NAV);
+}
+
 /* The trash can under the cards: every app closed, as each card would be
  * thrown off the top, and back to Start. While a call is up the phone app
  * and the app with the call stay: closing everything must not end it. */
@@ -16284,7 +16602,20 @@ static void switcher_close_all(struct zt_server *server) {
 	int n = server->n_cards, closed = 0;
 	memcpy(cards, server->cards, sizeof(cards[0]) * n);
 	bool call = call_active(server);
+	for (int i = 0; i < GHOST_MAX; i++) {
+		if (g_ghost[i].used) {
+			/* (a call's app has a window: it is in front, or was just) */
+			wlr_log(WLR_INFO, "switcher: kill '%s' (a ghost)", g_ghost[i].app_id);
+			run_detached("ztos-android", "close", g_ghost[i].app_id + 9, NULL);
+			snap_forget(g_ghost[i].app_id);
+			g_ghost[i].used = false;
+			closed++;
+		}
+	}
 	for (int i = 0; i < n; i++) {
+		if (!cards[i]) {
+			continue;	/* (a ghost: closed above) */
+		}
 		const char *id = cards[i]->xdg_toplevel->app_id;
 		bool keep = false;
 		if (call && id) {
@@ -17795,6 +18126,10 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 				 * to end, so that nothing of it is left running. Swipe-up in
 				 * recents always kills, background app or not: Home keeps a
 				 * selected app running, this is the gesture that removes it. */
+				if (!server->cards[server->drop_card]) {
+					ghost_close(server, server->drop_card);	/* (its card gone at once) */
+					break;
+				}
 				card_close(server, server->cards[server->drop_card]);
 				/* off the top at the speed it was thrown, not slower than a walk */
 				float speed = fmaxf(-p->vy, 2.2f);
@@ -23926,11 +24261,42 @@ static void render_frame(struct zt_server *server) {
 		quad(server, GL_TEXTURE_2D, shell_bg_tex(server), m, t, false, false, 1.0f, 1.0f);
 		for (int i = 0; i < server->n_cards; i++) {
 			struct zt_toplevel *card = server->cards[i];
-			if (!card->mapped || !card->commit_ms) {
+			struct wd_ghost *ghost = card ? NULL : &g_ghost[g_card_ghost[i]];
+			struct app_snap *gsnap = ghost ? snap_find(ghost->app_id) : NULL;
+			if (card && (!card->mapped || !card->commit_ms)) {
 				continue;	/* never draw a card with no window behind it */
 			}
 			struct app_draw d = { .server = server, .angle = 0 };
 			card_place(server, i, t, &d.x, &d.y, &d.scale);
+			if (ghost) {
+				/* an Android app whose window Android took away: its face */
+				float gy = d.y, ga = server->shown ? 1.0f : t;
+				if (i == server->drop_card) {
+					gy += server->drop;
+					ga *= server->drop > -300 ? 1.0f + server->drop / 300 : 0.0f;
+				}
+				if ((gsnap || ghost->face.tex) && d.x <= view_w(server) &&
+						d.x + d.scale * area_w(server) >= 0) {
+					float gm[16];
+					mat_identity(gm);
+					mat_translate(gm, d.x, gy);
+					mat_scale(gm, d.scale * area_w(server), d.scale * area_h(server));
+					if (gsnap) {
+						/* (swapped: the shell's 2D quad takes its textures as cairo's,
+						 * BGRA; this one is drawn by GL in RGBA) */
+						quad(server, GL_TEXTURE_2D, gsnap->tex, gm, ga, true, true, 1.0f, 1.0f);
+					} else {
+						quad(server, GL_TEXTURE_2D, ghost->face.tex, gm, ga, true, false,
+							(float)ghost->face.pw / ghost->face.tw,
+							(float)ghost->face.ph / ghost->face.th);
+					}
+					if (server->card_title[i].tex) {
+						layer_draw(server, &server->card_title[i], d.x,
+							gy + d.scale * area_h(server) + 8, t * ga);
+					}
+				}
+				continue;
+			}
 			if (d.x > view_w(server) || d.x + d.scale * area_w(server) < 0) {
 				continue;
 			}
