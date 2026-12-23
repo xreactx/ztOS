@@ -115,7 +115,8 @@ static int method_notify(sd_bus_message *m, void *userdata, sd_bus_error *error)
 	 * and leaves the icon empty), and what says not to alert: an app that asked
 	 * for no sound, a progress bar, or a quick update of the same notification
 	 * (a download's percent; Android only alerts once for those) */
-	bool quiet = false;
+	bool quiet = false, no_sound = false;
+	int urgency = 1;
 	const char *entry = NULL;
 	/* An app offering "default" wants to hear of a tap */
 	bool has_default = false;
@@ -136,7 +137,11 @@ static int method_notify(sd_bus_message *m, void *userdata, sd_bus_error *error)
 			sd_bus_message_peek_type(m, NULL, &type);
 			if (key && type && !strcmp(key, "suppress-sound") && !strcmp(type, "b")) {
 				sd_bus_message_read(m, "v", "b", &on);
-				quiet = quiet || on;
+				no_sound = no_sound || on;
+			} else if (key && type && !strcmp(key, "urgency") && !strcmp(type, "y")) {
+				uint8_t u = 1;
+				sd_bus_message_read(m, "v", "y", &u);
+				urgency = u;
 			} else if (key && type && !strcmp(key, "category") && !strcmp(type, "s")) {
 				sd_bus_message_read(m, "v", "s", &value);
 				quiet = quiet || (value && !strcmp(value, "progress"));
@@ -149,6 +154,15 @@ static int method_notify(sd_bus_message *m, void *userdata, sd_bus_error *error)
 		}
 		sd_bus_message_exit_container(m);
 	}
+	/* Waydroid says suppress-sound for every notification: Android's own
+	 * notification stream is kept at 0 (ztOS chimes instead, see
+	 * ztos-waydroid-recover settings), and the banner went with the sound
+	 * (2026-12-23: an Android notification reached the list, no banner).
+	 * Android's importance is in the urgency: low (0) is a quiet one. */
+	if (entry && !strncmp(entry, "waydroid.", 9))
+		quiet = quiet || urgency == 0;
+	else
+		quiet = quiet || no_sound;
 	static uint32_t last_id;
 	static time_t last_at;
 	time_t now = time(NULL);
