@@ -56,6 +56,9 @@ settings() {
             # the ring stream first: leaving vibrate unmutes notifications at 1
             cmd media_session volume --stream 2 --set "$1" || exit
             cmd media_session volume --stream 5 --set 0 || exit
+            # media at its top: the ztOS volume (keys, slider) is the one the user
+            # sees and sets; at the Android default 5 of 15 an app played at a third
+            cmd media_session volume --stream 3 --set 15 || exit
             settings put system sound_effects_enabled 0
             settings put system lockscreen_sounds_enabled 0
             settings put system dtmf_tone 0
