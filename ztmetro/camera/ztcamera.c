@@ -977,7 +977,9 @@ static void ctl_changed(int c) {
 #define ENC_YQ	24	/* converted frames that may wait for ffmpeg (swscale): it
 			 * reads its first ~0.8 s after it is started (measured:
 			 * every drop fell 0.3-0.8 s in), 1 MB each at 960x720 */
-#define ENC_W	960	/* the video's width at most; ZTCAMERA_VIDEO_W overrides */
+#define ENC_W	960	/* the video's width at most; ZTCAMERA_VIDEO_W overrides. 1280
+			 * tried on the 6T (2026-12-23): 7% of frames dropped all
+			 * through, the conversion 35 ms a frame with x264 at 1280 */
 static struct {
 	pid_t pid;
 	int fd;			/* ffmpeg's stdin */
@@ -1415,6 +1417,10 @@ static bool enc_start(const struct lc_frame *f) {
 	argv[n++] = "-fps_mode";
 	argv[n++] = "passthrough";
 	if (audio) {
+		/* the 6T's microphone is quiet (speech near -38 dB mean): levelled up
+		 * to 12x, less where it is already loud, peaks kept under 0 dB */
+		argv[n++] = "-af";
+		argv[n++] = "dynaudnorm=f=200:g=11:p=0.9:m=12";
 		argv[n++] = "-c:a";
 		argv[n++] = "aac";
 		argv[n++] = "-b:a";
