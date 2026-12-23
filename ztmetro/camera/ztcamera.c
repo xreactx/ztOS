@@ -45,6 +45,16 @@
 
 #include "zrnmetrocore.h"
 #include "zrnmetrogpu.h"
+#ifdef HAVE_SWSCALE
+#include <libavcodec/packet.h>
+#include <libavformat/avformat.h>
+#include <libavutil/buffer.h>
+#include <libavutil/frame.h>
+#include <libavutil/mem.h>
+#include <libavutil/time.h>
+#include <libavutil/pixfmt.h>
+#include <libswscale/swscale.h>
+#endif
 #ifdef HAVE_LIBCAMERA
 #include "libcam-source.h"
 #else	/* built without it: there is none */
@@ -204,6 +214,12 @@ static void white_make(void) {
 
 /* ---- the camera roll ------------------------------------------------------ */
 
+static bool is_video(const char *path) {
+	size_t n = strlen(path);
+	return n > 4 && strcmp(path + n - 4, ".mp4") == 0;
+}
+
+/* The roll: photos (.png) and videos (.mp4), the newest last_path. */
 static void roll_scan(void) {
 	roll_count = 0;
 	last_path[0] = 0;
@@ -215,7 +231,7 @@ static void roll_scan(void) {
 	struct dirent *e;
 	while ((e = readdir(d))) {
 		size_t n = strlen(e->d_name);
-		if (n < 5 || strcmp(e->d_name + n - 4, ".png") != 0) {
+		if (n < 5 || (strcmp(e->d_name + n - 4, ".png") != 0 && strcmp(e->d_name + n - 4, ".mp4") != 0)) {
 			continue;
 		}
 		roll_count++;
@@ -244,13 +260,74 @@ static cairo_surface_t *thumb_of(cairo_surface_t *s) {
 	return t;
 }
 
+/* A video's thumbnail: one frame of it, made by ffmpeg the first time it is
+ * wanted (upright: ffmpeg turns it by the file's display matrix), kept in
+ * ~/.cache/ztcamera/posters as <name>.png. */
+static pid_t poster_pid = -1;
+static char poster_for[384];	/* the video it is being made for */
+
+static void poster_path(const char *video, char *out, size_t size) {
+	const char *home = getenv("HOME");
+	snprintf(out, size, "%s/.cache/ztcamera/posters/%s.png", home ? home : "/tmp", strrchr(video, '/') + 1);
+}
+
+static void poster_make(const char *video) {
+	if (poster_pid > 0 || strcmp(poster_for, video) == 0) {
+		return;		/* one at a time; one try per video */
+	}
+	char out[512], dir[512];
+	poster_path(video, out, sizeof(out));
+	snprintf(dir, sizeof(dir), "%s", out);
+	*strrchr(dir, '/') = 0;
+	char *cache = strrchr(dir, '/');
+	*cache = 0;
+	mkdir(dir, 0755);	/* ~/.cache/ztcamera */
+	*cache = '/';
+	mkdir(dir, 0755);	/* .../posters */
+	snprintf(poster_for, sizeof(poster_for), "%s", video);
+	pid_t pid = fork();
+	if (pid == 0) {
+		int null = open("/dev/null", O_RDWR);
+		if (null >= 0) {
+			dup2(null, STDIN_FILENO);
+			dup2(null, STDOUT_FILENO);
+			dup2(null, STDERR_FILENO);
+		}
+		execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", "0.5", "-i", video,
+			"-frames:v", "1", "-vf", "scale=320:-2", "-update", "1", out, (char *)NULL);
+		_exit(127);
+	}
+	poster_pid = pid > 0 ? pid : -1;
+}
+
+static void thumb_load(void);
+
+/* every tick: a poster made? then it is the thumbnail */
+static void poster_poll(void) {
+	if (poster_pid > 0 && waitpid(poster_pid, NULL, WNOHANG) == poster_pid) {
+		poster_pid = -1;
+		thumb_load();
+	}
+}
+
 static void thumb_load(void) {
 	cairo_surface_destroy(last_shot);
 	last_shot = NULL;
 	if (!last_path[0]) {
 		return;
 	}
-	cairo_surface_t *s = cairo_image_surface_create_from_png(last_path);
+	char poster[512];
+	const char *png = last_path;
+	if (is_video(last_path)) {
+		poster_path(last_path, poster, sizeof(poster));
+		if (access(poster, R_OK) != 0) {
+			poster_make(last_path);
+			chrome_redraw_mark();
+			return;		/* (a plain tile with the play mark until then) */
+		}
+		png = poster;
+	}
+	cairo_surface_t *s = cairo_image_surface_create_from_png(png);
 	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
 		last_shot = thumb_of(s);
 	}
@@ -882,8 +959,25 @@ static void ctl_changed(int c) {
  * whole phone down with it. A thread does the writing; while it is still busy with one
  * frame the next ones are dropped, so a slow encoder never slows the
  * viewfinder. Stopping closes the pipe; ffmpeg finishes the file on its own
- * and the thread waits for it, so the app never does. */
-#define ENC_Q	3	/* frames that may wait for ffmpeg: its hiccups, not its pace */
+ * and the thread waits for it, so the app never does.
+ *
+ * With libswscale (HAVE_SWSCALE) the writer makes each frame the video's
+ * size and YUV 4:2:0 itself: ffmpeg is sent 1 MB a frame at 960x720 instead
+ * of the camera's 7.7 MB of 1600x1200 BGRX, and only encodes. Measured on
+ * the 6T (2026-12-23): the camera gives ~30.7 fps; at 960 with the old
+ * pipe 14% of its frames were dropped.
+ *
+ * Then each frame goes to ffmpeg in NUT with the time the camera gave it
+ * (av_gettime, the clock ffmpeg's pulse input stamps the microphone with), and
+ * ffmpeg keeps both (-copyts -start_at_zero). Without swscale ffmpeg stamps a
+ * frame when it reads it: frames that waited (its first ~0.8 s) came out
+ * bunched at one time. */
+#define ENC_Q	6	/* camera frames that may wait: the writer's hiccups (without
+			 * swscale: ffmpeg's), not its pace */
+#define ENC_YQ	24	/* converted frames that may wait for ffmpeg (swscale): it
+			 * reads its first ~0.8 s after it is started (measured:
+			 * every drop fell 0.3-0.8 s in), 1 MB each at 960x720 */
+#define ENC_W	960	/* the video's width at most; ZTCAMERA_VIDEO_W overrides */
 static struct {
 	pid_t pid;
 	int fd;			/* ffmpeg's stdin */
@@ -897,8 +991,194 @@ static struct {
 	int status;		/* ffmpeg's, once done */
 	unsigned written, dropped, seen, made0, made;
 	double copy_ms;		/* all the copies' time together */
+	double conv_ms;		/* all the conversions' time together (swscale) */
+	double t0, drop_first, drop_last, first_read;	/* ms: start; drops; ffmpeg's first read */
+	int ow, oh;		/* the video's size */
+#ifdef HAVE_SWSCALE
+	struct SwsContext *sws;	/* camera BGRX -> the video's YUV 4:2:0, on threads */
+	AVFrame *sf, *df;	/* the frames it is given, around our own buffers */
+	int sw, sh, sstride;	/* the camera frame's */
+	uint8_t *yuv;		/* ENC_YQ converted frames, each the planes one after another */
+	size_t yuv_len;		/* one of them */
+	int yhead, ycount;	/* the ones waiting for ffmpeg, from yhead */
+	int64_t raw_us[ENC_Q], y_us[ENC_YQ];	/* when the camera gave each (av_gettime) */
+	int64_t last_us;	/* the last one sent: times only go forwards */
+	AVFormatContext *oc;	/* NUT into ffmpeg's pipe */
+	AVPacket *pkt;
+	bool conv_done;		/* the writer converts no more: the pipe thread ends when empty */
+	pthread_t piper;
+#endif
 	char path[384];
 } enc = { .pid = -1, .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+
+#ifdef HAVE_SWSCALE
+static void enc_nofree(void *opaque, uint8_t *data) {
+	(void)opaque;
+	(void)data;
+}
+
+/* One camera frame into out, with sws_scale_frame: unlike sws_scale it
+ * spreads the work over enc.sws->threads cores (20.6 ms a 1600x1200 frame on
+ * one core measured on the 6T, two-thirds of a 30 fps frame's time). The
+ * AVFrames only point at our buffers (references that free nothing). */
+static int enc_convert(const uint8_t *p, uint8_t *out) {
+	AVFrame *sf = enc.sf, *df = enc.df;
+	av_frame_unref(sf);
+	av_frame_unref(df);
+	sf->format = AV_PIX_FMT_BGR0;
+	sf->width = enc.sw;
+	sf->height = enc.sh;
+	sf->data[0] = (uint8_t *)p;
+	sf->linesize[0] = enc.sstride;
+	sf->buf[0] = av_buffer_create((uint8_t *)p, (size_t)enc.sstride * enc.sh, enc_nofree, NULL, AV_BUFFER_FLAG_READONLY);
+	size_t ysz = (size_t)enc.ow * enc.oh;
+	df->format = AV_PIX_FMT_YUV420P;
+	df->width = enc.ow;
+	df->height = enc.oh;
+	df->data[0] = out;
+	df->data[1] = out + ysz;
+	df->data[2] = out + ysz + ysz / 4;
+	df->linesize[0] = enc.ow;
+	df->linesize[1] = df->linesize[2] = enc.ow / 2;
+	df->buf[0] = av_buffer_create(out, enc.yuv_len, enc_nofree, NULL, 0);
+	if (!sf->buf[0] || !df->buf[0]) {
+		return -1;
+	}
+	return sws_scale_frame(enc.sws, df, sf);
+}
+#endif
+
+static double enc_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+/* all of it, or false */
+static bool enc_write_all(const uint8_t *p, size_t left) {
+	while (left) {
+		ssize_t got = write(enc.fd, p, left);
+		if (got < 0 && errno == EINTR) continue;
+		if (got <= 0) {
+			return false;
+		}
+		p += got;
+		left -= got;
+	}
+	return true;
+}
+
+/* a frame dropped: counted, and when (enc.lock held) */
+static void enc_drop_note(void) {
+	double t = enc_ms() - enc.t0;
+	if (!enc.dropped) enc.drop_first = t;
+	enc.drop_last = t;
+	enc.dropped++;
+}
+
+#ifdef HAVE_SWSCALE
+static int enc_avio_write(void *opaque, const uint8_t *buf, int size) {
+	(void)opaque;
+	return enc_write_all(buf, (size_t)size) ? size : AVERROR(EPIPE);
+}
+
+/* the NUT stream into ffmpeg's pipe: one raw YUV 4:2:0 video stream whose
+ * times are microseconds of av_gettime; its header goes now */
+static bool enc_nut_open(void) {
+	if (avformat_alloc_output_context2(&enc.oc, NULL, "nut", NULL) < 0 || !enc.oc) {
+		return false;
+	}
+	uint8_t *iobuf = av_malloc(65536);
+	enc.oc->pb = iobuf ? avio_alloc_context(iobuf, 65536, 1, NULL, NULL, enc_avio_write, NULL) : NULL;
+	if (!enc.oc->pb) {
+		av_free(iobuf);
+		return false;
+	}
+	enc.oc->flags |= AVFMT_FLAG_FLUSH_PACKETS;	/* each frame out at once */
+	AVStream *st = avformat_new_stream(enc.oc, NULL);
+	if (!st) {
+		return false;
+	}
+	st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+	st->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+	st->codecpar->format = AV_PIX_FMT_YUV420P;
+	/* the format's tag: without it ffmpeg's NUT reader takes the frames for
+	 * a 2-byte format (1382400 bytes expected at 960x720, each one refused) */
+	st->codecpar->codec_tag = MKTAG('I', '4', '2', '0');
+	st->codecpar->width = enc.ow;
+	st->codecpar->height = enc.oh;
+	st->time_base = (AVRational){ 1, 1000000 };
+	/* the camera's nominal rate, a hint only (the times are the frames'):
+	 * without it ffmpeg took the time base, 1000000 fps, for the rate */
+	st->avg_frame_rate = st->r_frame_rate = (AVRational){ 30, 1 };
+	enc.pkt = av_packet_alloc();
+	return enc.pkt && avformat_write_header(enc.oc, NULL) >= 0;
+}
+
+/* the trailer, if the stream got that far, and everything freed (not the fd) */
+static void enc_nut_close(bool trailer) {
+	if (enc.oc) {
+		if (trailer) {
+			av_write_trailer(enc.oc);
+		}
+		if (enc.oc->pb) {
+			av_freep(&enc.oc->pb->buffer);
+			avio_context_free(&enc.oc->pb);
+		}
+		avformat_free_context(enc.oc);
+		enc.oc = NULL;
+	}
+	av_packet_free(&enc.pkt);
+}
+
+/* one converted frame as a NUT packet at its camera time */
+static bool enc_nut_frame(uint8_t *p, int64_t us) {
+	if (us <= enc.last_us) {
+		us = enc.last_us + 1;
+	}
+	enc.last_us = us;
+	AVStream *st = enc.oc->streams[0];
+	AVPacket *pkt = enc.pkt;
+	av_packet_unref(pkt);
+	pkt->data = p;
+	pkt->size = (int)enc.yuv_len;
+	pkt->stream_index = 0;
+	pkt->flags |= AV_PKT_FLAG_KEY;
+	pkt->pts = pkt->dts = av_rescale_q(us, (AVRational){ 1, 1000000 }, st->time_base);
+	return av_write_frame(enc.oc, pkt) >= 0;
+}
+
+/* the converted frames into ffmpeg's pipe, in order, until the writer has
+ * converted its last one and they are all in */
+static void *enc_piper(void *arg) {
+	(void)arg;
+	pthread_mutex_lock(&enc.lock);
+	for (;;) {
+		while (!enc.ycount && !enc.conv_done) {
+			pthread_cond_wait(&enc.cond, &enc.lock);
+		}
+		if (!enc.ycount) {
+			break;
+		}
+		uint8_t *p = enc.yuv + (size_t)enc.yhead * enc.yuv_len;
+		int64_t us = enc.y_us[enc.yhead];
+		pthread_mutex_unlock(&enc.lock);
+		bool ok = enc_nut_frame(p, us);
+		pthread_mutex_lock(&enc.lock);
+		enc.yhead = (enc.yhead + 1) % ENC_YQ;
+		enc.ycount--;
+		if (!ok) {
+			enc.failed = enc.quit = true;
+			pthread_cond_broadcast(&enc.cond);
+			break;
+		}
+		if (!enc.written) enc.first_read = enc_ms() - enc.t0;	/* (the pipe took it) */
+		enc.written++;
+	}
+	pthread_mutex_unlock(&enc.lock);
+	return NULL;
+}
+#endif
 
 static void *enc_writer(void *arg) {
 	(void)arg;
@@ -912,29 +1192,59 @@ static void *enc_writer(void *arg) {
 			break;
 		}
 		const uint8_t *p = enc.buf[enc.head];
-		pthread_mutex_unlock(&enc.lock);
-		size_t left = enc.len;
-		bool ok = true;
-		while (left) {
-			ssize_t got = write(enc.fd, p, left);
-			if (got < 0 && errno == EINTR) continue;
-			if (got <= 0) {
-				ok = false;
-				break;
+#ifdef HAVE_SWSCALE
+		if (enc.sws) {
+			/* converted into the next free slot for the pipe thread; none
+			 * free (ffmpeg ~0.8 s behind): this frame is dropped */
+			bool room = enc.ycount < ENC_YQ && !enc.failed;
+			int64_t us = enc.raw_us[enc.head];
+			uint8_t *out = enc.yuv + (size_t)((enc.yhead + enc.ycount) % ENC_YQ) * enc.yuv_len;
+			pthread_mutex_unlock(&enc.lock);
+			int err = 0;
+			double a = enc_ms();
+			if (room) {
+				err = enc_convert(p, out);
 			}
-			p += got;
-			left -= got;
+			double b = enc_ms();
+			pthread_mutex_lock(&enc.lock);
+			enc.head = (enc.head + 1) % ENC_Q;
+			enc.count--;
+			if (err < 0) {
+				fprintf(stderr, "ztcamera: video: converting a frame failed (%d)\n", err);
+				enc.failed = enc.quit = true;
+			} else if (!room) {
+				if (!enc.failed) enc_drop_note();
+			} else {
+				enc.conv_ms += b - a;
+				enc.y_us[(enc.yhead + enc.ycount) % ENC_YQ] = us;
+				enc.ycount++;
+			}
+			pthread_cond_broadcast(&enc.cond);
+			continue;	/* (the lock held, as the loop wants it) */
 		}
+#endif
+		pthread_mutex_unlock(&enc.lock);
+		bool ok = enc_write_all(p, enc.len);
 		pthread_mutex_lock(&enc.lock);
 		enc.head = (enc.head + 1) % ENC_Q;
 		enc.count--;
 		if (ok) {
+			if (!enc.written) enc.first_read = enc_ms() - enc.t0;	/* (the pipe took it) */
 			enc.written++;
 		} else {
 			enc.failed = true;
 			enc.quit = true;
 		}
 	}
+#ifdef HAVE_SWSCALE
+	if (enc.sws) {
+		enc.conv_done = true;	/* the pipe thread: what is left, then done */
+		pthread_cond_broadcast(&enc.cond);
+		pthread_mutex_unlock(&enc.lock);
+		pthread_join(enc.piper, NULL);
+		enc_nut_close(!enc.failed);
+	} else
+#endif
 	pthread_mutex_unlock(&enc.lock);
 	close(enc.fd);
 	/* ffmpeg ends at the frames' end; if it has not in 10 s it is asked to
@@ -1007,6 +1317,39 @@ static bool enc_start(const struct lc_frame *f) {
 	snprintf(log, sizeof(log), "%s/.local/state/ztcamera-video.log", home ? home : "/tmp");
 	snprintf(size, sizeof(size), "%dx%d", f->stride / 4, f->h);
 	snprintf(rot, sizeof(rot), "%d", (360 - f->turn) % 360);
+	/* the video's size: ENC_W wide at most, the frame's shape, both even */
+	int want = ENC_W;
+	const char *ew = getenv("ZTCAMERA_VIDEO_W");
+	if (ew && atoi(ew) >= 160) {
+		want = atoi(ew);
+	}
+	enc.ow = (want < f->w ? want : f->w) & ~1;
+	enc.oh = (int)((double)f->h * enc.ow / f->w + 0.5) & ~1;
+	bool yuv = false;
+#ifdef HAVE_SWSCALE
+	if (!enc.sws) {
+		enc.sws = sws_alloc_context();
+		enc.sf = av_frame_alloc();
+		enc.df = av_frame_alloc();
+		if (enc.sws) {
+			enc.sws->flags = SWS_FAST_BILINEAR;
+			enc.sws->threads = 4;	/* of 8 cores: the camera's ISP and x264 have the rest */
+		}
+		if (!enc.sf || !enc.df) {
+			sws_free_context(&enc.sws);
+		}
+	}
+	enc.sw = f->w;
+	enc.sh = f->h;
+	enc.sstride = f->stride;
+	enc.yuv_len = (size_t)enc.ow * enc.oh * 3 / 2;
+	free(enc.yuv);
+	enc.yuv = enc.sws ? malloc(enc.yuv_len * ENC_YQ) : NULL;
+	if (enc.sws && !enc.yuv) {
+		sws_free_context(&enc.sws);
+	}
+	yuv = enc.sws != NULL;
+#endif
 	/* the microphone, when a sound server is there to give it */
 	char pulse[256];
 	const char *run = getenv("XDG_RUNTIME_DIR");
@@ -1025,14 +1368,19 @@ static bool enc_start(const struct lc_frame *f) {
 	if (f->mirror) {
 		argv[n++] = "-display_hflip";
 	}
-	argv[n++] = "-f";
-	argv[n++] = "rawvideo";
-	argv[n++] = "-pix_fmt";
-	argv[n++] = "bgr0";
-	argv[n++] = "-s";
-	argv[n++] = size;
-	argv[n++] = "-use_wallclock_as_timestamps";
-	argv[n++] = "1";
+	if (yuv) {
+		argv[n++] = "-f";	/* NUT: each frame with the camera's time */
+		argv[n++] = "nut";
+	} else {
+		argv[n++] = "-f";
+		argv[n++] = "rawvideo";
+		argv[n++] = "-pix_fmt";
+		argv[n++] = "bgr0";
+		argv[n++] = "-s";
+		argv[n++] = size;
+		argv[n++] = "-use_wallclock_as_timestamps";
+		argv[n++] = "1";
+	}
 	argv[n++] = "-i";
 	argv[n++] = "pipe:0";
 	if (audio) {
@@ -1044,10 +1392,12 @@ static bool enc_start(const struct lc_frame *f) {
 	/* the frame's own width (a stride may be wider), then 960 wide at most:
 	 * at 1280 the 6T's CPU, the software ISP sharing it, kept 14-30 fps */
 	static char vf[160];
-	snprintf(vf, sizeof(vf), "crop=%d:%d:0:0,scale='min(960,iw)':-2:flags=fast_bilinear:threads=4,format=yuv420p",
-		f->w, f->h);
-	argv[n++] = "-vf";
-	argv[n++] = vf;
+	snprintf(vf, sizeof(vf), "crop=%d:%d:0:0,scale=%d:%d:flags=fast_bilinear:threads=4,format=yuv420p",
+		f->w, f->h, enc.ow, enc.oh);
+	if (!yuv) {	/* (with swscale the writer has done all this) */
+		argv[n++] = "-vf";
+		argv[n++] = vf;
+	}
 	argv[n++] = "-c:v";
 	argv[n++] = "libx264";
 	argv[n++] = "-preset";
@@ -1056,6 +1406,10 @@ static bool enc_start(const struct lc_frame *f) {
 	argv[n++] = "zerolatency";
 	argv[n++] = "-crf";
 	argv[n++] = "23";
+	/* the level for up to 1280x960 at 30 fps; x264 guessed 6.2 from the
+	 * frame rate, which some players refuse */
+	argv[n++] = "-level:v";
+	argv[n++] = "4.0";
 	/* every frame kept: frames the queue lets through together are read at
 	 * the same moment, and vfr would keep only one of them */
 	argv[n++] = "-fps_mode";
@@ -1066,6 +1420,12 @@ static bool enc_start(const struct lc_frame *f) {
 		argv[n++] = "-b:a";
 		argv[n++] = "128k";
 		argv[n++] = "-shortest";	/* the microphone never ends: the frames do */
+	}
+	if (yuv) {
+		/* the camera's and the microphone's times as they are (one clock),
+		 * shifted together so the first of them is 0 */
+		argv[n++] = "-copyts";
+		argv[n++] = "-start_at_zero";
 	}
 	argv[n++] = "-movflags";
 	argv[n++] = "+faststart";
@@ -1110,7 +1470,35 @@ static bool enc_start(const struct lc_frame *f) {
 	enc.written = enc.dropped = enc.seen = 0;
 	enc.made0 = lc_count();
 	enc.copy_ms = 0;
+	enc.conv_ms = 0;
+	enc.t0 = enc_ms();
+	enc.drop_first = enc.drop_last = enc.first_read = 0;
+#ifdef HAVE_SWSCALE
+	enc.yhead = enc.ycount = 0;
+	enc.conv_done = false;
+	enc.last_us = 0;
+	if (got && enc.sws && !enc_nut_open()) {
+		fprintf(stderr, "ztcamera: video: cannot start the NUT stream to ffmpeg\n");
+		got = false;
+	}
+	if (got && enc.sws && pthread_create(&enc.piper, NULL, enc_piper, NULL) != 0) {
+		got = false;
+	}
+	if (got && pthread_create(&enc.thread, NULL, enc_writer, NULL) != 0) {
+		if (enc.sws) {	/* the pipe thread, already waiting: let it go */
+			pthread_mutex_lock(&enc.lock);
+			enc.conv_done = true;
+			pthread_cond_broadcast(&enc.cond);
+			pthread_mutex_unlock(&enc.lock);
+			pthread_join(enc.piper, NULL);
+		}
+		got = false;
+	}
+	if (!got) {
+		enc_nut_close(false);
+#else
 	if (!got || pthread_create(&enc.thread, NULL, enc_writer, NULL) != 0) {
+#endif
 		close(enc.fd);
 		kill(pid, SIGTERM);
 		waitpid(pid, NULL, 0);
@@ -1130,9 +1518,16 @@ static void enc_tap(const uint8_t *px, void *arg) {
 	pthread_mutex_lock(&enc.lock);
 	enc.seen++;
 	bool full = enc.count == ENC_Q, failed = enc.failed || enc.quit;
-	uint8_t *slot = enc.buf[(enc.head + enc.count) % ENC_Q];
+	int at = (enc.head + enc.count) % ENC_Q;
+	uint8_t *slot = enc.buf[at];
 	if (full && !failed) {
-		enc.dropped++;
+		enc_drop_note();
+	} else if (!failed) {
+#ifdef HAVE_SWSCALE
+		enc.raw_us[at] = av_gettime();	/* when the camera gave it */
+#else
+		(void)at;
+#endif
 	}
 	enc.copying = !full && !failed;
 	pthread_mutex_unlock(&enc.lock);
@@ -1166,7 +1561,7 @@ static void enc_stop(void) {
 	pthread_mutex_unlock(&enc.lock);
 	pthread_mutex_lock(&enc.lock);
 	enc.quit = true;
-	pthread_cond_signal(&enc.cond);
+	pthread_cond_broadcast(&enc.cond);	/* (the writer and the pipe thread share it) */
 	pthread_mutex_unlock(&enc.lock);
 }
 
@@ -1187,11 +1582,14 @@ static void enc_poll(void) {
 	}
 	pthread_join(enc.thread, NULL);
 	enc.running = false;
-	fprintf(stderr, "ztcamera: video %s: camera made %u, %u frames from the camera, %u to ffmpeg, %u dropped (ffmpeg busy), copy %.1f ms each\n",
-		strrchr(enc.path, '/') + 1, enc.made, enc.seen, enc.written, enc.dropped,
-		enc.seen > enc.dropped ? enc.copy_ms / (enc.seen - enc.dropped) : 0.0);
+	fprintf(stderr, "ztcamera: video %s %dx%d: camera made %u, %u frames from the camera, %u to ffmpeg, %u dropped (ffmpeg busy), copy %.1f ms each, convert %.1f ms each; drops from %.0f to %.0f ms, first frame written at %.0f ms\n",
+		strrchr(enc.path, '/') + 1, enc.ow, enc.oh, enc.made, enc.seen, enc.written, enc.dropped,
+		enc.seen > enc.dropped ? enc.copy_ms / (enc.seen - enc.dropped) : 0.0,
+		enc.written ? enc.conv_ms / enc.written : 0.0, enc.drop_first, enc.drop_last, enc.first_read);
 	if (WIFEXITED(enc.status) && WEXITSTATUS(enc.status) == 0 && !failed) {
 		note("saved %s", strrchr(enc.path, '/') + 1);
+		roll_scan();
+		thumb_load();	/* (its poster is made now: the tile shows it in a moment) */
 	} else {
 		note("video not saved: see ~/.local/state/ztcamera-video.log");
 	}
@@ -1468,9 +1866,25 @@ static void chrome_thumb(cairo_t *cr) {
 		cairo_clip(cr);
 		cairo_set_source_rgb(cr, 0.16, 0.16, 0.16);
 		cairo_paint(cr);
-		zmc_text_centred(cr, "no photos yet", FONT_REGULAR, 10, x + w / 2, y + h / 2 - 6);
+		if (!is_video(last_path)) {
+			zmc_text_centred(cr, "no photos yet", FONT_REGULAR, 10, x + w / 2, y + h / 2 - 6);
+		}
 	}
 	cairo_restore(cr);
+	if (is_video(last_path)) {
+		/* the play mark: a white triangle on a dark disc */
+		double cx = x + w / 2, cy = y + h / 2;
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, cx, cy, 15, 0, 2 * M_PI);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_move_to(cr, cx - 5, cy - 8);
+		cairo_line_to(cr, cx + 9, cy);
+		cairo_line_to(cr, cx - 5, cy + 8);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+	}
 	cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
 	cairo_set_line_width(cr, 1.4);
 	cairo_new_sub_path(cr);
@@ -2082,7 +2496,37 @@ static void timer_fire(void) {
 	capture_photo();
 }
 
+/* A video plays in the phone's video player (the default for video/mp4,
+ * Celluloid on the 6T), sound and all: the camera has no player of its own. */
+static void video_play(const char *path) {
+	pid_t pid = fork();
+	if (pid == 0) {
+		setsid();
+		if (fork() != 0) {
+			_exit(0);	/* (the player is nobody's child: no zombie) */
+		}
+		int null = open("/dev/null", O_RDWR);
+		if (null >= 0) {
+			dup2(null, STDIN_FILENO);
+			dup2(null, STDOUT_FILENO);
+			dup2(null, STDERR_FILENO);
+		}
+		execlp("xdg-open", "xdg-open", path, (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0) {
+		waitpid(pid, NULL, 0);
+		note("playing %s", strrchr(path, '/') + 1);
+	} else {
+		note("cannot open the video player");
+	}
+}
+
 static void review_open(void) {
+	if (last_path[0] && is_video(last_path)) {
+		video_play(last_path);
+		return;
+	}
 	cairo_surface_destroy(review_shot);
 	review_shot = NULL;
 	if (last_path[0]) {
@@ -2330,6 +2774,7 @@ static void tick(void) {
 		last_scene = now;
 		save_finish();
 		enc_poll();
+		poster_poll();
 		if (src.kind == SRC_RAW) {
 			uint32_t was = raw.seq;
 			const char *why = raw_poll();
