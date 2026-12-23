@@ -222,6 +222,7 @@ static int nav_h = NAV_BAR_H;
 #define VOLUME_MAX	30
 #define CARD_SCALE	0.6f	/* a card against the app at full size */
 #define CARD_GAP	18
+#define SWITCH_TRASH	(-2)	/* a touch on the switcher's "close all" (touch_point index) */
 #define SWITCH_MS	260
 #define MAX_KEYS	48
 #define MAX_ANIMS	96
@@ -830,6 +831,7 @@ struct zt_server {
 	bool switch_moving;
 	struct zt_toplevel *cards[MAX_CARDS];
 	struct zt_layer card_title[MAX_CARDS];
+	struct zt_layer trash_layer;	/* the switcher's "close all" button, under the cards */
 	int n_cards;
 	int drop_card;			/* the one being pulled down to close, or -1 */
 	float drop;
@@ -11699,6 +11701,8 @@ static void switcher_close(struct zt_server *server) {
 	}
 }
 
+static void trash_make(struct zt_server *server);	/* (with the cards' places, below) */
+
 /* Holding the Start button: every open app as a card, the one in front in
  * the middle and the older ones off to its left. */
 static void switcher_open(struct zt_server *server) {
@@ -11756,6 +11760,7 @@ static void switcher_open(struct zt_server *server) {
 		draw_text(cr, label, FONT_SEMILIGHT, 15, 0, 0, w, 24, false);
 		zt_buffer_show(server, &server->card_title[i], buffer, cr, w, 24);
 	}
+	trash_make(server);
 	server->switcher = true;
 	server->drop_card = -1;
 	server->drop = 0;
@@ -11823,6 +11828,61 @@ static void card_place(struct zt_server *server, int i, float t, float *x, float
 	*scale = sc;
 	*x = area_x(server) + w / 2 + (server->switch_x - i) * pitch - sc * w / 2;
 	*y = area_y(server) + (h - sc * h) / 2 - 10.0f * t;
+}
+
+/* The switcher's "close all" button: a round trash can centred under the
+ * cards and their names, in the room left below them. */
+#define TRASH_D		42	/* its circle, points (56 first; the owner: 3/4 of that) */
+static void trash_place(struct zt_server *server, float *cx, float *cy) {
+	float x, y, sc;
+	card_place(server, 0, 1.0f, &x, &y, &sc);
+	float below = y + sc * area_h(server) + 8 + 24;	/* the cards' names end here */
+	float bottom = area_y(server) + area_h(server);
+	*cx = area_x(server) + area_w(server) / 2;
+	*cy = fminf((below + bottom) / 2, bottom - TRASH_D / 2 - 4);
+}
+
+static bool trash_hit(struct zt_server *server, double px, double py) {
+	float cx, cy;
+	trash_place(server, &cx, &cy);
+	return hypot(px - cx, py - cy) <= TRASH_D / 2 + 12;	/* a little more than drawn */
+}
+
+/* Drawn once per opening, in the theme's ink: a circle with a can in it
+ * (lid, handle, a tapering body with three ribs), Windows Phone's app bar
+ * button style. */
+static void trash_make(struct zt_server *server) {
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, TRASH_D, TRASH_D, &cr);
+	double ink = shell_light(server) ? 0 : 1, c = 28;
+	cairo_scale(cr, TRASH_D / 56.0, TRASH_D / 56.0);	/* drawn as at 56, made TRASH_D */
+	cairo_set_source_rgb(cr, ink, ink, ink);
+	cairo_set_line_width(cr, 2.0);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	cairo_arc(cr, c, c, c - 1.5, 0, 2 * M_PI);
+	cairo_stroke(cr);
+	/* the lid and its handle */
+	cairo_move_to(cr, c - 10, c - 8);
+	cairo_line_to(cr, c + 10, c - 8);
+	cairo_move_to(cr, c - 4, c - 8);
+	cairo_line_to(cr, c - 4, c - 11);
+	cairo_line_to(cr, c + 4, c - 11);
+	cairo_line_to(cr, c + 4, c - 8);
+	cairo_stroke(cr);
+	/* the body, narrower at the bottom */
+	cairo_move_to(cr, c - 8, c - 5);
+	cairo_line_to(cr, c - 6.5, c + 11);
+	cairo_line_to(cr, c + 6.5, c + 11);
+	cairo_line_to(cr, c + 8, c - 5);
+	cairo_stroke(cr);
+	cairo_set_line_width(cr, 1.6);
+	for (int i = -1; i <= 1; i++) {
+		cairo_move_to(cr, c + i * 3.2, c - 2);
+		cairo_line_to(cr, c + i * 2.8, c + 8);
+	}
+	cairo_stroke(cr);
+	zt_buffer_show(server, &server->trash_layer, buffer, cr, TRASH_D, TRASH_D);
 }
 
 static int card_at(struct zt_server *server, double px, double py) {
@@ -16216,6 +16276,39 @@ static void card_close(struct zt_server *server, struct zt_toplevel *gone) {
 	hap(server, HAP_CLICK, HG_NAV);
 }
 
+/* The trash can under the cards: every app closed, as each card would be
+ * thrown off the top, and back to Start. While a call is up the phone app
+ * and the app with the call stay: closing everything must not end it. */
+static void switcher_close_all(struct zt_server *server) {
+	struct zt_toplevel *cards[MAX_CARDS];
+	int n = server->n_cards, closed = 0;
+	memcpy(cards, server->cards, sizeof(cards[0]) * n);
+	bool call = call_active(server);
+	for (int i = 0; i < n; i++) {
+		const char *id = cards[i]->xdg_toplevel->app_id;
+		bool keep = false;
+		if (call && id) {
+			keep = !strcmp(id, "ztphone");
+			for (int k = 0; k < 4 && !keep; k++) {
+				keep = server->call_apps[k][0] && !strcmp(server->call_apps[k], id);
+			}
+		}
+		if (keep) {
+			continue;
+		}
+		card_close(server, cards[i]);
+		closed++;
+	}
+	wlr_log(WLR_INFO, "switcher: closed all, %d of %d apps", closed, n);
+	if (server->shown) {
+		show_toplevel(server, NULL);	/* (a kept call app) Start, not the call */
+	}
+	server->switcher = false;
+	server->switch_moving = false;
+	animate(server, &server->switch_t, 0.0f, SWITCH_MS, 0, false);
+	damage(server);
+}
+
 /* (px, py): where the finger is on the glass, output points. Everything in
  * the view frame (the apps, Start, the keyboard, the banners) goes by (x, y),
  * the same point in the view; the bars, the lock and the action centre's pull
@@ -16937,6 +17030,9 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 	if (server->switcher && py < server->height - NAV_H) {	/* (off the nav bar, on the glass) */
 		p->role = ROLE_SWITCH;
 		p->index = card_at(server, x, y);
+		if (p->index < 0 && trash_hit(server, x, y)) {
+			p->index = SWITCH_TRASH;
+		}
 		p->axis = 0;
 		/* a row still on its way stops under the finger */
 		server->switch_moving = false;
@@ -17673,6 +17769,8 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 			}
 			if (p->index >= 0 && p->index < server->n_cards) {
 				switcher_pick(server, p->index);
+			} else if (p->index == SWITCH_TRASH) {
+				switcher_close_all(server);
 			} else {
 				switcher_close(server);
 			}
@@ -23849,6 +23947,13 @@ static void render_frame(struct zt_server *server) {
 				layer_draw(server, &server->card_title[i], d.x,
 					d.y + d.scale * area_h(server) + 8, t * d.alpha);
 			}
+		}
+		if (server->trash_layer.tex) {
+			/* "close all": it rises a little into place as the cards come */
+			float cx, cy;
+			trash_place(server, &cx, &cy);
+			layer_draw(server, &server->trash_layer, cx - TRASH_D / 2.0f,
+				cy - TRASH_D / 2.0f + (1.0f - t) * 24.0f, t);
 		}
 	} else if (bd_behind) {
 		/* the call's backdrop: the app that was in front, at rest, as it
