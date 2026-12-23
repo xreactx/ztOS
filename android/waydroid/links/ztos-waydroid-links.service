@@ -1,0 +1,14 @@
+[Unit]
+Description=ztOS: web links from Android apps open in the ztOS browser
+After=ztos-waydroid-session.service
+PartOf=ztos-waydroid-session.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/ztos-waydroid-links --token-file %h/.config/ztos/link-bridge.token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=ztos-waydroid-session.service

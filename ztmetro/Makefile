@@ -192,6 +192,7 @@ clean-whatsapp:
 install-browser: browser/superscan
 	install -Dm755 browser/superscan /usr/local/bin/superscan
 	install -Dm644 browser/superscan.desktop /usr/local/share/applications/superscan.desktop
+	-update-desktop-database /usr/local/share/applications	# (its link types: the web browser for xdg-open)
 	install -Dm644 browser/superscan.svg /usr/local/share/icons/hicolor/scalable/apps/superscan.svg
 	rm -f /usr/local/bin/ztbrowser /usr/local/share/applications/ztbrowser.desktop \
 		/usr/local/share/icons/hicolor/scalable/apps/ztbrowser.svg	# its old name
