@@ -27,7 +27,9 @@
  * It also shows the calendar's reminders (calendar/zrncal.h): a notification
  * from "Calendar" when one is due, which opens Calendar when tapped; and
  * Calendar's Start tile ($XDG_RUNTIME_DIR/ztos-live/ztcalendar, see
- * TILE-SIGNALS.md): what is on now or next in the coming week. Calendar says "calendar" on the pipe after
+ * TILE-SIGNALS.md): what is on now or next in the coming week. Alarms'
+ * own tile (ztos-live/ztalarms) shows the next alarm, and the timer's end
+ * while it runs. Calendar says "calendar" on the pipe after
  * a change, and the events are read again. A reminder missed by more than an
  * hour (the phone was off) is not shown late. The time is the wall clock's (CLOCK_REALTIME): a change of the
  * clock or of the time zone is noticed (TFD_TIMER_CANCEL_ON_SET) and the next
@@ -399,7 +401,76 @@ static time_t reminders(time_t now) {
 /* Calendar's tile: what is on now, or next, in the coming week; written when
  * it changes. Returns when to look again (the event's end, or midnight, when
  * "today" becomes another word). */
-static char live_dir[PATH_MAX], live_path[PATH_MAX];
+static char live_dir[PATH_MAX], live_path[PATH_MAX], alarm_live_path[PATH_MAX];
+
+/* today, tomorrow, or the weekday of `at` */
+static void day_word(time_t at, time_t now, char *out, size_t size) {
+	static const char *const DAYS[7] = { "sunday", "monday", "tuesday", "wednesday", "thursday", "friday",
+		"saturday" };
+	struct tm a, n;
+	localtime_r(&at, &a);
+	localtime_r(&now, &n);
+	a.tm_hour = n.tm_hour = 12;
+	a.tm_min = a.tm_sec = n.tm_min = n.tm_sec = 0;
+	a.tm_isdst = n.tm_isdst = -1;
+	int wday = a.tm_wday;
+	long days = lround(difftime(mktime(&a), mktime(&n)) / 86400.0);
+	if (days <= 0) snprintf(out, size, "today");
+	else if (days == 1) snprintf(out, size, "tomorrow");
+	else snprintf(out, size, "%s", DAYS[wday]);
+}
+
+/* write a tile's file when what it says has changed (an empty text: none) */
+static void tile_write(const char *path, const char *text, char *shown, size_t size, bool *written) {
+	if (*written && !strcmp(text, shown)) return;
+	if (!text[0]) {
+		unlink(path);
+	} else {
+		mkdir(live_dir, 0700);
+		if (!write_file(path, text)) say("could not write a tile");
+	}
+	snprintf(shown, size, "%s", text);
+	*written = true;
+}
+
+/* Alarms' tile: the next alarm (or a snoozed one), and the timer running */
+static void alarm_tile(time_t now) {
+	time_t next = 0;
+	const struct alarm *which = NULL;
+	for (int i = 0; i < n_alarms; i++) {
+		time_t at = next_of(&alarms[i], now);
+		if (at && (!next || at < next)) {
+			next = at;
+			which = &alarms[i];
+		}
+	}
+	char text[400] = "", line[160];
+	if (which) {
+		char day[24], label[80];
+		struct tm t;
+		localtime_r(&next, &t);
+		day_word(next, now, day, sizeof(day));
+		snprintf(label, sizeof(label), "%s", which->label);
+		for (char *c = label; *c; c++) if ((unsigned char)*c < ' ') *c = ' ';
+		snprintf(text, sizeof(text), "title=%s\nline=%d:%02d %s\n", which->snooze ? "snoozed" : "next alarm",
+			t.tm_hour, t.tm_min, day);
+		if (label[0]) {
+			snprintf(line, sizeof(line), "line=%s\n", label);
+			strncat(text, line, sizeof(text) - strlen(text) - 1);
+		}
+	}
+	if (timer_end && timer_end > now) {
+		struct tm t;
+		time_t end = timer_end;
+		localtime_r(&end, &t);
+		if (!text[0]) snprintf(text, sizeof(text), "title=timer\n");
+		snprintf(line, sizeof(line), "line=timer ends %d:%02d\n", t.tm_hour, t.tm_min);
+		strncat(text, line, sizeof(text) - strlen(text) - 1);
+	}
+	static char shown[400];
+	static bool written;
+	tile_write(alarm_live_path, text, shown, sizeof(shown), &written);
+}
 
 static time_t tile(time_t now) {
 	static const char *const DAYS[7] = { "sunday", "monday", "tuesday", "wednesday", "thursday", "friday",
@@ -520,6 +591,7 @@ static void step(int tfd) {
 	if (r && (!next || r < next)) next = r;
 	r = tile(now);
 	if (r > now && (!next || r < next)) next = r;
+	alarm_tile(now);
 	arm(tfd, next);
 }
 
@@ -546,6 +618,7 @@ int main(void) {
 	snprintf(cal_path, sizeof(cal_path), "%s/calendar", dir);
 	snprintf(live_dir, sizeof(live_dir), "%s/ztos-live", run);
 	snprintf(live_path, sizeof(live_path), "%s/ztcalendar", live_dir);
+	snprintf(alarm_live_path, sizeof(alarm_live_path), "%s/ztalarms", live_dir);
 	unlink(ring_path);	/* (a ring left by one that died is no longer due) */
 	load();
 	n_events = cal_load(cal_path, events, CAL_MAX);
