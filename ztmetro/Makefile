@@ -149,7 +149,7 @@ phone/ztphone: phone/ztphone.c comm/comm.h $(CORE_DEPS)
 	$(APP_BUILD) -Icomm -o $@ phone/ztphone.c $(CORE) $(APP_LIBS)
 
 alarms/ztalarmd: alarms/ztalarmd.c calendar/zrncal.h
-	$(CC) $(CFLAGS) $(WARN) -o $@ alarms/ztalarmd.c
+	$(CC) $(CFLAGS) $(WARN) -o $@ alarms/ztalarmd.c -lm
 
 alarms/ztalarms: alarms/ztalarms.c core/zrnvibe.h $(CORE_DEPS)
 	$(APP_BUILD) -o $@ alarms/ztalarms.c $(CORE) $(APP_LIBS)

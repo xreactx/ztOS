@@ -25,7 +25,9 @@
  * itself.
  *
  * It also shows the calendar's reminders (calendar/zrncal.h): a notification
- * from "Calendar" when one is due. Calendar says "calendar" on the pipe after
+ * from "Calendar" when one is due, which opens Calendar when tapped; and
+ * Calendar's Start tile ($XDG_RUNTIME_DIR/ztos-live/ztcalendar, see
+ * TILE-SIGNALS.md): what is on now or next in the coming week. Calendar says "calendar" on the pipe after
  * a change, and the events are read again. A reminder missed by more than an
  * hour (the phone was off) is not shown late. The time is the wall clock's (CLOCK_REALTIME): a change of the
  * clock or of the time zone is noticed (TFD_TIMER_CANCEL_ON_SET) and the next
@@ -35,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -366,7 +369,7 @@ static void remind(const struct cal_event *e, time_t start) {
 		if (e->minutes > 0) snprintf(when, sizeof(when), "%d:%02d - %d:%02d", a.tm_hour, a.tm_min, b.tm_hour, b.tm_min);
 		else snprintf(when, sizeof(when), "%d:%02d", a.tm_hour, a.tm_min);
 	}
-	snprintf(line, sizeof(line), "notify Calendar|%s|%s%s%s", title, when, place[0] ? ", " : "", place);
+	snprintf(line, sizeof(line), "notifyo ztcalendar|Calendar|%s|%s%s%s", title, when, place[0] ? ", " : "", place);
 	tell_shell(line);
 	say("a calendar reminder");
 }
@@ -391,6 +394,85 @@ static time_t reminders(time_t now) {
 	}
 	cal_since = now;
 	return next;
+}
+
+/* Calendar's tile: what is on now, or next, in the coming week; written when
+ * it changes. Returns when to look again (the event's end, or midnight, when
+ * "today" becomes another word). */
+static char live_dir[PATH_MAX], live_path[PATH_MAX];
+
+static time_t tile(time_t now) {
+	static const char *const DAYS[7] = { "sunday", "monday", "tuesday", "wednesday", "thursday", "friday",
+		"saturday" };
+	int best = -1;
+	time_t best_start = 0;
+	bool best_allday = false;
+	for (int i = 0; i < n_events; i++) {
+		const struct cal_event *e = &events[i];
+		time_t s;
+		long len = e->minutes > 0 ? e->minutes * 60L : 60;
+		if (!cal_next(e, now, len, &s) || s > now + 7 * 86400L) continue;
+		/* the earliest start; on the same day a timed event before an
+		 * all-day one, which is there all day anyway */
+		if (best < 0 || s < best_start || (s == best_start && best_allday && !e->allday)) {
+			if (best >= 0 && e->allday && !best_allday) {
+				struct tm a, b;
+				localtime_r(&s, &a);
+				localtime_r(&best_start, &b);
+				if (a.tm_yday == b.tm_yday && a.tm_year == b.tm_year) continue;
+			}
+			best = i;
+			best_start = s;
+			best_allday = e->allday;
+		}
+	}
+	struct tm t;
+	localtime_r(&now, &t);
+	t.tm_mday++;
+	t.tm_hour = t.tm_min = t.tm_sec = 0;
+	t.tm_isdst = -1;
+	time_t midnight = mktime(&t);
+	char text[600] = "";
+	time_t again = midnight;
+	if (best >= 0) {
+		const struct cal_event *e = &events[best];
+		char title[100], place[100], when[40], day[24];
+		one_line(title, sizeof(title), e->title[0] ? e->title : "(no subject)");
+		one_line(place, sizeof(place), e->place);
+		struct tm a;
+		localtime_r(&best_start, &a);
+		time_t start_day = best_start < now ? now : best_start;
+		struct tm sd;
+		localtime_r(&start_day, &sd);
+		/* how many days from today: the two dates' noons apart */
+		struct tm n0;
+		localtime_r(&now, &n0);
+		n0.tm_hour = sd.tm_hour = 12;
+		n0.tm_min = n0.tm_sec = sd.tm_min = sd.tm_sec = 0;
+		n0.tm_isdst = sd.tm_isdst = -1;
+		long days = lround(difftime(mktime(&sd), mktime(&n0)) / 86400.0);
+		if (days <= 0) snprintf(day, sizeof(day), "today");
+		else if (days == 1) snprintf(day, sizeof(day), "tomorrow");
+		else snprintf(day, sizeof(day), "%s", DAYS[sd.tm_wday]);
+		if (e->allday) snprintf(when, sizeof(when), "all day");
+		else snprintf(when, sizeof(when), "%d:%02d", a.tm_hour, a.tm_min);
+		snprintf(text, sizeof(text), "title=%s\nline=%s %s\n%s%s%s", day, when, title,
+			place[0] ? "line=" : "", place, place[0] ? "\n" : "");
+		time_t end = best_start + (e->minutes > 0 ? e->minutes * 60L : 60);
+		if (end < again) again = end;
+	}
+	static char shown[600];
+	static bool written;
+	if (written && !strcmp(text, shown)) return again;
+	if (!text[0]) {
+		unlink(live_path);
+	} else {
+		mkdir(live_dir, 0700);
+		if (!write_file(live_path, text)) say("could not write the calendar's tile");
+	}
+	snprintf(shown, sizeof(shown), "%s", text);
+	written = true;
+	return again;
 }
 
 /* ---- the loop ---- */
@@ -436,6 +518,8 @@ static void step(int tfd) {
 	}
 	time_t r = reminders(now);
 	if (r && (!next || r < next)) next = r;
+	r = tile(now);
+	if (r > now && (!next || r < next)) next = r;
 	arm(tfd, next);
 }
 
@@ -460,6 +544,8 @@ int main(void) {
 	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);
 	snprintf(shell_path, sizeof(shell_path), "%s/ztmetro.ctl", run);
 	snprintf(cal_path, sizeof(cal_path), "%s/calendar", dir);
+	snprintf(live_dir, sizeof(live_dir), "%s/ztos-live", run);
+	snprintf(live_path, sizeof(live_path), "%s/ztcalendar", live_dir);
 	unlink(ring_path);	/* (a ring left by one that died is no longer due) */
 	load();
 	n_events = cal_load(cal_path, events, CAL_MAX);

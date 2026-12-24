@@ -908,6 +908,7 @@ struct zt_server {
 		char app[32], title[48], text[200];
 		char who[96];		/* whose it is, as the sender said (note_key) */
 		uint32_t nid;		/* ztnotifyd's id, when a tap is to reach its sender */
+		char open[32];		/* or the app a tap opens (notifyo) */
 		time_t at;
 		bool expanded;		/* tapped in the action centre: all of its text */
 	} notes[MAX_NOTES];
@@ -13330,9 +13331,10 @@ static void shade_activate(struct zt_server *server, int index) {
 		break;
 	default:
 		if (index >= 20 && index - 20 < server->n_notes) {
-			if (server->notes[index - 20].nid) {
-				/* its sender opens it */
-				note_invoke(server->notes[index - 20].nid);
+			if (server->notes[index - 20].nid || server->notes[index - 20].open[0]) {
+				/* its sender opens it, or its app is opened */
+				if (server->notes[index - 20].nid) note_invoke(server->notes[index - 20].nid);
+				else launch_cmd(server, server->notes[index - 20].open);
 				note_remove(server, index - 20);
 				draw_shade(server);
 				shade_set_open(server, false);
@@ -17357,9 +17359,14 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 	if (server->toast_y > 0.5f && y < TOAST_H && in_area) {
 		/* a finger on a notification's banner puts it away, and opens it
 		 * if its sender can (behind the lock, it stays in the list) */
-		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 && server->notes[0].nid) {
-			note_invoke(server->notes[0].nid);
+		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 &&
+				(server->notes[0].nid || server->notes[0].open[0])) {
+			char open[32];
+			uint32_t nid = server->notes[0].nid;
+			snprintf(open, sizeof(open), "%s", server->notes[0].open);
 			note_remove(server, 0);
+			if (nid) note_invoke(nid);
+			else launch_cmd(server, open);
 		}
 		wl_event_source_timer_update(server->toast_timer, 0);
 		toast_hide(server);
@@ -19790,6 +19797,23 @@ static void ctl_command(struct zt_server *server, char *line) {
 			*title++ = 0;
 			*text++ = 0;
 			note_by_id(server, (uint32_t)strtoul(num, NULL, 10), quiet, who, app, title, text);
+		}
+	} else if (strncmp(line, "notifyo ", 8) == 0) {
+		/* notifyo APP-COMMAND|APP|TITLE|TEXT: a notification that opens its
+		 * app when tapped (a calendar reminder, from ztalarmd). The command is
+		 * one word, an installed app's: as "launch" could, and no more. */
+		char *cmd = line + 8, *app = strchr(cmd, '|'), *title = app ? strchr(app + 1, '|') : NULL;
+		char *text = title ? strchr(title + 1, '|') : NULL;
+		if (text) {
+			*app++ = 0;
+			*title++ = 0;
+			*text++ = 0;
+			bool word = cmd[0] && strlen(cmd) < sizeof(server->notes[0].open);
+			for (const char *c = cmd; *c && word; c++)
+				word = (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '.';
+			note_add_from(server, word ? cmd : "", app, title, text);
+			if (word)
+				snprintf(server->notes[0].open, sizeof(server->notes[0].open), "%s", cmd);
 		}
 	} else if (strncmp(line, "notifyclose ", 12) == 0) {
 		uint32_t nid = (uint32_t)strtoul(line + 12, NULL, 10);
