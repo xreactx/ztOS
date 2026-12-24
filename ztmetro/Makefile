@@ -19,7 +19,7 @@ $(info removed programs built for another machine, to build them here: $(FOREIGN
 endif
 
 all: auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps settings/ztsettings devtest/zrndevtest devices/ztdevices perfd/zrnperfd touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd \
-	coru/ztoscoru notifyd/ztnotifyd alarms/ztalarmd alarms/ztalarms calendar/ztcalendar phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader splash/ztos-splash \
+	coru/ztoscoru notifyd/ztnotifyd alarms/ztalarmd alarms/ztalarms calendar/ztcalendar phone/ztphone messages/ztmessages messages/ztmsgtiled contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader splash/ztos-splash \
 	store/ztstore power/ztpower camera/ztcamera sound/ztsound osial/ztosial \
 	passcoded/zrn-passcoded passcoded/zrn-passcode keyring/zrn-keyring
 
@@ -159,6 +159,9 @@ calendar/ztcalendar: calendar/ztcalendar.c calendar/zrncal.h $(CORE_DEPS)
 
 messages/ztmessages: messages/ztmessages.c comm/comm.h $(CORE_DEPS)
 	$(APP_BUILD) -pthread -Icomm -o $@ messages/ztmessages.c $(CORE) $(APP_LIBS) -pthread
+
+messages/ztmsgtiled: messages/ztmsgtiled.c comm/comm.h
+	$(CC) $(CFLAGS) $(WARN) -Icomm -o $@ messages/ztmsgtiled.c
 
 contacts/ztcontacts: contacts/ztcontacts.c comm/comm.h comm/contact-store.h $(CORE_DEPS)
 	$(APP_BUILD) -Icomm -o $@ contacts/ztcontacts.c $(CORE) $(APP_LIBS)
@@ -323,6 +326,7 @@ install: check-arch
 	install -Dm755 notifyd/ztnotifyd /usr/local/bin/ztnotifyd
 	install -Dm755 phone/ztphone /usr/local/bin/ztphone
 	install -Dm755 messages/ztmessages /usr/local/bin/ztmessages
+	install -Dm755 messages/ztmsgtiled /usr/local/bin/ztmsgtiled
 	install -Dm755 contacts/ztcontacts /usr/local/bin/ztcontacts
 	install -Dm755 contacts/zrn_contacts_sync.py /usr/local/bin/zrn-contacts-sync
 	install -Dm755 contacts/zrn-contacts-android /usr/local/bin/zrn-contacts-android
@@ -354,7 +358,7 @@ install-desktop: $(DESKTOP)
 
 clean:
 	rm -f sound/ztsound osial/ztosial auth/ztos-polkit-agent sounds/ztos-sounds ztmetro apps/ztapps xdg-shell-protocol.h settings/ztsettings devtest/zrndevtest devices/ztdevices power/ztpower perfd/zrnperfd passcoded/zrn-passcoded passcoded/zrn-passcode touchkeyd/ztos-touchkeyd sensord/ztoscsf-sensord modemd/ztoscorenetworkingd coru/ztoscoru notifyd/ztnotifyd splash/ztos-splash \
-		alarms/ztalarmd alarms/ztalarms calendar/ztcalendar phone/ztphone messages/ztmessages contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
+		alarms/ztalarmd alarms/ztalarms calendar/ztcalendar phone/ztphone messages/ztmessages messages/ztmsgtiled contacts/ztcontacts files/ztfiles photos/ztphotos reader/ztreader store/ztstore camera/ztcamera core/viewporter-protocol.c core/viewporter-client-protocol.h \
 		core/xdg-shell-client-protocol.h core/xdg-shell-protocol.c
 
 # Uses a private Wayland seat; does not touch the running compositor or display.

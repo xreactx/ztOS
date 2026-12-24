@@ -25818,6 +25818,9 @@ int main(int argc, char *argv[]) {
 	/* the alarms and the timer: one of it, which outlives a restart of the
 	 * shell, and rings on time whether or not Alarms is open (alarms/ztalarmd.c) */
 	run_detached("sh", "-c", "pgrep -x ztalarmd >/dev/null || exec ztalarmd", NULL);
+	/* Messaging's Start tile: the unread count and the newest message,
+	 * whether or not Messaging is open (messages/ztmsgtiled.c) */
+	run_detached("sh", "-c", "pgrep -x ztmsgtiled >/dev/null || exec ztmsgtiled", NULL);
 	/* whether Bluetooth is on, for its quick action (bluetoothd keeps it
 	 * across restarts) */
 	FILE *bt = popen("timeout 2 bluetoothctl show 2>/dev/null", "r");
