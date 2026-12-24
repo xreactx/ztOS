@@ -7753,6 +7753,39 @@ static bool wifi_up(void) {
 	return up;
 }
 
+/* Is the Wi-Fi radio switched on (whether or not it is connected)? What the
+ * panel's Wi-Fi tile shows, and what a tap on it turns the other way: connected
+ * is not it, or a radio that is on but between networks (or waking with the
+ * screen) shows off, and the tap meant to switch it on switches it off. Off is
+ * the radio's soft block (nmcli radio wifi off), or its hard one. */
+static bool wifi_radio_on(void) {
+	DIR *dir = opendir("/sys/class/rfkill");
+	struct dirent *entry;
+	bool found = false, on = false;
+	while (dir && (entry = readdir(dir))) {
+		char path[300], value[16] = "";
+		if (entry->d_name[0] == '.') continue;
+		snprintf(path, sizeof(path), "/sys/class/rfkill/%s/type", entry->d_name);
+		FILE *f = fopen(path, "r");
+		bool wlan = f && fgets(value, sizeof(value), f) && !strncmp(value, "wlan", 4);
+		if (f) fclose(f);
+		if (!wlan) continue;
+		found = true;
+		bool blocked = false;
+		for (int i = 0; i < 2; i++) {
+			snprintf(path, sizeof(path), "/sys/class/rfkill/%s/%s", entry->d_name, i ? "hard" : "soft");
+			f = fopen(path, "r");
+			if (f) {
+				blocked = blocked || (fgets(value, sizeof(value), f) && value[0] == '1');
+				fclose(f);
+			}
+		}
+		on = on || !blocked;
+	}
+	if (dir) closedir(dir);
+	return found ? on : wifi_up();
+}
+
 /*
  * Status glyphs. Proportions are measured off a Windows Phone 8.1 status bar
  * and expressed against the battery cell's height, which is what the eye
@@ -16201,7 +16234,7 @@ static void retro_media(void *data, int cmd) {
 /* the action centre's own toggles: the same code, another face */
 static bool retro_radio(void *data, const char *id) {
 	struct zt_server *server = data;
-	server->shade_wifi = wifi_up();
+	server->shade_wifi = wifi_radio_on();
 	server->shade_bt = server->bt_on;
 	if (!strcmp(id, "wifi")) {
 		shade_activate(server, 100 + Q_WIFI);
@@ -17440,7 +17473,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 			server->note_v = 0;
 		}
 		p->down_ms = now_ms();
-		server->shade_wifi = wifi_up();
+		server->shade_wifi = wifi_radio_on();
 		modem_read(server);
 		server->shade_airplane = server->cell_airplane;
 		/* the panel again only if what it shows has changed since it was
@@ -25324,7 +25357,7 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	g_dump_name = "sensorhub_fail";
 	draw_sensorhub_fail(server);
 	g_dump_name = "shade";
-	server->shade_wifi = wifi_up();
+	server->shade_wifi = wifi_radio_on();
 	draw_shade(server);
     g_dump_name = "authentication";
     server->auth_active = true;
@@ -25426,7 +25459,7 @@ int main(int argc, char *argv[]) {
 	server.desk_shade_entry = DESK_ENTRY_NONE;
 	server.desk_div_theme = -1;
 	frame_set(&server);
-	server.shade_wifi = wifi_up();
+	server.shade_wifi = wifi_radio_on();
 	server.shade_pressed = -1;
 	server.uevent_fd = -1;
 	for (int i = 0; i < 8; i++) {
