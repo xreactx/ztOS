@@ -9,6 +9,8 @@
  *   alarms.state  snooze ID EPOCH    an alarm snoozed until then
  *                 timer END          the timer, running, ends then
  *                 paused LEFT        the timer, paused, with LEFT seconds
+ * How long a snooze is comes from ~/.config/ztmetro/alarms ("snooze = 10",
+ * minutes; Alarms' settings write it), read at each snooze.
  * Alarms (ztalarms) asks for changes on $XDG_RUNTIME_DIR/ztalarmd.ctl, a line
  * at a time:
  *   set ID ON HH MM DAYS LABEL   (ID 0: a new one)   delete ID
@@ -42,7 +44,6 @@
 #include <unistd.h>
 
 #define MAX_ALARMS 64
-#define SNOOZE_S (10 * 60)
 #define RING_S (10 * 60)
 
 struct alarm {
@@ -67,6 +68,20 @@ static time_t ring_since;
 
 static char dir[PATH_MAX], alarms_path[PATH_MAX], state_path[PATH_MAX];
 static char ctl_path[PATH_MAX], ring_path[PATH_MAX], shell_path[PATH_MAX];
+
+static char config_path[PATH_MAX];
+
+/* the snooze, in seconds: 10 minutes unless the settings say otherwise */
+static int snooze_s(void) {
+	int minutes = 10, v;
+	char line[128];
+	FILE *f = fopen(config_path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "snooze = %d", &v) == 1 && v >= 1 && v <= 60) minutes = v;
+	}
+	if (f) fclose(f);
+	return minutes * 60;
+}
 
 static void say(const char *what) {
 	fprintf(stderr, "ztalarmd: %s\n", what);
@@ -227,7 +242,7 @@ static void ring_end(bool snooze, time_t now) {
 			struct alarm *a = &alarms[i];
 			if (a->id != ringing) continue;
 			if (snooze) {
-				a->snooze = now + SNOOZE_S;
+				a->snooze = now + snooze_s();
 			} else {
 				a->snooze = 0;
 				if (!a->days) a->on = false;	/* a one-time alarm has had its day */
@@ -373,6 +388,7 @@ int main(void) {
 	mkdir(parent, 0755);
 	mkdir(dir, 0755);
 	snprintf(alarms_path, sizeof(alarms_path), "%s/alarms", dir);
+	snprintf(config_path, sizeof(config_path), "%s/.config/ztmetro/alarms", home);
 	snprintf(state_path, sizeof(state_path), "%s/alarms.state", dir);
 	snprintf(ctl_path, sizeof(ctl_path), "%s/ztalarmd.ctl", run);
 	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);

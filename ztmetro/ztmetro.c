@@ -822,6 +822,7 @@ struct zt_server {
 	bool locked;
 	bool call_over_lock;	/* only the phone call may cover the lock */
 	bool ringing;		/* ztphone: an incoming call is ringing ("ringing on|off") */
+	bool alarm_ringing;	/* ztalarmd: an alarm or the timer rings ("alarm_screen") */
 	bool ring_silenced;	/* power has silenced it once: power is its own again */
 
 	/* app switcher: the apps as a row of cards, newest on the right */
@@ -19536,13 +19537,11 @@ static void ctl_command(struct zt_server *server, char *line) {
 		if (front && front->xdg_toplevel->app_id && !strcmp(front->xdg_toplevel->app_id, "ztphone")) {
 			wlr_log(WLR_INFO, "alarm: not over the call");
 		} else {
-			if (server->shown && server->shown->xdg_toplevel->app_id &&
-					strcmp(server->shown->xdg_toplevel->app_id, "ztalarms")) {
-				server->call_behind = server->shown;
-			} else if (!server->shown) {
-				server->call_behind = NULL;	/* (Start) */
-			}
+			/* what comes back when it is answered: what is in front now,
+			 * Alarms itself if it was (it then stays), or Start */
+			server->call_behind = server->shown;
 			server->call_over_lock = true;
+			server->alarm_ringing = true;
 			if (server->switcher) switcher_close(server);
 			if (server->shade_open || server->shade_h > 1.0f) shade_set_open(server, false);
 			struct zt_toplevel *t;
@@ -19565,6 +19564,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 		/* answered: what it covered comes back (the lock too, if it was
 		 * locked); Alarms itself stays open behind if it was open */
 		struct zt_toplevel *front = call_front(server);
+		server->alarm_ringing = false;
 		if (front && front->xdg_toplevel->app_id && !strcmp(front->xdg_toplevel->app_id, "ztalarms")) {
 			call_end_begin(server, false);
 		} else if (server->call_over_lock && !front) {
@@ -20192,6 +20192,21 @@ static bool hardware_nav_keys(void) {
 /* A press of power or volume down while a call rings (see keyboard_handle_key):
  * passed to ztphone, true if taken */
 static bool ringing_key(struct zt_server *server, uint32_t keycode) {
+	/* An alarm ringing in front: power or either volume key snoozes it (the
+	 * timer: stops it), told to ztalarmd, which takes the ring away */
+	struct zt_toplevel *af = server->alarm_ringing ? call_front(server) : NULL;
+	if (af && af->xdg_toplevel->app_id && !strcmp(af->xdg_toplevel->app_id, "ztalarms") &&
+			(keycode == KEY_POWER || keycode == KEY_VOLUMEDOWN || keycode == KEY_VOLUMEUP)) {
+		char path[256];
+		int fd = open(runtime_file(path, sizeof(path), "ztalarmd.ctl"), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd >= 0) {
+			if (write(fd, "snooze\n", 7) != 7) wlr_log(WLR_ERROR, "alarm: could not tell ztalarmd");
+			close(fd);
+		}
+		wlr_log(WLR_INFO, "alarm: %s pressed: snoozed", keycode == KEY_POWER ? "power" : "a volume key");
+		activity(server);
+		return true;
+	}
 	if (!server->ringing || !call_front(server) || (keycode != KEY_POWER && keycode != KEY_VOLUMEDOWN)) {
 		return false;
 	}
@@ -21650,7 +21665,10 @@ static void call_end_begin(struct zt_server *server, bool close_after) {
 		wlr_xdg_toplevel_send_close(ph->xdg_toplevel);
 	}
 	struct zt_toplevel *b = server->call_behind;
-	if (ph && server->shown == ph) {
+	if (ph && server->shown == ph && b == ph && b->mapped && !close_after) {
+		/* Alarms was in front before it rang: it stays, as it was */
+		wlr_log(WLR_INFO, "call over: it was in front before, and stays");
+	} else if (ph && server->shown == ph) {
 		if (b && b->mapped && b != ph) {
 			server->shown = b;
 			wlr_xdg_toplevel_set_activated(ph->xdg_toplevel, false);

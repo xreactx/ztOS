@@ -19,6 +19,7 @@
 #include "zrnmetrocore.h"
 #include "zrnvibe.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -38,10 +39,11 @@
 #define MARGIN ZMC_MARGIN
 #define MAX_ALARMS 64
 #define MAX_LAPS 99
-#define ALARM_TONE "Ring01-WP8.wav"
+#define ALARM_TONE "Ring01-WP8.wav"	/* unless the settings say otherwise */
+#define MAX_TONES 96
 #define SOUNDS "/usr/local/share/sounds/ztos/phone/"
 
-enum { P_ALARMS, P_TIMER, P_STOPWATCH, P_EDIT, P_RING };
+enum { P_ALARMS, P_TIMER, P_STOPWATCH, P_EDIT, P_RING, P_SETTINGS, P_PAD };
 
 enum {
 	ACT_ADD = 1, ACT_OPEN, ACT_TOGGLE, ACT_MENU, ACT_MENU_CLOSE,
@@ -49,7 +51,15 @@ enum {
 	ACT_T_H, ACT_T_M, ACT_T_S, ACT_T_START, ACT_T_PAUSE, ACT_T_RESET,
 	ACT_SW_GO, ACT_SW_LAP, ACT_SW_RESET,
 	ACT_SNOOZE, ACT_DISMISS,
+	ACT_SETTINGS, ACT_P_SNOOZE, ACT_P_TONE,
+	ACT_PAD, ACT_PAD_KEY, ACT_PAD_ERASE, ACT_PAD_DONE,
 };
+
+/* the number pad: the alarm's time (4 digits, HH:MM) or the timer's length
+ * (6, H:MM:SS), typed in from the right as on a microwave */
+static bool pad_timer;
+static char pad_digits[8];
+static char pad_note[64];
 
 struct alarm {
 	unsigned id;
@@ -85,7 +95,18 @@ static bool ringing, ring_timer, started_to_ring;
 static char ring_label[64];
 static int ring_hh, ring_mm;
 
-static char ring_path[PATH_MAX], ctl_path[PATH_MAX];
+static char ring_path[PATH_MAX], ctl_path[PATH_MAX], config_path[PATH_MAX];
+
+/* the settings (~/.config/ztmetro/alarms, which ztalarmd reads for the snooze) */
+static const int SNOOZES[] = { 5, 10, 15, 20, 30 };
+static const char *const SNOOZE_NAMES[] = { "5 minutes", "10 minutes", "15 minutes", "20 minutes", "30 minutes" };
+#define N_SNOOZES 5
+static int snooze_min = 10;
+static char tone[64] = ALARM_TONE;
+static char *tones[MAX_TONES];	/* the ringtones there are, without .wav */
+static int n_tones;
+static int open_picker;		/* the picker that is open (its action), or 0 */
+static pid_t preview_pid;
 static char alarms_path[PATH_MAX], state_path[PATH_MAX], sw_path[PATH_MAX];
 
 static long long now_ms(void) {
@@ -147,6 +168,79 @@ static void tell(const char *fmt, ...) {
 	close(fd);
 }
 
+/* ---- the settings ---- */
+
+static void config_load(void) {
+	char line[160], word[64];
+	int v;
+	FILE *f = fopen(config_path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "snooze = %d", &v) == 1 && v >= 1 && v <= 60) snooze_min = v;
+		else if (sscanf(line, "tone = %63s", word) == 1 && !strchr(word, '/') && word[0] != '.') {
+			snprintf(tone, sizeof(tone), "%s", word);
+		}
+	}
+	if (f) fclose(f);
+}
+
+static void config_save(void) {
+	char tmp[PATH_MAX + 8], dir[PATH_MAX];
+	snprintf(dir, sizeof(dir), "%s/.config/ztmetro", getenv("HOME") ?: "");
+	mkdir(dir, 0755);
+	snprintf(tmp, sizeof(tmp), "%s.new", config_path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	fprintf(f, "snooze = %d\ntone = %s\n", snooze_min, tone);
+	fclose(f);
+	rename(tmp, config_path);
+}
+
+static int tone_cmp(const void *a, const void *b) {
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* the phone's ringtones: not its tones for calls (dtmf, busy, ringback...) */
+static void tones_load(void) {
+	DIR *d = opendir(SOUNDS);
+	struct dirent *e;
+	while (d && n_tones < MAX_TONES && (e = readdir(d))) {
+		size_t len = strlen(e->d_name);
+		if (len < 5 || strcmp(e->d_name + len - 4, ".wav")) continue;
+		static const char *const NOT[] = { "dtmf", "ringback", "Busy", "Calldrop", "Callwait", "Disconnct" };
+		bool skip = false;
+		for (size_t i = 0; i < sizeof(NOT) / sizeof(NOT[0]); i++) {
+			if (!strncmp(e->d_name, NOT[i], strlen(NOT[i]))) skip = true;
+		}
+		if (skip) continue;
+		tones[n_tones] = strndup(e->d_name, len - 4);
+		if (tones[n_tones]) n_tones++;
+	}
+	if (d) closedir(d);
+	qsort(tones, (size_t)n_tones, sizeof(tones[0]), tone_cmp);
+}
+
+static void preview_stop(void) {
+	if (preview_pid > 0) {
+		kill(preview_pid, SIGTERM);
+		waitpid(preview_pid, NULL, 0);
+	}
+	preview_pid = 0;
+}
+
+/* a ringtone chosen: heard once */
+static void preview(const char *file) {
+	preview_stop();
+	char path[512];
+	snprintf(path, sizeof(path), "%s%s", SOUNDS, file);
+	pid_t pid = fork();
+	if (pid == 0) {
+		prctl(PR_SET_PDEATHSIG, SIGTERM);
+		execlp("pw-play", "pw-play", "--volume", "0.6", path, (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0) preview_pid = pid;
+}
+
 /* ---- the stopwatch's file ---- */
 
 static void sw_save(void) {
@@ -180,6 +274,7 @@ static long long sw_total(void) {
 static pid_t tone_pid, vibe_pid;
 
 static void tone_stop(void) {
+	preview_stop();
 	vibe_stop(&vibe_pid);
 	if (tone_pid > 0) {
 		kill(-tone_pid, SIGTERM);
@@ -205,7 +300,8 @@ static int alarm_volume(void) {
 static void tone_start(void) {
 	if (tone_pid > 0) return;
 	char path[512], volume[24];
-	snprintf(path, sizeof(path), "%s%s", SOUNDS, ALARM_TONE);
+	snprintf(path, sizeof(path), "%s%s", SOUNDS, tone);
+	if (access(path, R_OK) != 0) snprintf(path, sizeof(path), "%s%s", SOUNDS, ALARM_TONE);
 	snprintf(volume, sizeof(volume), "%.2f", alarm_volume() / 100.0);
 	if (access(path, R_OK) == 0) {
 		pid_t pid = fork();
@@ -229,7 +325,7 @@ static void tone_start(void) {
 			tone_pid = pid;
 		}
 	}
-	vibe_pid = vibe_start(VIBE_DEFAULT, ALARM_TONE, false);
+	vibe_pid = vibe_start(VIBE_DEFAULT, strrchr(path, '/') + 1, false);
 }
 
 /* ---- ringing ---- */
@@ -336,6 +432,8 @@ static double spinner(cairo_t *cr, double cx, double y, int value, const char *f
 	snprintf(text, sizeof(text), fmt, value);
 	chevron(cr, cx, y + 18, true);
 	zmc_add_hit(cx - 44, y, 88, 40, action, 1);
+	/* the number itself: the number pad, to type the time in */
+	zmc_add_hit(cx - 50, y + 40, 100, 76, ACT_PAD, action == ACT_HOUR || action == ACT_MIN ? 0 : 1);
 	zmc_fg(cr);
 	zmc_text_centred(cr, text, FONT_LIGHT, 64, cx, y + 36);
 	chevron(cr, cx, y + 136, false);
@@ -378,6 +476,12 @@ static double draw_alarms(cairo_t *cr) {
 	y += 8;
 	zmc_round_button(cr, zmc.width / 2, y, "add", "add", ACT_ADD, 0);
 	y += 90;
+	char detail[120], name[64];
+	snprintf(name, sizeof(name), "%s", tone);
+	char *dot = strrchr(name, '.');
+	if (dot) *dot = 0;
+	snprintf(detail, sizeof(detail), "snooze %d minutes, %s", snooze_min, name);
+	y = zmc_entry(cr, y, "settings", detail, ACT_SETTINGS, 0);
 	if (menu_for >= 0 && menu_at >= 0) {
 		static const char *const items[] = { "delete" };
 		zmc_menu(cr, menu_at, items, 1, ACT_MENU, ACT_MENU_CLOSE);
@@ -513,6 +617,123 @@ static double draw_stopwatch(cairo_t *cr) {
 	return y + 30;
 }
 
+static double draw_settings(cairo_t *cr) {
+	double y = zmc_header(cr, "settings");
+	int sel = 1;
+	for (int i = 0; i < N_SNOOZES; i++) if (SNOOZES[i] == snooze_min) sel = i;
+	y = zmc_picker(cr, y, "snooze for", SNOOZE_NAMES, N_SNOOZES, sel, open_picker == ACT_P_SNOOZE, ACT_P_SNOOZE) + 12;
+	int t = 0;
+	for (int i = 0; i < n_tones; i++) {
+		size_t len = strlen(tones[i]);
+		if (!strncmp(tone, tones[i], len) && !strcmp(tone + len, ".wav")) t = i;
+	}
+	if (n_tones) {
+		y = zmc_picker(cr, y, "alarm sound", (const char *const *)tones, n_tones, t,
+			open_picker == ACT_P_TONE, ACT_P_TONE) + 12;
+	}
+	grey(cr);
+	y += zmc_text(cr, "An alarm rings at the ringer's volume, or half volume if the ringer is lower or off. "
+		"Power or a volume key snoozes it.", FONT_REGULAR, 14, MARGIN, y + 8, zmc.width - 2 * MARGIN);
+	return y + 40;
+}
+
+/* what has been typed, laid into the time's places from the right: places
+ * not yet typed show the value as it is, in grey */
+static void pad_places(int *out, int n) {
+	int len = (int)strlen(pad_digits);
+	for (int i = 0; i < n; i++) out[i] = -1;
+	for (int i = 0; i < len; i++) out[n - len + i] = pad_digits[i] - '0';
+}
+
+static double draw_pad(cairo_t *cr) {
+	double y = zmc_header(cr, pad_timer ? "set timer" : "set time");
+	double cx = zmc.width / 2;
+	int n = pad_timer ? 6 : 4, d[6];
+	pad_places(d, n);
+	int was[6];
+	if (pad_timer) {
+		int v[6] = { set_h / 10, set_h % 10, set_m / 10, set_m % 10, set_s / 10, set_s % 10 };
+		memcpy(was, v, sizeof(v));
+	} else {
+		int v[4] = { edit.hh / 10, edit.hh % 10, edit.mm / 10, edit.mm % 10 };
+		memcpy(was, v, sizeof(v));
+	}
+	/* the digits, with their colons: typed ones white, the rest grey */
+	const double dw = 40, cw = 18, size = 60;
+	double w = n * dw + (n / 2 - 1) * cw, x = cx - w / 2;
+	for (int i = 0; i < n; i++) {
+		char c[2] = { (char)('0' + (d[i] >= 0 ? d[i] : was[i])), 0 };
+		if (d[i] >= 0) zmc_fg(cr); else grey(cr);
+		zmc_text_centred(cr, c, FONT_LIGHT, size, x + dw / 2, y);
+		x += dw;
+		if (i % 2 == 1 && i < n - 1) {
+			grey(cr);
+			zmc_text_centred(cr, ":", FONT_LIGHT, size, x + cw / 2, y - 4);
+			x += cw;
+		}
+	}
+	y += 96;
+	if (pad_note[0]) {
+		zmc_accent(cr);
+		zmc_text_centred(cr, pad_note, FONT_REGULAR, 16, cx, y - 14);
+	}
+	y += 16;
+	/* the keys: 1-9, then erase, 0, done */
+	const double gap = 8, kw = (zmc.width - 2 * MARGIN - 2 * gap) / 3, kh = 64;
+	static const char *const LABELS[12] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "erase", "0", "done" };
+	for (int k = 0; k < 12; k++) {
+		double kx = MARGIN + (k % 3) * (kw + gap), ky = y + (k / 3) * (kh + gap);
+		int action = k == 9 ? ACT_PAD_ERASE : k == 11 ? ACT_PAD_DONE : ACT_PAD_KEY;
+		int arg = k == 10 ? 0 : k + 1;
+		if (k == 11) {
+			zmc_accent(cr);
+		} else {
+			cairo_set_source_rgb(cr, 0.16, 0.16, 0.16);
+		}
+		cairo_rectangle(cr, kx, ky, kw, kh);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		bool word = k == 9 || k == 11;
+		zmc_text_centred(cr, LABELS[k], word ? FONT_SEMIBOLD : FONT_SEMILIGHT, word ? 18 : 30, kx + kw / 2,
+			ky + (word ? 20 : 10));
+		zmc_add_hit(kx, ky, kw, kh, action, arg);
+	}
+	return y + 4 * (kh + gap) + 20;
+}
+
+/* the typed time taken, if it is one */
+static bool pad_take(void) {
+	int n = pad_timer ? 6 : 4, d[6], v[6];
+	if (!pad_digits[0]) return true;	/* nothing typed: as it was */
+	pad_places(d, n);
+	for (int i = 0; i < n; i++) v[i] = d[i] < 0 ? 0 : d[i];
+	if (pad_timer) {
+		int h = v[0] * 10 + v[1], m = v[2] * 10 + v[3], sec = v[4] * 10 + v[5];
+		/* 90 seconds is a minute and a half, as a microwave takes it */
+		long total = h * 3600L + m * 60L + sec;
+		if (total <= 0) {
+			snprintf(pad_note, sizeof(pad_note), "type how long");
+			return false;
+		}
+		if (total >= 24 * 3600L) {
+			snprintf(pad_note, sizeof(pad_note), "up to 23:59:59");
+			return false;
+		}
+		set_h = (int)(total / 3600);
+		set_m = (int)(total / 60 % 60);
+		set_s = (int)(total % 60);
+	} else {
+		int h = v[0] * 10 + v[1], m = v[2] * 10 + v[3];
+		if (h > 23 || m > 59) {
+			snprintf(pad_note, sizeof(pad_note), "not a time: up to 23:59");
+			return false;
+		}
+		edit.hh = h;
+		edit.mm = m;
+	}
+	return true;
+}
+
 static double draw_ring(cairo_t *cr) {
 	double cx = zmc.width / 2, y = 90;
 	zmc_fg(cr);
@@ -542,6 +763,8 @@ static double render(cairo_t *cr, int page) {
 	case P_STOPWATCH: return draw_stopwatch(cr);
 	case P_EDIT: return draw_edit(cr);
 	case P_RING: return draw_ring(cr);
+	case P_SETTINGS: return draw_settings(cr);
+	case P_PAD: return draw_pad(cr);
 	default: return draw_alarms(cr);
 	}
 }
@@ -687,6 +910,50 @@ static void activate(int action, int arg) {
 		n_laps = 0;
 		sw_save();
 		break;
+	case ACT_PAD:
+		pad_timer = arg == 1;
+		pad_digits[0] = 0;
+		pad_note[0] = 0;
+		zmc_go(P_PAD, 1);
+		break;
+	case ACT_PAD_KEY: {
+		size_t len = strlen(pad_digits), max = pad_timer ? 6 : 4;
+		pad_note[0] = 0;
+		if (len < max && arg >= 0 && arg <= 9) {
+			if (len == 0 && arg == 0) break;	/* (a leading 0 changes nothing) */
+			pad_digits[len] = (char)('0' + arg);
+			pad_digits[len + 1] = 0;
+		}
+		break;
+	}
+	case ACT_PAD_ERASE: {
+		size_t len = strlen(pad_digits);
+		pad_note[0] = 0;
+		if (len) pad_digits[len - 1] = 0;
+		break;
+	}
+	case ACT_PAD_DONE:
+		if (pad_take()) zmc_go(pad_timer ? P_TIMER : P_EDIT, -1);
+		break;
+	case ACT_SETTINGS:
+		open_picker = 0;
+		zmc_go(P_SETTINGS, 1);
+		break;
+	case ACT_P_SNOOZE:
+	case ACT_P_TONE:
+		if (arg < 0) {
+			open_picker = open_picker == action ? 0 : action;
+			break;
+		}
+		open_picker = 0;
+		if (action == ACT_P_SNOOZE && arg < N_SNOOZES) {
+			snooze_min = SNOOZES[arg];
+		} else if (action == ACT_P_TONE && arg < n_tones) {
+			snprintf(tone, sizeof(tone), "%s.wav", tones[arg]);
+			preview(tone);
+		}
+		config_save();
+		break;
 	case ACT_SNOOZE:
 		tone_stop();
 		tell("snooze");
@@ -733,6 +1000,20 @@ static bool back(void) {
 		edit_done();
 		return true;
 	}
+	if (zmc.page == P_PAD) {
+		zmc_go(pad_timer ? P_TIMER : P_EDIT, -1);	/* (nothing changed) */
+		return true;
+	}
+	if (zmc.page == P_SETTINGS) {
+		if (open_picker) {
+			open_picker = 0;
+			zmc_redraw();
+			return true;
+		}
+		preview_stop();
+		zmc_go(P_ALARMS, -1);
+		return true;
+	}
 	return false;
 }
 
@@ -758,11 +1039,19 @@ int main(int argc, char **argv) {
 	snprintf(sw_path, sizeof(sw_path), "%s/stopwatch", dir);
 	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);
 	snprintf(ctl_path, sizeof(ctl_path), "%s/ztalarmd.ctl", run);
+	snprintf(config_path, sizeof(config_path), "%s/.config/ztmetro/alarms", home);
+	config_load();
+	tones_load();
 	load();
 	sw_load();
 	if (argc == 4 && !strcmp(argv[1], "--render")) {
 		int page = !strcmp(argv[2], "timer") ? P_TIMER : !strcmp(argv[2], "stopwatch") ? P_STOPWATCH :
-			!strcmp(argv[2], "edit") ? P_EDIT : !strcmp(argv[2], "ring") ? P_RING : P_ALARMS;
+			!strcmp(argv[2], "edit") ? P_EDIT : !strcmp(argv[2], "ring") ? P_RING :
+			!strcmp(argv[2], "settings") ? P_SETTINGS : !strcmp(argv[2], "pad") ? P_PAD : P_ALARMS;
+		if (page == P_PAD) {
+			edit.hh = 7;
+			snprintf(pad_digits, sizeof(pad_digits), "64");
+		}
 		if (page == P_RING) {
 			ringing = true;
 			ring_hh = 7;
