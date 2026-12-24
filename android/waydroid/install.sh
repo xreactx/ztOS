@@ -64,6 +64,7 @@ install -Dm644 "$here/README.md" /usr/local/share/doc/ztos-waydroid/README.md
 install -Dm755 "$here/network.py" /usr/local/libexec/ztos-waydroid-network
 install -Dm755 "$here/recover.sh" /usr/local/libexec/ztos-waydroid-recover
 install -Dm755 "$here/audio-recover.py" /usr/local/libexec/ztos-waydroid-audio
+install -Dm755 "$here/viewsync.py" /usr/local/libexec/ztos-waydroid-viewsync
 systemctl disable --now ztos-waydroid-audio.service 2>/dev/null || true
 rm -f /etc/systemd/system/ztos-waydroid-audio.service
 install -Dm644 "$here/ztos-waydroid-audio-reconnect.service" /etc/systemd/user/ztos-waydroid-audio-reconnect.service

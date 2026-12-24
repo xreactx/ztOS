@@ -161,8 +161,8 @@ case $1 in
             >/dev/null 2>&1	# (lxc-attach takes over the files it writes to: the shell's log was root's)
         ;;
     # A file of the user's, opened in an Android app (Files' "open with
-    # Android app"): a copy in the link app's own files/view (edits there stay
-    # in the copy), which that app gives to the app Android opens it in, read
+    # Android app"): a copy in the link app's own files/view (edits saved there
+    # are put back in the file by viewsync.py), which that app gives to the app Android opens it in, read
     # and write, through its provider (links/View.java, Files.java): no app
     # needs Android's storage permission. Android's chooser comes when more
     # than one app will. Prints the package that opens it ("android" for the
@@ -194,11 +194,28 @@ case $1 in
         install -d -o "${owner%:*}" -g "${owner#*:}" -m 0700 -- "$app_data/files" "$dir"
         find "$dir" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true	# (old copies)
         install -o "${owner%:*}" -g "${owner#*:}" -m 0600 -- "$src" "$dir/$name"
+        # where the copy came from, for edits saved in Android to go back there
+        # (viewsync.py, which is started for them if it is not running)
+        mkdir -p -m 0700 /run/ztos-waydroid-view
+        (
+            flock -w 5 8 || exit 0
+            map=/run/ztos-waydroid-view/map
+            { [ -f "$map" ] && awk -F'\t' -v n="$name" '$1 != n' "$map"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$src" "$(stat -c %.9Y -- "$src" | tr -d .)" \
+                  "$(stat -c %.9Y -- "$dir/$name" | tr -d .)" "$(date +%s)"; } > "$map.new"
+            chmod 600 "$map.new" && mv -f "$map.new" "$map"
+        ) 8> /run/ztos-waydroid-view/lock
+        systemctl is-active --quiet ztos-waydroid-viewsync.service ||
+            systemd-run --quiet --collect --unit=ztos-waydroid-viewsync \
+                /usr/local/libexec/ztos-waydroid-viewsync "$dir" >/dev/null 2>&1 || true
         android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
             u=content://org.ztos.links.files/$1
             c=$(cmd package resolve-activity --brief -a android.intent.action.VIEW -d "$u" -t "$2" | tail -n 1)
             case $c in */*) ;; *) exit 4 ;; esac
             cmd input keyevent KEYCODE_WAKEUP
+            # (as `waydroid app launch` does: only an active app is given a
+            # window of its own on the ztOS side)
+            setprop waydroid.active_apps "${c%%/*}"
             am start -n org.ztos.links/.View --es name "$1" --es type "$2" --es token "$3" >/dev/null 2>&1 || exit 5
             echo "${c%%/*}"' _ "$name" "$3" "$token" 2>/dev/null
         ;;

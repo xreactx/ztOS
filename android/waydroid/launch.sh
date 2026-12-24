@@ -74,9 +74,12 @@ for attempt in 1 2; do
         # (a file that did not open is said so, never cause to restart Android)
         (( status == 0 )) || exit "$status"
         if (( status == 0 )); then
-            # the app's window to the front; Android's chooser is its own
+            # the app's window to the front; Android's chooser is its own.
+            # Android is kept awake for it meanwhile (the launch marker): an
+            # office app can take half a minute to draw its first window, and
+            # Android put to sleep before then never shows it.
             if [[ $opened =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ && -p $XDG_RUNTIME_DIR/ztmetro.ctl ]]; then
-                for ((i=0; i<10; i++)); do
+                for ((i=0; i<60; i++)); do
                     timeout 1 bash -c 'printf "focus waydroid.%s\n" "$1" > "$2"' _ "$opened" "$XDG_RUNTIME_DIR/ztmetro.ctl" || true
                     [[ $(cat "$XDG_RUNTIME_DIR/ztos-waydroid-visible" 2>/dev/null) == "$opened" ]] && break
                     sleep 1
