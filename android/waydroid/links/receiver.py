@@ -1,16 +1,60 @@
 #!/usr/bin/env python3
-"""Opens on the ztOS side the web links Android apps hand to "Open in ztOS".
+"""Opens on the ztOS side the web links Android apps hand to "Open in ztOS",
+and keeps in Downloads what they share to "Save to ztOS" (/save).
 Run as the desktop session user."""
 import argparse
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 MAX_BODY = 8192
+MAX_FILE = 1024 * 1024 * 1024
+KEEP_FREE = 256 * 1024 * 1024  # (what saving leaves on the disk, at least)
+names_lock = threading.Lock()
+
+
+def file_name(raw):
+    """A name of the sender's, as one plain file name: never a path, a hidden
+    file or one with control characters."""
+    name = os.path.basename(raw.replace("\\", "/")).strip()
+    name = "".join(c for c in name if ord(c) >= 0x20 and ord(c) != 0x7f)
+    name = name.lstrip(".").strip() or "Shared file"
+    while len(name.encode()) > 200:
+        stem, dot, ext = name.rpartition(".")
+        name = (stem[:-1] + dot + ext) if dot and len(ext) < 16 and stem else name[:-1]
+    return name
+
+
+def unique(folder, name):
+    """"photo.jpg", or "photo (2).jpg" when that is taken"""
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem:
+        stem, dot, ext = name, "", ""
+    for n in range(1, 1000):
+        candidate = folder / (name if n == 1 else "%s (%d)%s%s" % (stem, n, dot, ext))
+        if not os.path.lexists(candidate):
+            return candidate
+    raise OSError("no free name")
+
+
+def notify(name, text):
+    """Files' notice (tapping it opens Files)"""
+    ctl = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "ztmetro.ctl")
+    try:
+        fd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.write(fd, ("notifyo ztfiles|Files|%s|%s\n" % (name.replace("|", "/"), text)).encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def link(data):
@@ -43,12 +87,16 @@ class Handler(BaseHTTPRequestHandler):
         pass  # links and credentials stay out of logs
 
     def do_POST(self):
-        if self.path != "/open":
+        target = urlsplit(self.path)
+        if target.path not in ("/open", "/save"):
             self.send_error(404)
             return
         supplied = self.headers.get("Authorization", "")
         if not hmac.compare_digest(supplied, "Bearer " + self.server.token):
             self.send_error(403)
+            return
+        if target.path == "/save":
+            self.save(parse_qs(target.query).get("name", [""])[0])
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -77,22 +125,65 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+    def save(self, raw_name):
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_FILE or self.headers.get("Transfer-Encoding"):
+            self.send_error(400)
+            return
+        folder = self.server.downloads
+        folder.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(folder).free < length + KEEP_FREE:
+            notify(file_name(raw_name), "Not saved: there is not enough space.")
+            self.send_error(507)
+            return
+        name = file_name(raw_name)
+        part = folder / (".%s.%d.part" % (name[:80], threading.get_ident()))
+        try:
+            with open(part, "xb") as out:
+                left = length
+                while left:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise OSError("short body")
+                    out.write(chunk)
+                    left -= len(chunk)
+            with names_lock:
+                final = unique(folder, name)
+                os.link(part, final)  # (never over a file that is there)
+            os.unlink(part)
+        except OSError:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            self.send_error(500)
+            return
+        notify(final.name, "Saved to Downloads.")
+        self.send_response(204)
+        self.end_headers()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="192.168.240.1")
     parser.add_argument("--port", type=int, default=17893)
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--downloads", type=Path, default=Path.home() / "Downloads")
     args = parser.parse_args()
     if args.token_file.stat().st_mode & 0o077:
         parser.error("token file must be private (chmod 600)")
     token = args.token_file.read_text().strip()
     if len(token) < 32 or not token.isascii():
         parser.error("token needs at least 32 ASCII characters")
-    server = HTTPServer((args.bind, args.port), Handler)
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    server.daemon_threads = True
     server.token = token
     server.last = ("", 0.0)
-    while True:
-        server.handle_request()
+    server.downloads = args.downloads
+    server.serve_forever()
 
 
 if __name__ == "__main__":

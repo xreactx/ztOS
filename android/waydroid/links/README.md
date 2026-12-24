@@ -12,6 +12,15 @@ app"): `ztos-waydroid-recover view` copies the file into this app's own
 that one file through the app's provider (`Files`, not exported). No app needs
 Android's storage permission, and edits stay in the copy.
 
+And it is "Save to ztOS" in Android's share sheet (`Share`): what an app shares
+is POSTed to `/save?name=NAME` with the same token, and the receiver keeps it
+in Downloads under a name not yet taken ("photo (2).jpg"), with a notice that
+opens Files. A web link shared as text opens in the browser; other text is
+saved as a .txt file. Files up to 1 GB, never filling the disk past 256 MB
+free. A small "Saving to ztOS…" box stays up until all is sent: Android ends
+the process of an activity with nothing on screen at once, and refuses it a
+background service.
+
 The app POSTs the link to `receiver.py` on the host side of waydroid0
 (192.168.240.1:17893), with a token baked into the app at build time. Only
 http and https links with a host are opened; nothing else is accepted.

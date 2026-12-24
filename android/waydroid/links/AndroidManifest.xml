@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.ztos.links"
-    android:versionCode="2" android:versionName="2">
+    android:versionCode="5" android:versionName="5">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="Open in ztOS" android:usesCleartextTraffic="true" android:allowBackup="false">
@@ -13,6 +13,17 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+        <!-- "Save to ztOS" in Android's share sheet: into ztOS's Downloads (Share). -->
+        <activity android:name=".Share" android:label="Save to ztOS" android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar" android:excludeFromRecents="true"
+            android:noHistory="true" android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
         <!-- A file from ztOS's Files app, opened in an Android app (View, Files). -->

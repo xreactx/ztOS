@@ -52,7 +52,8 @@ def main():
     classes.mkdir(exist_ok=True)
     source = Path(__file__).resolve().parent
     run('javac', '-source', '8', '-target', '8', '-cp', android, '-d', classes,
-        source / 'Open.java', source / 'View.java', source / 'Files.java', config)
+        source / 'Open.java', source / 'View.java', source / 'Files.java',
+        source / 'Share.java', config)
     with zipfile.ZipFile(work / 'classes.jar', 'w') as archive:
         for path in classes.rglob('*.class'):
             archive.write(path, path.relative_to(classes))
