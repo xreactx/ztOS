@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Calendar
+Comment=Your appointments and reminders
+Exec=ztcalendar
+Terminal=false
+Type=Application
+Icon=ztcalendar
+Categories=Office;Calendar;

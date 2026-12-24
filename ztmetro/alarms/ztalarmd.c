@@ -22,7 +22,12 @@
  * shell shows Alarms over whatever is in front, over the lock too, and starts
  * it (ztalarms --ring) if it is not running. Alarms plays the sound and the
  * vibration while that file is there. Ten minutes unanswered, it stops by
- * itself. The time is the wall clock's (CLOCK_REALTIME): a change of the
+ * itself.
+ *
+ * It also shows the calendar's reminders (calendar/zrncal.h): a notification
+ * from "Calendar" when one is due. Calendar says "calendar" on the pipe after
+ * a change, and the events are read again. A reminder missed by more than an
+ * hour (the phone was off) is not shown late. The time is the wall clock's (CLOCK_REALTIME): a change of the
  * clock or of the time zone is noticed (TFD_TIMER_CANCEL_ON_SET) and the next
  * one worked out again.
  */
@@ -42,6 +47,8 @@
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../calendar/zrncal.h"
 
 #define MAX_ALARMS 64
 #define RING_S (10 * 60)
@@ -68,6 +75,10 @@ static time_t ring_since;
 
 static char dir[PATH_MAX], alarms_path[PATH_MAX], state_path[PATH_MAX];
 static char ctl_path[PATH_MAX], ring_path[PATH_MAX], shell_path[PATH_MAX];
+static char cal_path[PATH_MAX];
+static struct cal_event events[CAL_MAX];
+static int n_events;
+static time_t cal_since;	/* reminders up to this time have been shown */
 
 static char config_path[PATH_MAX];
 
@@ -203,8 +214,9 @@ static void tell_shell(const char *line) {
 	if (fd < 0) return;
 	struct stat st;
 	if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
-		char buf[64];
+		char buf[512];
 		int n = snprintf(buf, sizeof(buf), "%s\n", line);
+		if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1, buf[n - 1] = '\n';
 		if (write(fd, buf, (size_t)n) != n) {
 		}
 	}
@@ -300,6 +312,8 @@ static void command(char *line, time_t now) {
 			tell_shell("alarm_screen end");
 		}
 		save();
+	} else if (!strcmp(line, "calendar")) {
+		n_events = cal_load(cal_path, events, CAL_MAX);
 	} else if (!strcmp(line, "snooze")) {
 		ring_end(ringing != RING_TIMER, now);
 	} else if (!strcmp(line, "dismiss")) {
@@ -327,6 +341,56 @@ static void command(char *line, time_t now) {
 		if (ringing == RING_TIMER) ring_end(false, now);
 		save();
 	}
+}
+
+/* ---- the calendar's reminders ---- */
+
+static void one_line(char *out, size_t size, const char *in) {
+	snprintf(out, size, "%s", in);
+	for (char *c = out; *c; c++) {
+		if (*c == '|' || (unsigned char)*c < ' ') *c = (*c == '|') ? '/' : ' ';
+	}
+}
+
+static void remind(const struct cal_event *e, time_t start) {
+	char title[100], place[100], when[64], line[400];
+	one_line(title, sizeof(title), e->title[0] ? e->title : "(no subject)");
+	one_line(place, sizeof(place), e->place);
+	if (e->allday) {
+		snprintf(when, sizeof(when), "all day");
+	} else {
+		time_t end = start + e->minutes * 60L;
+		struct tm a, b;
+		localtime_r(&start, &a);
+		localtime_r(&end, &b);
+		if (e->minutes > 0) snprintf(when, sizeof(when), "%d:%02d - %d:%02d", a.tm_hour, a.tm_min, b.tm_hour, b.tm_min);
+		else snprintf(when, sizeof(when), "%d:%02d", a.tm_hour, a.tm_min);
+	}
+	snprintf(line, sizeof(line), "notify Calendar|%s|%s%s%s", title, when, place[0] ? ", " : "", place);
+	tell_shell(line);
+	say("a calendar reminder");
+}
+
+/* show what has come due since the last look; the next one's time, or 0 */
+static time_t reminders(time_t now) {
+	time_t next = 0;
+	for (int i = 0; i < n_events; i++) {
+		const struct cal_event *e = &events[i];
+		if (e->remind < 0) continue;
+		long before = e->remind * 60L;
+		time_t from = cal_since, start;
+		for (int guard = 0; guard < 8 && cal_next(e, from, -before, &start); guard++) {
+			time_t at = start - before;
+			if (at > now) {
+				if (!next || at < next) next = at;
+				break;
+			}
+			if (now - at < 3600) remind(e, start);
+			from = at;
+		}
+	}
+	cal_since = now;
+	return next;
 }
 
 /* ---- the loop ---- */
@@ -370,6 +434,8 @@ static void step(int tfd) {
 		time_t at = next_of(&alarms[i], now);
 		if (at && (!next || at < next)) next = at;
 	}
+	time_t r = reminders(now);
+	if (r && (!next || r < next)) next = r;
 	arm(tfd, next);
 }
 
@@ -393,8 +459,11 @@ int main(void) {
 	snprintf(ctl_path, sizeof(ctl_path), "%s/ztalarmd.ctl", run);
 	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);
 	snprintf(shell_path, sizeof(shell_path), "%s/ztmetro.ctl", run);
+	snprintf(cal_path, sizeof(cal_path), "%s/calendar", dir);
 	unlink(ring_path);	/* (a ring left by one that died is no longer due) */
 	load();
+	n_events = cal_load(cal_path, events, CAL_MAX);
+	cal_since = time(NULL) - 60;	/* (one due while this started is still shown) */
 
 	unlink(ctl_path);
 	if (mkfifo(ctl_path, 0600) != 0) {
