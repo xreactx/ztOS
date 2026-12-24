@@ -32,6 +32,8 @@ pango
 librsvg
 pixman
 gdk-pixbuf2
+# the camera saves JPEG (turbojpeg)
+libjpeg-turbo
 # PDF Reader (ztreader) draws pages with it
 poppler-glib
 # djxl: Settings turns GNOME's .jxl backgrounds into PNG (librsvg does .svg)

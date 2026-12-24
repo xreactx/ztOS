@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <dirent.h>
@@ -72,6 +73,29 @@ struct Source {
 	void *tap_arg = nullptr;
 	int fixed = -1;			/* a lens position the focus dial holds, or -1: autofocus */
 } s;
+
+/* The viewfinder at the photo's own size (2026-12-24): a photo is then the
+ * newest frame, at once, with no second stream. Starting one for each photo
+ * took up to 3 s, and its 19 MB buffers, taken from and given back to the
+ * contiguous memory between photos, broke it up until after a few photos
+ * none could be had at all ("dma-heap allocation failure"). The sensor runs
+ * at its full 2592x1940 either way; ZTCAMERA_VIEW=small: the old 1600x1200. */
+bool view_full() {
+	static int full = -1;
+	if (full < 0) {
+		const char *v = getenv("ZTCAMERA_VIEW");
+		full = !(v && !strcmp(v, "small"));
+	}
+	return full;
+}
+
+Size still_size() {
+	return s.name == "imx371" ? Size(2320, 1740) : FULL;
+}
+
+Size view_size() {
+	return view_full() ? still_size() : VIEW;
+}
 
 /* where the focus dial's macro, normal and infinity hold the lens: the motor's
  * range is 0 (far) .. LENS_MAX (near) */
@@ -302,17 +326,26 @@ void stream_stop() {
 	s.buffers.reset();
 }
 
+static bool stream_failed(const char *what, int err) {
+	fprintf(stderr, "ztcamera: the stream did not start: %s%s%s\n", what,
+		err ? ": " : "", err ? strerror(err < 0 ? -err : err) : "");
+	return false;
+}
+
 bool stream_start(Size size, StreamRole role) {
 	s.config = s.camera->generateConfiguration({ role });
 	if (!s.config || s.config->empty()) {
-		return false;
+		return stream_failed("no configuration", 0);
 	}
 	StreamConfiguration &c = s.config->at(0);
 	c.size = size;
 	c.pixelFormat = formats::XRGB8888;
 	c.bufferCount = role == StreamRole::StillCapture ? 4 : LC_BUFS;
-	if (s.config->validate() == CameraConfiguration::Invalid || s.camera->configure(s.config.get()) != 0) {
-		return false;
+	if (s.config->validate() == CameraConfiguration::Invalid) {
+		return stream_failed("configuration invalid", 0);
+	}
+	if (int e = s.camera->configure(s.config.get())) {
+		return stream_failed("configure", e);
 	}
 	if (c.pixelFormat == formats::XBGR8888 || c.pixelFormat == formats::ABGR8888) {
 		s.swap = true;
@@ -326,8 +359,8 @@ bool stream_start(Size size, StreamRole role) {
 	s.h = c.size.height;
 	s.stride = c.stride;
 	s.buffers = std::make_unique<FrameBufferAllocator>(s.camera);
-	if (s.buffers->allocate(c.stream()) < 0) {
-		return false;
+	if (int e = s.buffers->allocate(c.stream()); e < 0) {
+		return stream_failed("frame buffers", e);
 	}
 	for (const auto &b : s.buffers->buffers(c.stream())) {
 		const FrameBuffer::Plane &p = b->planes()[0];
@@ -340,7 +373,7 @@ bool stream_start(Size size, StreamRole role) {
 		s.maps[b.get()] = { (uint8_t *)m, len };
 		auto r = s.camera->createRequest();
 		if (!r || r->addBuffer(c.stream(), b.get()) != 0) {
-			return false;
+			return stream_failed("request", 0);
 		}
 		size_t i = s.requests.size();
 		if (i < LC_BUFS) {
@@ -353,8 +386,8 @@ bool stream_start(Size size, StreamRole role) {
 		std::lock_guard<std::mutex> g(s.lock);
 		s.seq = 0;
 	}
-	if (s.camera->start() != 0) {
-		return false;
+	if (int e = s.camera->start()) {
+		return stream_failed("start", e);
 	}
 	s.running = true;
 	for (auto &r : s.requests) {
@@ -415,7 +448,7 @@ bool lc_open(bool front) {
 	if (s.lens >= 0 && s.fixed >= 0) {
 		lens_move(s.fixed);
 	}
-	if (!stream_start(VIEW, StreamRole::Viewfinder)) {
+	if (!stream_start(view_size(), StreamRole::Viewfinder)) {
 		lc_close();
 		return false;
 	}
@@ -436,6 +469,19 @@ void lc_close(void) {
 }
 
 const char *lc_name(void) { return s.name.c_str(); }
+
+bool lc_view(bool full) {
+	if (!s.camera) {
+		return false;
+	}
+	full = full && view_full();
+	stream_stop();
+	if (stream_start(full ? still_size() : VIEW, StreamRole::Viewfinder)) {
+		return true;
+	}
+	/* (no memory for the large one: the small one, and photos the old way) */
+	return full && stream_start(VIEW, StreamRole::Viewfinder);
+}
 
 const lc_frame *lc_next(void) {
 	Request *now, *done;
@@ -504,6 +550,37 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 	if (!s.camera) {
 		return nullptr;
 	}
+	if (view_full() && s.running && s.w >= 2000) {
+		/* the viewfinder is the photo: the next frame, focused if it was looking */
+		std::unique_lock<std::mutex> g(s.lock);
+		int frames = 1;
+		if (s.lens >= 0 && (s.af == Source::AF_SWEEP || s.af == Source::AF_REFINE)) {
+			lens_move(s.best);
+			s.af = Source::AF_OFF;
+			s.wait = 15;
+			frames = 3;	/* (the lens moving: a frame or two to get there) */
+		}
+		unsigned want = s.seq + frames;
+		auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+		s.came.wait_until(g, until, [&] { return s.seq >= want; });
+		Request *shot = s.ready;
+		s.ready = nullptr;
+		g.unlock();
+		if (!shot) {
+			fprintf(stderr, "ztcamera: no frame for the photo\n");
+			return nullptr;
+		}
+		*w = upright_w();
+		*h = upright_h();
+		*stride = *w * 4;
+		uint8_t *out = (uint8_t *)upright(pixels(shot));
+		again(shot);
+		{
+			std::lock_guard<std::mutex> g2(s.lock);
+			if (s.lens >= 0 && s.fixed < 0 && s.af == Source::AF_OFF) s.af = Source::AF_WAIT;
+		}
+		return out;
+	}
 	{
 		std::lock_guard<std::mutex> g(s.lock);
 		s.hold = true;
@@ -514,7 +591,17 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 	stream_stop();
 	uint8_t *out = nullptr;
 	/* (a quarter of the pixels of a Quad Bayer sensor: more would be made up) */
-	if (stream_start(s.name == "imx371" ? Size(2320, 1740) : FULL, StreamRole::StillCapture)) {
+	/* (now and then the sensor's full size does not start at the first try,
+	 * straight after the viewfinder stops: three tries, a moment apart) */
+	bool started = false;
+	for (int tries = 0; tries < 3 && !started; tries++) {
+		if (tries) {
+			stream_stop();
+			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+		}
+		started = stream_start(still_size(), StreamRole::StillCapture);
+	}
+	if (started) {
 		/* the exposure finds itself again: until it stays, or two seconds */
 		std::unique_lock<std::mutex> g(s.lock);
 		auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
@@ -529,6 +616,7 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 		Request *shot = s.ready;
 		s.ready = nullptr;
 		g.unlock();
+		if (!shot) fprintf(stderr, "ztcamera: no full-size frame came\n");
 		if (shot) {
 			*w = upright_w();
 			*h = upright_h();
@@ -545,7 +633,7 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 		}
 		s.wait = 15;
 	}
-	if (!stream_start(VIEW, StreamRole::Viewfinder)) {
+	if (!stream_start(view_size(), StreamRole::Viewfinder)) {
 		fprintf(stderr, "ztcamera: the viewfinder did not come back\n");
 	}
 	return out;

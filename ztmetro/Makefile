@@ -80,7 +80,7 @@ SWSCALE := $(shell pkg-config --exists libswscale libavformat libavcodec libavut
 camera/libcam-source.o: camera/libcam-source.cpp camera/libcam-source.h
 	$(CXX) -std=c++20 $(CFLAGS) -Wall -Icamera $(shell pkg-config --cflags libcamera) -c -o $@ camera/libcam-source.cpp
 camera/ztcamera: camera/ztcamera.c camera/raw-source.h $(LIBCAM) $(CORE_DEPS)
-	$(APP_BUILD) $(if $(LIBCAM),-DHAVE_LIBCAMERA) $(if $(SWSCALE),-DHAVE_SWSCALE $(shell pkg-config --cflags libswscale libavformat libavcodec libavutil)) -o $@ camera/ztcamera.c $(CORE) $(LIBCAM) $(APP_LIBS) $(if $(LIBCAM),$(LIBCAM_LIBS)) $(if $(SWSCALE),$(shell pkg-config --libs libswscale libavformat libavcodec libavutil))
+	$(APP_BUILD) $(if $(LIBCAM),-DHAVE_LIBCAMERA) $(if $(SWSCALE),-DHAVE_SWSCALE $(shell pkg-config --cflags libswscale libavformat libavcodec libavutil)) -o $@ camera/ztcamera.c $(CORE) $(LIBCAM) $(APP_LIBS) $(shell pkg-config --libs libturbojpeg) $(if $(LIBCAM),$(LIBCAM_LIBS)) $(if $(SWSCALE),$(shell pkg-config --libs libswscale libavformat libavcodec libavutil))
 
 # the passcode daemon (root) and its tool; Settings and the shell speak to it
 # through passcoded/passcode-proto.h

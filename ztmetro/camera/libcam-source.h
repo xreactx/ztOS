@@ -12,6 +12,9 @@ bool lc_present(void);			/* any camera at all */
 bool lc_open(bool front);		/* the viewfinder started */
 void lc_close(void);
 const char *lc_name(void);		/* the sensor's */
+/* the viewfinder at the photo's size (full) or the video's (1600x1200), the
+ * stream started again; every lc_frame given before is gone afterwards */
+bool lc_view(bool full);
 #define LC_BUFS 6
 struct lc_frame {
 	int index;			/* 0 .. LC_BUFS - 1: the same memory every time */

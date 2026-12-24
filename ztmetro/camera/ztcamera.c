@@ -45,6 +45,7 @@
 
 #include "zrnmetrocore.h"
 #include "zrnmetrogpu.h"
+#include <turbojpeg.h>
 #ifdef HAVE_SWSCALE
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
@@ -62,6 +63,7 @@ static bool lc_present(void) { return false; }
 static bool lc_open(bool front) { (void)front; return false; }
 static void lc_close(void) {}
 static const char *lc_name(void) { return ""; }
+static bool lc_view(bool full) { (void)full; return false; }
 #define LC_BUFS 1
 struct lc_frame { int index, fd, w, h, stride; uint32_t fourcc; int turn; bool mirror; };
 static const struct lc_frame *lc_next(void) { return NULL; }
@@ -219,7 +221,47 @@ static bool is_video(const char *path) {
 	return n > 4 && strcmp(path + n - 4, ".mp4") == 0;
 }
 
-/* The roll: photos (.png) and videos (.mp4), the newest last_path. */
+static bool is_photo_name(const char *name) {
+	size_t n = strlen(name);
+	return (n > 4 && (!strcmp(name + n - 4, ".jpg") || !strcmp(name + n - 4, ".png")));
+}
+
+/* a photo of the roll: JPEG (as taken now) or PNG (as taken before 2026-12-23) */
+static cairo_surface_t *photo_load(const char *path) {
+	size_t n = strlen(path);
+	if (n > 4 && !strcmp(path + n - 4, ".png")) return cairo_image_surface_create_from_png(path);
+	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+	FILE *f = fopen(path, "rb");
+	if (!f) return s;
+	unsigned char *buf = NULL;
+	long size = 0;
+	if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0 && size < (64l << 20) &&
+			fseek(f, 0, SEEK_SET) == 0 && (buf = malloc(size)) && fread(buf, 1, size, f) == (size_t)size) {
+		tjhandle tj = tjInitDecompress();
+		int w, h, sub, cs;
+		if (tj && tjDecompressHeader3(tj, buf, size, &w, &h, &sub, &cs) == 0 && w > 0 && h > 0) {
+			cairo_surface_t *t = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+			if (cairo_surface_status(t) == CAIRO_STATUS_SUCCESS) {
+				cairo_surface_flush(t);
+				/* (cairo's pixels are B, G, R, X in memory on this machine) */
+				if (tjDecompress2(tj, buf, size, cairo_image_surface_get_data(t), w,
+						cairo_image_surface_get_stride(t), h, TJPF_BGRX, TJFLAG_FASTDCT) == 0) {
+					cairo_surface_mark_dirty(t);
+					cairo_surface_destroy(s);
+					s = t;
+					t = NULL;
+				}
+			}
+			cairo_surface_destroy(t);
+		}
+		if (tj) tjDestroy(tj);
+	}
+	free(buf);
+	fclose(f);
+	return s;
+}
+
+/* The roll: photos (.jpg, and .png from before) and videos (.mp4), the newest last_path. */
 static void roll_scan(void) {
 	roll_count = 0;
 	last_path[0] = 0;
@@ -231,7 +273,7 @@ static void roll_scan(void) {
 	struct dirent *e;
 	while ((e = readdir(d))) {
 		size_t n = strlen(e->d_name);
-		if (n < 5 || (strcmp(e->d_name + n - 4, ".png") != 0 && strcmp(e->d_name + n - 4, ".mp4") != 0)) {
+		if (n < 5 || e->d_name[0] == '.' || (!is_photo_name(e->d_name) && strcmp(e->d_name + n - 4, ".mp4") != 0)) {
 			continue;
 		}
 		roll_count++;
@@ -327,8 +369,8 @@ static void thumb_load(void) {
 		}
 		png = poster;
 	}
-	cairo_surface_t *s = cairo_image_surface_create_from_png(png);
-	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+	cairo_surface_t *s = png == poster ? cairo_image_surface_create_from_png(png) : photo_load(png);
+	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && cairo_image_surface_get_width(s) > 1) {
 		last_shot = thumb_of(s);
 	}
 	cairo_surface_destroy(s);
@@ -523,6 +565,7 @@ static void source_start(enum source_kind want) {
 	case SRC_LIBCAM:
 		if (lc_open(ui.front)) {
 			src.kind = SRC_LIBCAM;
+			if (ui.mode == MODE_VIDEO) lc_view(false);	/* (it opens photo-sized) */
 			snprintf(src.name, sizeof(src.name), "%s %s", ui.front ? "front" : "rear", lc_name());
 			break;
 		}
@@ -828,18 +871,58 @@ static void yuyv_frame(const uint8_t *in) {
 
 /* ---- captures ------------------------------------------------------------- */
 
-static struct {
+/* Up to three photos saving at once, each on a thread: a tap that comes
+ * while one is still being written is a photo too, not "still saving". */
+#define SAVES 3
+struct save {
 	cairo_surface_t *shot;
 	char path[320];
 	cairo_status_t status;
 	bool busy, done;
-} save;
+};
+static struct save saves[SAVES];
 
-static void *save_thread(void *unused) {
-	(void)unused;
-	save.status = cairo_surface_write_to_png(save.shot, save.path);
+/* A JPEG at quality 92: under half a second for 12 megapixels, where the PNG
+ * it used to be took five, and the camera took no photo in the meantime. It
+ * is written as .IMG_….jpg and renamed when whole: nothing (Photos) ever
+ * reads half a photo. */
+static void *save_thread(void *arg) {
+	struct save *sv = arg;
+#define save (*sv)
+	cairo_surface_t *s = save.shot;
+	cairo_surface_flush(s);
+	save.status = CAIRO_STATUS_WRITE_ERROR;
+	tjhandle tj = tjInitCompress();
+	unsigned char *jpeg = NULL;
+	unsigned long size = 0;
+	if (tj && tjCompress2(tj, cairo_image_surface_get_data(s), cairo_image_surface_get_width(s),
+			cairo_image_surface_get_stride(s), cairo_image_surface_get_height(s), TJPF_BGRX,
+			&jpeg, &size, TJSAMP_420, 92, 0) == 0) {
+		char tmp[340];
+		const char *slash = strrchr(save.path, '/');
+		snprintf(tmp, sizeof(tmp), "%.*s/.%s", (int)(slash - save.path), save.path, slash + 1);
+		FILE *f = fopen(tmp, "wb");
+		if (f) {
+			bool ok = fwrite(jpeg, 1, size, f) == size;
+			ok = fclose(f) == 0 && ok;
+			if (ok && rename(tmp, save.path) == 0) save.status = CAIRO_STATUS_SUCCESS;
+			else unlink(tmp);
+		}
+	}
+	if (jpeg) tjFree(jpeg);
+	if (tj) tjDestroy(tj);
 	__atomic_store_n(&save.done, true, __ATOMIC_RELEASE);
 	return NULL;
+#undef save
+}
+
+/* a name no photo has, and no photo being saved will have */
+static bool name_taken(const char *path) {
+	if (access(path, F_OK) == 0) return true;
+	for (int i = 0; i < SAVES; i++) {
+		if (saves[i].busy && !strcmp(saves[i].path, path)) return true;
+	}
+	return false;
 }
 
 static void capture_photo(void) {
@@ -883,30 +966,34 @@ static void capture_photo(void) {
 	char path[320];
 	unsigned n = 0;
 	do {
-		snprintf(path, sizeof(path), "%s/IMG_%02d%02d%02d_%02d%02d%02d_%u.png",
+		snprintf(path, sizeof(path), "%s/IMG_%02d%02d%02d_%02d%02d%02d_%u.jpg",
 			roll_dir, tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
 			tm.tm_hour, tm.tm_min, tm.tm_sec, n);
 		n++;
-	} while (access(path, F_OK) == 0 && n < 10000);
-	if (access(path, F_OK) == 0) {
+	} while (name_taken(path) && n < 10000);
+	if (name_taken(path)) {
 		note("too many captures this second");
 		cairo_surface_destroy(shot);
 		return;
 	}
-	/* a full-size PNG takes seconds: on a thread, so the viewfinder keeps going */
-	if (save.busy) {
-		note("still saving the last photo");
+	/* on a thread, so the viewfinder keeps going */
+	struct save *sv = NULL;
+	for (int i = 0; i < SAVES && !sv; i++) {
+		if (!saves[i].busy) sv = &saves[i];
+	}
+	if (!sv) {
+		note("still saving the last photos");
 		cairo_surface_destroy(shot);
 		return;
 	}
-	save.shot = shot;
-	snprintf(save.path, sizeof(save.path), "%s", path);
-	save.status = CAIRO_STATUS_SUCCESS;
-	save.done = false;
-	save.busy = true;
+	sv->shot = shot;
+	snprintf(sv->path, sizeof(sv->path), "%s", path);
+	sv->status = CAIRO_STATUS_SUCCESS;
+	sv->done = false;
+	sv->busy = true;
 	pthread_t t;
-	if (pthread_create(&t, NULL, save_thread, NULL) != 0) {
-		save_thread(NULL);
+	if (pthread_create(&t, NULL, save_thread, sv) != 0) {
+		save_thread(sv);
 	} else {
 		pthread_detach(t);
 	}
@@ -915,7 +1002,8 @@ static void capture_photo(void) {
 	note("saving");
 }
 
-static void save_finish(void) {
+static void save_finish_one(struct save *sv) {
+#define save (*sv)
 	if (!save.busy || !__atomic_load_n(&save.done, __ATOMIC_ACQUIRE)) {
 		return;
 	}
@@ -934,6 +1022,11 @@ static void save_finish(void) {
 	roll_scan();
 	chrome_redraw_mark();
 	note("saved %s", strrchr(save.path, '/') + 1);
+#undef save
+}
+
+static void save_finish(void) {
+	for (int i = 0; i < SAVES; i++) save_finish_one(&saves[i]);
 }
 
 /* A dial moved. On the test scene every dial changes the picture (it is
@@ -1605,6 +1698,13 @@ static void enc_poll(void) {
 	}
 }
 
+/* A video is made at the small viewfinder's size (1600x1200 at 30 fps; the
+ * photo-sized one gives 20), which video mode has (HIT_VIDEO). Should the
+ * viewfinder be the large one all the same (the other camera just opened),
+ * it starts again small, and the recording begins at its first frame
+ * (record_pending, in the tick). */
+static bool record_pending;
+
 static void record_start(void) {
 	if (src.kind == SRC_LIBCAM) {
 		if (enc.running) {
@@ -1613,6 +1713,16 @@ static void record_start(void) {
 		}
 		if (!lc_now) {
 			note("no picture from the camera yet");
+			return;
+		}
+		if (lc_now->w * lc_now->h > 3000000) {
+			lc_forget();
+			if (!lc_view(false)) {
+				note("the camera did not start again");
+				return;
+			}
+			record_pending = true;
+			chrome_redraw_mark();
 			return;
 		}
 		time_t t = time(NULL);
@@ -1651,6 +1761,10 @@ static void record_start(void) {
 }
 
 static void record_stop(const char *why) {
+	if (record_pending) {	/* stopped before it began */
+		record_pending = false;
+		return;
+	}
 	if (!ui.recording) {
 		return;
 	}
@@ -1681,6 +1795,7 @@ static void frame_arrived(void) {
 	uint32_t now = zmc_now_ms();
 	if (now - ui.fps_clock >= 1000) {
 		ui.fps = (int)(ui.frames * 1000 / (now - ui.fps_clock));
+		if (getenv("ZTCAMERA_FPSLOG")) fprintf(stderr, "ztcamera: %d fps\n", ui.fps);
 		ui.frames = 0;
 		ui.fps_clock = now;
 		chrome_redraw_mark();
@@ -2536,8 +2651,8 @@ static void review_open(void) {
 	cairo_surface_destroy(review_shot);
 	review_shot = NULL;
 	if (last_path[0]) {
-		cairo_surface_t *s = cairo_image_surface_create_from_png(last_path);
-		if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+		cairo_surface_t *s = photo_load(last_path);
+		if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && cairo_image_surface_get_width(s) > 1) {
 			review_shot = s;
 		} else {
 			cairo_surface_destroy(s);
@@ -2668,6 +2783,11 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 				record_stop("recorded");
 			}
 			ui.mode = ui.mode == MODE_PHOTO ? MODE_VIDEO : MODE_PHOTO;
+			if (src.kind == SRC_LIBCAM) {
+				/* photos from a viewfinder at their size, videos from the 30 fps one */
+				lc_forget();
+				lc_view(ui.mode == MODE_PHOTO);
+			}
 			zmc_haptic("tap");
 			chrome_redraw_mark();
 		}
@@ -2795,6 +2915,10 @@ static void tick(void) {
 			if (f) {
 				lc_now = f;
 				frame_arrived();
+				if (record_pending) {
+					record_pending = false;
+					record_start();
+				}
 			}
 		} else if (src.kind == SRC_SCENE) {
 			scene_frame(now / 1000.0);
@@ -2974,6 +3098,14 @@ int main(int argc, char **argv) {
 		device_path = "/dev/video0";
 	}
 	int status = zmc_run(&camera, 0);
+	/* photos still being written are finished before leaving (five seconds at most) */
+	for (int tries = 0; tries < 100; tries++) {
+		bool busy = false;
+		for (int i = 0; i < SAVES; i++)
+			busy |= saves[i].busy && !__atomic_load_n(&saves[i].done, __ATOMIC_ACQUIRE);
+		if (!busy) break;
+		usleep(50000);
+	}
 	record_stop(NULL);
 	if (enc.running) {	/* let the last video be finished before leaving */
 		pthread_join(enc.thread, NULL);
