@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * ztalarmd: the alarms and the timer ring on time, whether Alarms is open or
+ * not. The shell starts it (once: it outlives a restart of the shell).
+ *
+ * It is the only writer of its two files, in ~/.local/share/ztmetro:
+ *   alarms        one alarm a line: ID ON HH MM DAYS LABEL, tab-separated;
+ *                 DAYS is a bitmask, bit 0 Monday .. bit 6 Sunday, 0 for once
+ *   alarms.state  snooze ID EPOCH    an alarm snoozed until then
+ *                 timer END          the timer, running, ends then
+ *                 paused LEFT        the timer, paused, with LEFT seconds
+ * Alarms (ztalarms) asks for changes on $XDG_RUNTIME_DIR/ztalarmd.ctl, a line
+ * at a time:
+ *   set ID ON HH MM DAYS LABEL   (ID 0: a new one)   delete ID
+ *   snooze   dismiss             (whatever is ringing)
+ *   timer start SECONDS | timer pause | timer resume | timer reset
+ *
+ * When one is due it writes $XDG_RUNTIME_DIR/ztalarms-ringing ("alarm ID HH MM
+ * LABEL" or "timer") and tells the shell "screen on" and "alarm_screen": the
+ * shell shows Alarms over whatever is in front, over the lock too, and starts
+ * it (ztalarms --ring) if it is not running. Alarms plays the sound and the
+ * vibration while that file is there. Ten minutes unanswered, it stops by
+ * itself. The time is the wall clock's (CLOCK_REALTIME): a change of the
+ * clock or of the time zone is noticed (TFD_TIMER_CANCEL_ON_SET) and the next
+ * one worked out again.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_ALARMS 64
+#define SNOOZE_S (10 * 60)
+#define RING_S (10 * 60)
+
+struct alarm {
+	unsigned id;
+	bool on;
+	int hh, mm;
+	unsigned days;
+	char label[64];
+	time_t snooze;		/* 0, or snoozed until then */
+	time_t fired;		/* the last time it rang for (in memory only) */
+};
+
+static struct alarm alarms[MAX_ALARMS];
+static int n_alarms;
+static time_t timer_end;	/* 0: not running */
+static long timer_left = -1;	/* paused: seconds left; -1 not paused */
+
+/* what is ringing: 0 nothing, an alarm's id, or RING_TIMER */
+#define RING_TIMER UINT_MAX
+static unsigned ringing;
+static time_t ring_since;
+
+static char dir[PATH_MAX], alarms_path[PATH_MAX], state_path[PATH_MAX];
+static char ctl_path[PATH_MAX], ring_path[PATH_MAX], shell_path[PATH_MAX];
+
+static void say(const char *what) {
+	fprintf(stderr, "ztalarmd: %s\n", what);
+}
+
+static void clean_label(char *s) {
+	for (char *c = s; *c; c++) {
+		if ((unsigned char)*c < ' ') *c = ' ';
+	}
+}
+
+/* ---- the files ---- */
+
+static void load(void) {
+	n_alarms = 0;
+	timer_end = 0;
+	timer_left = -1;
+	char line[256];
+	FILE *f = fopen(alarms_path, "r");
+	while (f && n_alarms < MAX_ALARMS && fgets(line, sizeof(line), f)) {
+		struct alarm *a = &alarms[n_alarms];
+		int on;
+		char label[64] = "";
+		line[strcspn(line, "\n")] = 0;
+		if (sscanf(line, "%u\t%d\t%d\t%d\t%u\t%63[^\n]", &a->id, &on, &a->hh, &a->mm, &a->days, label) < 5) continue;
+		if (a->id == 0 || a->hh < 0 || a->hh > 23 || a->mm < 0 || a->mm > 59) continue;
+		a->on = on != 0;
+		a->days &= 0x7f;
+		snprintf(a->label, sizeof(a->label), "%s", label);
+		a->snooze = 0;
+		n_alarms++;
+	}
+	if (f) fclose(f);
+	f = fopen(state_path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		unsigned id;
+		long long t;
+		if (sscanf(line, "snooze\t%u\t%lld", &id, &t) == 2) {
+			for (int i = 0; i < n_alarms; i++) {
+				if (alarms[i].id == id) alarms[i].snooze = (time_t)t;
+			}
+		} else if (sscanf(line, "timer\t%lld", &t) == 1) {
+			timer_end = (time_t)t;
+		} else if (sscanf(line, "paused\t%lld", &t) == 1) {
+			timer_left = (long)t;
+		}
+	}
+	if (f) fclose(f);
+}
+
+static bool write_file(const char *path, const char *text) {
+	char tmp[PATH_MAX + 8];
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return false;
+	fputs(text, f);
+	if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
+		fclose(f);
+		unlink(tmp);
+		return false;
+	}
+	fclose(f);
+	return rename(tmp, path) == 0;
+}
+
+static void save(void) {
+	char *text = NULL;
+	size_t size = 0;
+	FILE *m = open_memstream(&text, &size);
+	if (!m) return;
+	for (int i = 0; i < n_alarms; i++) {
+		struct alarm *a = &alarms[i];
+		fprintf(m, "%u\t%d\t%d\t%d\t%u\t%s\n", a->id, a->on, a->hh, a->mm, a->days, a->label);
+	}
+	fclose(m);
+	if (!write_file(alarms_path, text)) say("the alarms were not saved");
+	free(text);
+	m = open_memstream(&text, &size);
+	if (!m) return;
+	for (int i = 0; i < n_alarms; i++) {
+		if (alarms[i].snooze) fprintf(m, "snooze\t%u\t%lld\n", alarms[i].id, (long long)alarms[i].snooze);
+	}
+	if (timer_end) fprintf(m, "timer\t%lld\n", (long long)timer_end);
+	if (timer_left >= 0) fprintf(m, "paused\t%ld\n", timer_left);
+	fclose(m);
+	if (!write_file(state_path, text)) say("the state was not saved");
+	free(text);
+}
+
+/* ---- when ---- */
+
+/* the next time this alarm rings after `now`, or 0 if it is off */
+static time_t next_of(const struct alarm *a, time_t now) {
+	if (!a->on) return 0;
+	if (a->snooze) return a->snooze;
+	struct tm day;
+	localtime_r(&now, &day);
+	for (int d = 0; d < 8; d++) {
+		struct tm t = day;
+		t.tm_mday += d;
+		t.tm_hour = a->hh;
+		t.tm_min = a->mm;
+		t.tm_sec = 0;
+		t.tm_isdst = -1;
+		time_t at = mktime(&t);
+		if (at <= now) continue;
+		struct tm check;
+		localtime_r(&at, &check);
+		unsigned bit = 1u << ((check.tm_wday + 6) % 7);	/* Monday is bit 0 */
+		if (!a->days || (a->days & bit)) return at;
+	}
+	return 0;
+}
+
+/* ---- ringing ---- */
+
+static void tell_shell(const char *line) {
+	int fd = open(shell_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return;
+	struct stat st;
+	if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+		char buf[64];
+		int n = snprintf(buf, sizeof(buf), "%s\n", line);
+		if (write(fd, buf, (size_t)n) != n) {
+		}
+	}
+	close(fd);
+}
+
+static void ring(unsigned what, time_t now) {
+	char text[160];
+	if (what == RING_TIMER) {
+		snprintf(text, sizeof(text), "timer\n");
+	} else {
+		const struct alarm *a = NULL;
+		for (int i = 0; i < n_alarms; i++) if (alarms[i].id == what) a = &alarms[i];
+		if (!a) return;
+		snprintf(text, sizeof(text), "alarm\t%u\t%d\t%d\t%s\n", a->id, a->hh, a->mm, a->label);
+	}
+	if (!write_file(ring_path, text)) {
+		say("could not write the ringing file");
+	}
+	ringing = what;
+	ring_since = now;
+	fprintf(stderr, "ztalarmd: ringing (%s)\n", what == RING_TIMER ? "the timer" : "an alarm");
+	tell_shell("screen on");
+	tell_shell("alarm_screen");
+}
+
+/* the ring is over: snoozed (an alarm only), or dismissed */
+static void ring_end(bool snooze, time_t now) {
+	if (!ringing) return;
+	if (ringing == RING_TIMER) {
+		timer_end = 0;
+		timer_left = -1;
+	} else {
+		for (int i = 0; i < n_alarms; i++) {
+			struct alarm *a = &alarms[i];
+			if (a->id != ringing) continue;
+			if (snooze) {
+				a->snooze = now + SNOOZE_S;
+			} else {
+				a->snooze = 0;
+				if (!a->days) a->on = false;	/* a one-time alarm has had its day */
+			}
+		}
+	}
+	ringing = 0;
+	unlink(ring_path);
+	save();
+	tell_shell("alarm_screen end");
+}
+
+/* ---- commands ---- */
+
+static unsigned new_id(void) {
+	unsigned id = 1;
+	for (int i = 0; i < n_alarms; i++) if (alarms[i].id >= id) id = alarms[i].id + 1;
+	return id;
+}
+
+static void command(char *line, time_t now) {
+	unsigned id, days;
+	int on, hh, mm;
+	long seconds;
+	char label[64] = "";
+	if (sscanf(line, "set %u %d %d %d %u %63[^\n]", &id, &on, &hh, &mm, &days, label) >= 5) {
+		if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return;
+		clean_label(label);
+		struct alarm *a = NULL;
+		for (int i = 0; i < n_alarms; i++) if (id && alarms[i].id == id) a = &alarms[i];
+		if (!a) {
+			if (n_alarms >= MAX_ALARMS) return;
+			a = &alarms[n_alarms++];
+			memset(a, 0, sizeof(*a));
+			a->id = new_id();
+		}
+		a->on = on != 0;
+		a->hh = hh;
+		a->mm = mm;
+		a->days = days & 0x7f;
+		a->snooze = 0;	/* a change starts it afresh */
+		snprintf(a->label, sizeof(a->label), "%s", label);
+		save();
+	} else if (sscanf(line, "delete %u", &id) == 1) {
+		for (int i = 0; i < n_alarms; i++) {
+			if (alarms[i].id == id) {
+				memmove(&alarms[i], &alarms[i + 1], (size_t)(n_alarms - i - 1) * sizeof(alarms[0]));
+				n_alarms--;
+				break;
+			}
+		}
+		if (ringing == id) {
+			ringing = 0;
+			unlink(ring_path);
+			tell_shell("alarm_screen end");
+		}
+		save();
+	} else if (!strcmp(line, "snooze")) {
+		ring_end(ringing != RING_TIMER, now);
+	} else if (!strcmp(line, "dismiss")) {
+		ring_end(false, now);
+	} else if (sscanf(line, "timer start %ld", &seconds) == 1) {
+		if (seconds <= 0 || seconds > 100L * 3600) return;
+		timer_end = now + seconds;
+		timer_left = -1;
+		save();
+	} else if (!strcmp(line, "timer pause")) {
+		if (timer_end) {
+			timer_left = timer_end > now ? (long)(timer_end - now) : 0;
+			timer_end = 0;
+			save();
+		}
+	} else if (!strcmp(line, "timer resume")) {
+		if (timer_left > 0) {
+			timer_end = now + timer_left;
+			timer_left = -1;
+			save();
+		}
+	} else if (!strcmp(line, "timer reset")) {
+		timer_end = 0;
+		timer_left = -1;
+		if (ringing == RING_TIMER) ring_end(false, now);
+		save();
+	}
+}
+
+/* ---- the loop ---- */
+
+static void arm(int tfd, time_t at) {
+	struct itimerspec it = { 0 };
+	it.it_value.tv_sec = at;
+	if (!at) it.it_value.tv_sec = time(NULL) + 3600;	/* nothing due: look again in an hour */
+	if (timerfd_settime(tfd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &it, NULL) != 0) {
+		say("timerfd_settime failed");
+	}
+}
+
+/* ring what is due, and arm for the next */
+static void step(int tfd) {
+	time_t now = time(NULL);
+	if (ringing && now - ring_since >= RING_S) {
+		say("ten minutes unanswered: stopped");
+		ring_end(false, now);
+	}
+	if (!ringing) {
+		if (timer_end && timer_end <= now) {
+			ring(RING_TIMER, now);
+		} else {
+			for (int i = 0; i < n_alarms; i++) {
+				/* due within the last minute, and not rung for already (a
+				 * dismissal in the same minute would ring it again) */
+				time_t at = next_of(&alarms[i], now - 60);
+				if (at && at <= now && at != alarms[i].fired) {
+					alarms[i].fired = at;
+					ring(alarms[i].id, now);
+					break;
+				}
+			}
+		}
+	}
+	time_t next = 0;
+	if (ringing) next = ring_since + RING_S;
+	if (timer_end && !ringing && (!next || timer_end < next)) next = timer_end;
+	for (int i = 0; i < n_alarms && !ringing; i++) {
+		time_t at = next_of(&alarms[i], now);
+		if (at && (!next || at < next)) next = at;
+	}
+	arm(tfd, next);
+}
+
+int main(void) {
+	const char *home = getenv("HOME"), *run = getenv("XDG_RUNTIME_DIR");
+	if (!home || !run) {
+		say("needs HOME and XDG_RUNTIME_DIR");
+		return 1;
+	}
+	signal(SIGPIPE, SIG_IGN);
+	snprintf(dir, sizeof(dir), "%s/.local/share/ztmetro", home);
+	char parent[PATH_MAX];
+	snprintf(parent, sizeof(parent), "%s/.local", home);
+	mkdir(parent, 0755);
+	snprintf(parent, sizeof(parent), "%s/.local/share", home);
+	mkdir(parent, 0755);
+	mkdir(dir, 0755);
+	snprintf(alarms_path, sizeof(alarms_path), "%s/alarms", dir);
+	snprintf(state_path, sizeof(state_path), "%s/alarms.state", dir);
+	snprintf(ctl_path, sizeof(ctl_path), "%s/ztalarmd.ctl", run);
+	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);
+	snprintf(shell_path, sizeof(shell_path), "%s/ztmetro.ctl", run);
+	unlink(ring_path);	/* (a ring left by one that died is no longer due) */
+	load();
+
+	unlink(ctl_path);
+	if (mkfifo(ctl_path, 0600) != 0) {
+		say("cannot make the control pipe");
+		return 1;
+	}
+	int ctl = open(ctl_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	int tfd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (ctl < 0 || tfd < 0) {
+		say("cannot open the pipe or the timer");
+		return 1;
+	}
+	say("ready");
+	step(tfd);
+	char buf[1024];
+	size_t have = 0;
+	for (;;) {
+		struct pollfd p[2] = { { ctl, POLLIN, 0 }, { tfd, POLLIN, 0 } };
+		if (poll(p, 2, -1) < 0) {
+			if (errno == EINTR) continue;
+			return 1;
+		}
+		if (p[1].revents) {
+			uint64_t n;
+			if (read(tfd, &n, sizeof(n)) < 0 && errno == ECANCELED) {
+				say("the clock was changed");
+			}
+		}
+		if (p[0].revents) {
+			ssize_t got = read(ctl, buf + have, sizeof(buf) - 1 - have);
+			if (got > 0) {
+				have += (size_t)got;
+				buf[have] = 0;
+				char *line = buf, *nl;
+				while ((nl = strchr(line, '\n'))) {
+					*nl = 0;
+					command(line, time(NULL));
+					line = nl + 1;
+				}
+				have = strlen(line);
+				memmove(buf, line, have + 1);
+				if (have >= sizeof(buf) - 1) have = 0;
+			}
+		}
+		step(tfd);
+	}
+}

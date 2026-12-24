@@ -11190,13 +11190,19 @@ static void waydroid_power_request(const char *state) {
 
 static void ghost_snap(struct zt_server *server, struct zt_toplevel *t);
 
+/* The apps that may cover the lock while they ring: the phone, for a call,
+ * and Alarms, for an alarm or the timer (alarm_screen). */
+static bool over_lock_id(const char *id) {
+	return id && (!strcmp(id, "ztphone") || !strcmp(id, "ztalarms"));
+}
+
 static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel) {
     bg_reload();
     if (toplevel) toplevel->background_hidden = false;
 	struct zt_toplevel *t, *previous = server->shown;
-	/* the phone coming to the front: what it covers is its call's backdrop */
-	if (toplevel && toplevel != previous && toplevel->xdg_toplevel->app_id &&
-			!strcmp(toplevel->xdg_toplevel->app_id, "ztphone")) {
+	/* the phone coming to the front: what it covers is its call's backdrop
+	 * (and Alarms ringing: what it covers comes back when it is answered) */
+	if (toplevel && toplevel != previous && over_lock_id(toplevel->xdg_toplevel->app_id)) {
 		server->call_behind = previous;
 	}
 	wl_list_for_each(t, &server->toplevels, link) {
@@ -11230,8 +11236,8 @@ static void show_toplevel(struct zt_server *server, struct zt_toplevel *toplevel
 	if (toplevel != previous) {
 		perf_focus(toplevel);
 	}
-	if (toplevel && server->call_over_lock && toplevel->xdg_toplevel->app_id &&
-			!strcmp(toplevel->xdg_toplevel->app_id, "ztphone") && !retro_on(server)) {
+	if (toplevel && server->call_over_lock && over_lock_id(toplevel->xdg_toplevel->app_id) &&
+			!retro_on(server)) {
 		/* A call: Start (or the app) stays where it is, under the call's
 		 * backdrop, and the call's window is shown flat over it: its panels
 		 * flip in by themselves (the owner, 2026-11-21: not Start's
@@ -17360,8 +17366,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		return;
 	}
 	if (server->call_over_lock && server->shown && server->shown->mapped &&
-			server->shown->xdg_toplevel->app_id &&
-			!strcmp(server->shown->xdg_toplevel->app_id, "ztphone")) {
+			over_lock_id(server->shown->xdg_toplevel->app_id)) {
 		double sx, sy;
 		struct wlr_surface *surface = surface_at(server, x, y, &sx, &sy);
 		if (surface) {
@@ -19523,6 +19528,48 @@ static void ctl_command(struct zt_server *server, char *line) {
 				damage(server);
 			}
 		}
+	} else if (!strcmp(line, "alarm_screen")) {
+		/* ztalarmd: an alarm or the timer rings. Alarms comes to the front
+		 * over whatever is there, the lock too, as a call does (call_front),
+		 * started if it is not running; never over a call itself. */
+		struct zt_toplevel *front = call_front(server);
+		if (front && front->xdg_toplevel->app_id && !strcmp(front->xdg_toplevel->app_id, "ztphone")) {
+			wlr_log(WLR_INFO, "alarm: not over the call");
+		} else {
+			if (server->shown && server->shown->xdg_toplevel->app_id &&
+					strcmp(server->shown->xdg_toplevel->app_id, "ztalarms")) {
+				server->call_behind = server->shown;
+			} else if (!server->shown) {
+				server->call_behind = NULL;	/* (Start) */
+			}
+			server->call_over_lock = true;
+			if (server->switcher) switcher_close(server);
+			if (server->shade_open || server->shade_h > 1.0f) shade_set_open(server, false);
+			struct zt_toplevel *t;
+			bool found = false;
+			wl_list_for_each(t, &server->toplevels, link) {
+				const char *id = t->xdg_toplevel->app_id;
+				if (t->mapped && id && !strcmp(id, "ztalarms")) {
+					show_toplevel(server, t);
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				run_detached("/bin/sh", "-c", "exec env ZTMETRO_NO_ENTRANCE=1 ztalarms --ring", NULL);
+			}
+			wlr_log(WLR_INFO, "alarm: ringing over what is in front%s", found ? "" : " (Alarms started)");
+			damage(server);
+		}
+	} else if (!strcmp(line, "alarm_screen end")) {
+		/* answered: what it covered comes back (the lock too, if it was
+		 * locked); Alarms itself stays open behind if it was open */
+		struct zt_toplevel *front = call_front(server);
+		if (front && front->xdg_toplevel->app_id && !strcmp(front->xdg_toplevel->app_id, "ztalarms")) {
+			call_end_begin(server, false);
+		} else if (server->call_over_lock && !front) {
+			server->call_over_lock = false;
+		}
 	} else if (!strcmp(line, "call_screen end")) {
 		/* the phone shows "call ended", flips its panels out and goes: what
 		 * it covered comes back when its window does (the unmap); at once
@@ -21580,8 +21627,8 @@ static void bar_layer(struct zt_server *server, int k, bool hit, bool frosted, G
  * flips its own panels in and out, as the Lumia's PhoneShellUI does) */
 static struct zt_toplevel *call_front(struct zt_server *server) {
 	struct zt_toplevel *t = server->shown;
-	if (server->call_over_lock && t && t->mapped && t->xdg_toplevel->app_id &&
-			!strcmp(t->xdg_toplevel->app_id, "ztphone") && !retro_on(server)) {
+	if (server->call_over_lock && t && t->mapped && over_lock_id(t->xdg_toplevel->app_id) &&
+			!retro_on(server)) {
 		return t;
 	}
 	return NULL;
@@ -25726,6 +25773,9 @@ int main(int argc, char *argv[]) {
 	 * knows again (the tile signals are in the old shell's memory) */
 	run_detached("sh", "-c", "if pgrep -x ztnotifyd >/dev/null; then pkill -USR1 -x ztnotifyd; else exec ztnotifyd; fi", NULL);
 	run_detached("sh", "-c", "pgrep -x ztos-bt-state >/dev/null || exec /usr/local/bin/ztos-bt-state", NULL);
+	/* the alarms and the timer: one of it, which outlives a restart of the
+	 * shell, and rings on time whether or not Alarms is open (alarms/ztalarmd.c) */
+	run_detached("sh", "-c", "pgrep -x ztalarmd >/dev/null || exec ztalarmd", NULL);
 	/* whether Bluetooth is on, for its quick action (bluetoothd keeps it
 	 * across restarts) */
 	FILE *bt = popen("timeout 2 bluetoothctl show 2>/dev/null", "r");
