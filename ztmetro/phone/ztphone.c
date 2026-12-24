@@ -419,11 +419,34 @@ static void describe(const struct call_item *c, char *out, size_t size) {
 	}
 }
 
+/* The history looked at: the calls missed before its newest are seen, and
+ * Phone's Start tile (messages/ztmsgtiled.c) stops counting them. */
+static void calls_seen(time_t newest) {
+	static time_t marked = -1;
+	char path[500], line[32];
+	if (marked < 0) {
+		data_path(path, sizeof(path), "calls.seen");
+		FILE *f = fopen(path, "r");
+		marked = f && fgets(line, sizeof(line), f) ? (time_t)atol(line) : 0;
+		if (f) fclose(f);
+	}
+	if (newest <= marked) return;
+	marked = newest;
+	char tmp[520];
+	data_path(path, sizeof(path), "calls.seen");
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	fprintf(f, "%ld\n", (long)newest);
+	if (fclose(f) == 0) rename(tmp, path);
+}
+
 static double draw_history(cairo_t *cr) {
 	zmc.pivot_after = "keypad";
 	double y = zmc_pivot_next(cr, "history", "speed dial", ZMC_ACT_PIVOT, P_SPEED);
 	if (!sample) {
 		n_calls = calls_load(calls, MAX_CALLS);
+		if (n_calls && zmc.active) calls_seen(calls[0].at);
 	}
 	if (n_calls == 0) {
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);

@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * ztmsgtiled: Messaging's Start tile, kept whether or not Messaging is open.
+ * ztmsgtiled: Messaging's and Phone's Start tiles, kept whether or not the
+ * apps are open.
  *
+ * Phone's front carries how many calls were missed since its history was
+ * last looked at (calls.seen, which Phone writes); its back who called last
+ * and when. Missed calls are the modem daemon's call log (comm.h).
+ *
+ * Messaging's:
  * The front carries how many messages have not been read; the back who sent
  * the newest of them and what it says, and how many other conversations wait.
  * With nothing unread the tile is left plain (the file is taken away).
@@ -11,8 +17,8 @@
  * (messages.read) and not deleted here (messages.hidden), both in
  * ~/.local/share/ztmetro. Both places are watched with inotify; nothing polls.
  *
- * The tile is $XDG_RUNTIME_DIR/ztos-live/ztmessages (TILE-SIGNALS.md). The
- * shell starts this once, beside itself.
+ * The tiles are $XDG_RUNTIME_DIR/ztos-live/ztmessages and ztphone
+ * (TILE-SIGNALS.md). The shell starts this once, beside itself.
  */
 #define _GNU_SOURCE
 #include <limits.h>
@@ -27,8 +33,29 @@
 struct mark { char number[256]; time_t at; };
 static struct mark reads[MAX_MARKS], hides[MAX_MARKS];
 static int n_reads, n_hides;
-static char live_path[PATH_MAX], live_dir[PATH_MAX];
-static const char *log_path = SMS_LOG;	/* ZTMSGTILED_TEST_LOG, to try it */
+static char live_dir[PATH_MAX];
+static const char *log_path = SMS_LOG;		/* ZTMSGTILED_TEST_LOG, to try it */
+static const char *calls_path = CALL_LOG;	/* ZTMSGTILED_TEST_CALLS */
+
+/* A tile's file, written only when what it says changes (a tile turns over
+ * when it does); "" takes it away. */
+static void tile_write(const char *key, const char *tile, char *shown, size_t shown_size) {
+	if (!strcmp(tile, shown)) return;
+	snprintf(shown, shown_size, "%s", tile);
+	char path[PATH_MAX + 64], tmp[PATH_MAX + 72];
+	snprintf(path, sizeof(path), "%s/%s", live_dir, key);
+	if (!tile[0]) {
+		unlink(path);
+		return;
+	}
+	mkdir(live_dir, 0700);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *out = fopen(tmp, "w");
+	if (!out) return;
+	fputs(tile, out);
+	if (fclose(out) == 0) rename(tmp, path);
+	else unlink(tmp);
+}
 
 static bool has_letters(const char *s) {
 	for (; *s; s++) {
@@ -90,7 +117,7 @@ static void flatten(char *out, size_t size, const char *in) {
 	out[o] = 0;
 }
 
-static void update(void) {
+static void messages_update(void) {
 	static char shown[4096] = "-";
 	char line[16512], newest_from[64] = "", newest_text[200] = "";
 	char threads[MAX_UNREAD_THREADS][32];
@@ -132,28 +159,65 @@ static void update(void) {
 	} else {
 		tile[0] = 0;
 	}
-	if (!strcmp(tile, shown)) return;	/* (the tile turns only when it changes) */
-	snprintf(shown, sizeof(shown), "%s", tile);
-	if (!tile[0]) {
-		unlink(live_path);
-		return;
+	tile_write("ztmessages", tile, shown, sizeof(shown));
+}
+
+/* Phone's: the calls missed since its history was last looked at */
+static void calls_update(void) {
+	static char shown[1024] = "-";
+	char path[500], line[256], last_from[64] = "";
+	time_t seen = 0, last = 0;
+	int missed = 0;
+	data_path(path, sizeof(path), "calls.seen");
+	FILE *f = fopen(path, "r");
+	if (f) {
+		if (fgets(line, sizeof(line), f)) seen = (time_t)atol(line);
+		fclose(f);
+	} else if ((f = fopen(path, "w"))) {
+		/* the first time: the calls before it count as seen */
+		seen = time(NULL);
+		fprintf(f, "%ld\n", (long)seen);
+		fclose(f);
 	}
-	mkdir(live_dir, 0700);
-	char tmp[PATH_MAX + 8];
-	snprintf(tmp, sizeof(tmp), "%s.new", live_path);
-	FILE *out = fopen(tmp, "w");
-	if (!out) return;
-	fputs(tile, out);
-	if (fclose(out) == 0) rename(tmp, live_path);
-	else unlink(tmp);
+	f = fopen(calls_path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		char *cursor = line, *type = next_field(&cursor);
+		time_t at = (time_t)atol(next_field(&cursor));
+		char *number = next_field(&cursor);
+		if (strcmp(type, "missed") || at <= seen) continue;
+		missed++;
+		if (at >= last) {
+			last = at;
+			snprintf(last_from, sizeof(last_from), "%.63s", number);
+		}
+	}
+	if (f) fclose(f);
+	char tile[1024] = "";
+	if (missed) {
+		char when[24];
+		contacts_load();
+		when_text(last, when, sizeof(when));
+		snprintf(tile, sizeof(tile), "title=%s\nline=%s\nline=%s\ncount=%d\n",
+			missed == 1 ? "Missed call" : "Missed calls", name_of(last_from), when, missed);
+		for (char *c = tile; *c; c++) if (*c == '|') *c = '/';
+	}
+	tile_write("ztphone", tile, shown, sizeof(shown));
+}
+
+static void update(void) {
+	messages_update();
+	calls_update();
 }
 
 int main(void) {
 	const char *run = getenv("XDG_RUNTIME_DIR");
 	char data_dir[500], log_dir[PATH_MAX], *slash;
 	if (getenv("ZTMSGTILED_TEST_LOG")) log_path = getenv("ZTMSGTILED_TEST_LOG");
+	if (getenv("ZTMSGTILED_TEST_CALLS")) calls_path = getenv("ZTMSGTILED_TEST_CALLS");
+	char calls_dir[PATH_MAX];
+	snprintf(calls_dir, sizeof(calls_dir), "%s", calls_path);
+	if ((slash = strrchr(calls_dir, '/'))) *slash = 0;
 	snprintf(live_dir, sizeof(live_dir), "%s/ztos-live", run ? run : "/tmp");
-	snprintf(live_path, sizeof(live_path), "%s/ztmessages", live_dir);
 	data_path(data_dir, sizeof(data_dir), "x");
 	if ((slash = strrchr(data_dir, '/'))) *slash = 0;
 	snprintf(log_dir, sizeof(log_dir), "%s", log_path);
@@ -163,6 +227,7 @@ int main(void) {
 	if (in < 0) return 1;
 	inotify_add_watch(in, data_dir, IN_CLOSE_WRITE | IN_MOVED_TO);
 	bool log_watched = inotify_add_watch(in, log_dir, IN_CLOSE_WRITE | IN_MOVED_TO) >= 0;
+	inotify_add_watch(in, calls_dir, IN_CLOSE_WRITE | IN_MOVED_TO);
 	update();
 	for (;;) {
 		/* the modem daemon makes its folder with the first message: until
