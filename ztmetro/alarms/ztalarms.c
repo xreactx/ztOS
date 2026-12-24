@@ -43,7 +43,7 @@
 #define MAX_TONES 96
 #define SOUNDS "/usr/local/share/sounds/ztos/phone/"
 
-enum { P_ALARMS, P_TIMER, P_STOPWATCH, P_EDIT, P_RING, P_SETTINGS, P_PAD };
+enum { P_ALARMS, P_TIMER, P_STOPWATCH, P_EDIT, P_RING, P_SETTINGS, P_PAD, P_WORLD, P_CITY };
 
 enum {
 	ACT_ADD = 1, ACT_OPEN, ACT_TOGGLE, ACT_MENU, ACT_MENU_CLOSE,
@@ -53,6 +53,7 @@ enum {
 	ACT_SNOOZE, ACT_DISMISS,
 	ACT_SETTINGS, ACT_P_SNOOZE, ACT_P_TONE,
 	ACT_PAD, ACT_PAD_KEY, ACT_PAD_ERASE, ACT_PAD_DONE,
+	ACT_CITY, ACT_CITY_ADD, ACT_CITY_MENU, ACT_CITY_MENU_CLOSE, ACT_SEARCH, ACT_FOUND,
 };
 
 /* the number pad: the alarm's time (4 digits, HH:MM) or the timer's length
@@ -383,6 +384,197 @@ static void changed(int fd, void *data) {
 	zmc_redraw();
 }
 
+/* ---- the world clock: the cities in ~/.local/share/ztmetro/worldclock,
+ * a line each, "ZONE<tab>NAME"; the places to add come from tzdata ---- */
+
+#define MAX_CITIES 32
+#define MAX_ZONES 700
+#define MAX_FOUND 60
+#define ZONEINFO "/usr/share/zoneinfo/"
+
+struct city { char tz[64], name[48], country[48]; };
+static struct city cities[MAX_CITIES];
+static int n_cities;
+static char world_path[PATH_MAX];
+static int city_menu = -1;
+static double city_menu_at = -1;
+static struct city *zones;	/* every place there is, by name */
+static int n_zones;
+static char search[48];
+static bool search_focus;
+static int found[MAX_FOUND], n_found;
+static bool found_more;
+
+/* the big cities that are not a zone's own name */
+static const char *const ALIASES[][3] = {
+	{ "America/Los_Angeles", "San Francisco", "United States" },
+	{ "America/Los_Angeles", "Seattle", "United States" },
+	{ "America/Los_Angeles", "San Diego", "United States" },
+	{ "America/Los_Angeles", "Las Vegas", "United States" },
+	{ "America/New_York", "Washington", "United States" },
+	{ "America/New_York", "Boston", "United States" },
+	{ "America/New_York", "Atlanta", "United States" },
+	{ "America/New_York", "Miami", "United States" },
+	{ "America/New_York", "Philadelphia", "United States" },
+	{ "America/Chicago", "Dallas", "United States" },
+	{ "America/Chicago", "Houston", "United States" },
+	{ "America/Chicago", "Austin", "United States" },
+	{ "America/Chicago", "New Orleans", "United States" },
+	{ "America/Denver", "Salt Lake City", "United States" },
+	{ "America/Sao_Paulo", "Rio de Janeiro", "Brazil" },
+	{ "Asia/Shanghai", "Beijing", "China" },
+	{ "Asia/Kolkata", "Mumbai", "India" },
+	{ "Asia/Kolkata", "New Delhi", "India" },
+	{ "Asia/Kolkata", "Bangalore", "India" },
+	{ "Asia/Tokyo", "Osaka", "Japan" },
+	{ "Europe/Zurich", "Geneva", "Switzerland" },
+	{ "Europe/Berlin", "Munich", "Germany" },
+	{ "Europe/Berlin", "Frankfurt", "Germany" },
+	{ "Europe/Madrid", "Barcelona", "Spain" },
+	{ "Europe/Rome", "Milan", "Italy" },
+	{ "Asia/Dubai", "Abu Dhabi", "United Arab Emirates" },
+	{ "Australia/Sydney", "Canberra", "Australia" },
+	{ "Pacific/Auckland", "Wellington", "New Zealand" },
+	{ "America/Toronto", "Ottawa", "Canada" },
+	{ "America/Toronto", "Montreal", "Canada" },
+	{ "Asia/Jerusalem", "Tel Aviv", "Israel" },
+};
+
+/* "America/Argentina/Buenos_Aires" -> "Buenos Aires" */
+static void zone_city(const char *tz, char *out, size_t size) {
+	const char *slash = strrchr(tz, '/');
+	snprintf(out, size, "%s", slash ? slash + 1 : tz);
+	for (char *c = out; *c; c++) if (*c == '_') *c = ' ';
+}
+
+static void world_load(void) {
+	n_cities = 0;
+	char line[256];
+	FILE *f = fopen(world_path, "r");
+	while (f && n_cities < MAX_CITIES && fgets(line, sizeof(line), f)) {
+		struct city *c = &cities[n_cities];
+		line[strcspn(line, "\n")] = 0;
+		char *tab = strchr(line, '\t');
+		if (!tab || tab == line) continue;
+		*tab = 0;
+		snprintf(c->tz, sizeof(c->tz), "%s", line);
+		snprintf(c->name, sizeof(c->name), "%s", tab + 1);
+		n_cities++;
+	}
+	if (f) fclose(f);
+}
+
+static void world_save(void) {
+	char tmp[PATH_MAX + 8];
+	snprintf(tmp, sizeof(tmp), "%s.new", world_path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	for (int i = 0; i < n_cities; i++) fprintf(f, "%s\t%s\n", cities[i].tz, cities[i].name);
+	if (fclose(f) == 0) rename(tmp, world_path);
+}
+
+static int zone_cmp(const void *a, const void *b) {
+	return strcasecmp(((const struct city *)a)->name, ((const struct city *)b)->name);
+}
+
+static void zones_load(void) {
+	if (zones) return;
+	zones = calloc(MAX_ZONES, sizeof(*zones));
+	if (!zones) return;
+	static char cc[400][3], country[400][48];
+	int n_cc = 0;
+	char line[512];
+	FILE *f = fopen(ZONEINFO "iso3166.tab", "r");
+	while (f && n_cc < 400 && fgets(line, sizeof(line), f)) {
+		if (line[0] == '#' || strlen(line) < 4 || line[2] != '\t') continue;
+		line[strcspn(line, "\n")] = 0;
+		memcpy(cc[n_cc], line, 2);
+		cc[n_cc][2] = 0;
+		snprintf(country[n_cc], sizeof(country[0]), "%s", line + 3);
+		n_cc++;
+	}
+	if (f) fclose(f);
+	f = fopen(ZONEINFO "zone.tab", "r");
+	while (f && n_zones < MAX_ZONES && fgets(line, sizeof(line), f)) {
+		if (line[0] == '#') continue;
+		line[strcspn(line, "\n")] = 0;
+		char *fld[4] = { line };
+		int n = 1;
+		for (char *p = line; *p && n < 4; p++) if (*p == '\t') { *p = 0; fld[n++] = p + 1; }
+		if (n < 3) continue;
+		struct city *z = &zones[n_zones++];
+		snprintf(z->tz, sizeof(z->tz), "%s", fld[2]);
+		zone_city(z->tz, z->name, sizeof(z->name));
+		for (int i = 0; i < n_cc; i++) {
+			if (!strcmp(cc[i], fld[0])) {
+				snprintf(z->country, sizeof(z->country), "%s", country[i]);
+				break;
+			}
+		}
+	}
+	if (f) fclose(f);
+	for (size_t i = 0; i < sizeof(ALIASES) / sizeof(ALIASES[0]) && n_zones < MAX_ZONES; i++) {
+		struct city *z = &zones[n_zones++];
+		snprintf(z->tz, sizeof(z->tz), "%s", ALIASES[i][0]);
+		snprintf(z->name, sizeof(z->name), "%s", ALIASES[i][1]);
+		snprintf(z->country, sizeof(z->country), "%s", ALIASES[i][2]);
+	}
+	qsort(zones, (size_t)n_zones, sizeof(*zones), zone_cmp);
+}
+
+/* a word in the name or the country starts with what is typed */
+static bool word_match(const char *s, const char *q) {
+	size_t n = strlen(q);
+	for (const char *p = s; *p; p++) {
+		if ((p == s || p[-1] == ' ' || p[-1] == '(' || p[-1] == '-') && !strncasecmp(p, q, n)) return true;
+	}
+	return false;
+}
+
+static void search_run(void) {
+	n_found = 0;
+	found_more = false;
+	if (!search[0]) return;
+	for (int i = 0; i < n_zones; i++) {
+		if (!word_match(zones[i].name, search) && !word_match(zones[i].country, search)) continue;
+		if (n_found == MAX_FOUND) {
+			found_more = true;
+			break;
+		}
+		found[n_found++] = i;
+	}
+}
+
+/* the time at t in a zone; tz NULL: here */
+static void zone_time(const char *tz, time_t t, struct tm *out) {
+	if (!tz) {
+		localtime_r(&t, out);
+		return;
+	}
+	const char *old = getenv("TZ");
+	char keep[128] = "";
+	if (old) snprintf(keep, sizeof(keep), "%s", old);
+	setenv("TZ", tz, 1);
+	tzset();
+	localtime_r(&t, out);
+	if (old) setenv("TZ", keep, 1); else unsetenv("TZ");
+	tzset();
+}
+
+/* "tomorrow, 9 hrs ahead" */
+static void zone_detail(const struct tm *there, const struct tm *here, char *out, size_t size) {
+	int day = there->tm_year != here->tm_year ? (there->tm_year > here->tm_year ? 1 : -1)
+		: there->tm_yday - here->tm_yday;
+	const char *word = day > 0 ? "tomorrow" : day < 0 ? "yesterday" : "today";
+	long mins = (there->tm_gmtoff - here->tm_gmtoff) / 60, a = labs(mins);
+	char diff[48];
+	if (!mins) snprintf(diff, sizeof(diff), "same time");
+	else if (a % 60) snprintf(diff, sizeof(diff), "%ld hr%s %ld min %s", a / 60, a / 60 == 1 ? "" : "s", a % 60,
+		mins > 0 ? "ahead" : "behind");
+	else snprintf(diff, sizeof(diff), "%ld hr%s %s", a / 60, a / 60 == 1 ? "" : "s", mins > 0 ? "ahead" : "behind");
+	snprintf(out, size, "%s, %s", word, diff);
+}
+
 /* ---- drawing ---- */
 
 static const char *const DAY_SHORT[7] = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
@@ -443,7 +635,7 @@ static double spinner(cairo_t *cr, double cx, double y, int value, const char *f
 
 static double draw_alarms(cairo_t *cr) {
 	zmc.pivot_after = "stopwatch";
-	double y = zmc_pivot_next(cr, "alarms", "timer", ZMC_ACT_PIVOT, P_TIMER);
+	double y = zmc_pivot_next(cr, "alarms", "world clock", ZMC_ACT_PIVOT, P_WORLD);
 	if (!n_alarms) {
 		grey(cr);
 		y += zmc_text(cr, "You have no alarms. Tap add to make one.", FONT_REGULAR, 16, MARGIN, y + 4,
@@ -537,7 +729,7 @@ static void hms(long s, char *out, size_t size) {
 }
 
 static double draw_timer(cairo_t *cr) {
-	zmc.pivot_after = "alarms";
+	zmc.pivot_after = "world clock";
 	double y = zmc_pivot_next(cr, "timer", "stopwatch", ZMC_ACT_PIVOT, P_STOPWATCH);
 	double cx = zmc.width / 2;
 	double bw = (zmc.width - 2 * MARGIN - 12) / 2;
@@ -615,6 +807,102 @@ static double draw_stopwatch(cairo_t *cr) {
 		y += 34;
 	}
 	return y + 30;
+}
+
+/* one place: its name and how it stands to here on the left, its time on the right */
+static double world_row(cairo_t *cr, double y, const char *name, const struct tm *there, const char *detail,
+	bool here) {
+	char t[16];
+	snprintf(t, sizeof(t), "%d:%02d", there->tm_hour, there->tm_min);
+	double tw = zmc_text_width(t, FONT_LIGHT, 40);
+	if (here) zmc_accent(cr); else zmc_fg(cr);
+	zmc_text_line(cr, name, FONT_SEMILIGHT, 24, MARGIN, y, zmc.width - 2 * MARGIN - tw - 16);
+	grey(cr);
+	zmc_text_line(cr, detail, FONT_REGULAR, 14, MARGIN, y + 36, zmc.width - 2 * MARGIN - tw - 16);
+	zmc_fg(cr);
+	zmc_text(cr, t, FONT_LIGHT, 40, zmc.width - MARGIN - tw, y - 4, 0);
+	return y + 80;
+}
+
+static double draw_world(cairo_t *cr) {
+	zmc.pivot_after = "alarms";
+	double y = zmc_pivot_next(cr, "world clock", "timer", ZMC_ACT_PIVOT, P_TIMER);
+	time_t now = time(NULL);
+	struct tm here, there;
+	zone_time(NULL, now, &here);
+	char name[64] = "here", detail[96], link[PATH_MAX];
+	ssize_t n = readlink("/etc/localtime", link, sizeof(link) - 1);
+	if (n > 0) {
+		link[n] = 0;
+		zone_city(link, name, sizeof(name));
+	}
+	snprintf(detail, sizeof(detail), "local time%s%s", here.tm_zone ? ", " : "", here.tm_zone ? here.tm_zone : "");
+	y = world_row(cr, y, name, &here, detail, true);
+	city_menu_at = -1;
+	for (int i = 0; i < n_cities; i++) {
+		zone_time(cities[i].tz, now, &there);
+		zone_detail(&there, &here, detail, sizeof(detail));
+		zmc_add_hit(0, y - 4, zmc.width, 76, ACT_CITY, i);
+		if (i == city_menu) city_menu_at = y + 72;
+		y = world_row(cr, y, cities[i].name, &there, detail, false);
+	}
+	if (!n_cities) {
+		grey(cr);
+		y += zmc_text(cr, "Tap add to see the time in another city.", FONT_REGULAR, 16, MARGIN, y + 4,
+			zmc.width - 2 * MARGIN) + 24;
+	}
+	y += 8;
+	if (n_cities < MAX_CITIES) {
+		zmc_round_button(cr, zmc.width / 2, y, "add", "add", ACT_CITY_ADD, 0);
+		y += 90;
+	}
+	if (city_menu >= 0 && city_menu_at >= 0) {
+		static const char *const items[] = { "delete" };
+		zmc_menu(cr, city_menu_at, items, 1, ACT_CITY_MENU, ACT_CITY_MENU_CLOSE);
+	}
+	return y;
+}
+
+static double draw_city(cairo_t *cr) {
+	double y = zmc_header(cr, "add a city");
+	y = zmc_textbox(cr, y, "city or country", search, search_focus, ACT_SEARCH, 0) + 14;
+	if (!zones || !n_zones) {
+		grey(cr);
+		return y + zmc_text(cr, "The phone has no list of time zones (tzdata).", FONT_REGULAR, 16, MARGIN, y,
+			zmc.width - 2 * MARGIN) + 24;
+	}
+	if (!search[0]) {
+		grey(cr);
+		return y + zmc_text(cr, "Type the name of a city or a country.", FONT_REGULAR, 16, MARGIN, y,
+			zmc.width - 2 * MARGIN) + 24;
+	}
+	if (!n_found) {
+		grey(cr);
+		return y + zmc_text(cr, "No places match.", FONT_REGULAR, 16, MARGIN, y, zmc.width - 2 * MARGIN) + 24;
+	}
+	time_t now = time(NULL);
+	struct tm here, there;
+	zone_time(NULL, now, &here);
+	for (int i = 0; i < n_found; i++) {
+		const struct city *z = &zones[found[i]];
+		char t[16], sub[120];
+		zone_time(z->tz, now, &there);
+		snprintf(t, sizeof(t), "%d:%02d", there.tm_hour, there.tm_min);
+		double tw = zmc_text_width(t, FONT_REGULAR, 18);
+		zmc_fg(cr);
+		zmc_text_line(cr, z->name, FONT_SEMILIGHT, 22, MARGIN, y, zmc.width - 2 * MARGIN - tw - 16);
+		grey(cr);
+		snprintf(sub, sizeof(sub), "%s", z->country[0] ? z->country : z->tz);
+		zmc_text_line(cr, sub, FONT_REGULAR, 14, MARGIN, y + 32, zmc.width - 2 * MARGIN - tw - 16);
+		zmc_text(cr, t, FONT_REGULAR, 18, zmc.width - MARGIN - tw, y + 6, 0);
+		zmc_add_hit(0, y - 6, zmc.width, 64, ACT_FOUND, i);
+		y += 64;
+	}
+	if (found_more) {
+		grey(cr);
+		y += zmc_text(cr, "Type more to see the rest.", FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 12;
+	}
+	return y + 24;
 }
 
 static double draw_settings(cairo_t *cr) {
@@ -765,6 +1053,8 @@ static double render(cairo_t *cr, int page) {
 	case P_RING: return draw_ring(cr);
 	case P_SETTINGS: return draw_settings(cr);
 	case P_PAD: return draw_pad(cr);
+	case P_WORLD: return draw_world(cr);
+	case P_CITY: return draw_city(cr);
 	default: return draw_alarms(cr);
 	}
 }
@@ -780,6 +1070,7 @@ static void tick_set(void) {
 	if (zmc.page == P_STOPWATCH && sw_running) want = 100;
 	else if (zmc.page == P_TIMER && timer_end) want = 250;
 	else if (zmc.page == P_ALARMS) want = 20000;	/* (a snooze running out) */
+	else if (zmc.page == P_WORLD || zmc.page == P_CITY) want = 2000;	/* (the minute turning) */
 	if (want != ticking_ms) {
 		ticking_ms = want;
 		zmc_every(want, want ? tick : NULL);
@@ -792,6 +1083,12 @@ static void tick(void) {
 		long left = timer_end ? (long)(timer_end - time(NULL)) : -1;
 		if (left == shown) return;
 		shown = left;
+	}
+	if (zmc.page == P_WORLD || zmc.page == P_CITY) {
+		static time_t shown_min;
+		time_t m = time(NULL) / 60;
+		if (m == shown_min) return;
+		shown_min = m;
 	}
 	if (zmc.page == P_ALARMS) load();
 	zmc_redraw();
@@ -812,6 +1109,10 @@ static void edit_done(void) {
 static void activate(int action, int arg) {
 	if (action != ACT_LABEL && label_focus) {
 		label_focus = false;
+		zmc_keyboard(false);
+	}
+	if (action != ACT_SEARCH && search_focus) {
+		search_focus = false;
 		zmc_keyboard(false);
 	}
 	switch (action) {
@@ -954,6 +1255,45 @@ static void activate(int action, int arg) {
 		}
 		config_save();
 		break;
+	case ACT_CITY:
+		break;	/* (held, it can be deleted) */
+	case ACT_CITY_MENU:
+		if (city_menu >= 0 && city_menu < n_cities) {
+			memmove(&cities[city_menu], &cities[city_menu + 1],
+				(size_t)(n_cities - city_menu - 1) * sizeof(cities[0]));
+			n_cities--;
+			world_save();
+		}
+		city_menu = -1;
+		break;
+	case ACT_CITY_MENU_CLOSE:
+		city_menu = -1;
+		break;
+	case ACT_CITY_ADD:
+		zones_load();
+		search[0] = 0;
+		search_run();
+		search_focus = true;
+		zmc_keyboard(true);
+		zmc_go(P_CITY, 1);
+		break;
+	case ACT_SEARCH:
+		search_focus = true;
+		zmc_keyboard(true);
+		break;
+	case ACT_FOUND:
+		if (arg >= 0 && arg < n_found && n_cities < MAX_CITIES) {
+			const struct city *z = &zones[found[arg]];
+			bool have = false;
+			for (int i = 0; i < n_cities; i++)
+				if (!strcmp(cities[i].tz, z->tz) && !strcmp(cities[i].name, z->name)) have = true;
+			if (!have) {
+				cities[n_cities++] = *z;
+				world_save();
+			}
+			zmc_go(P_WORLD, -1);
+		}
+		break;
 	case ACT_SNOOZE:
 		tone_stop();
 		tell("snooze");
@@ -971,10 +1311,30 @@ static bool hold(int action, int arg) {
 		menu_for = arg;
 		return true;
 	}
+	if (zmc.page == P_WORLD && action == ACT_CITY && city_menu < 0) {
+		city_menu = arg;
+		return true;
+	}
 	return false;
 }
 
 static void typed(const char *text) {
+	if (search_focus && zmc.page == P_CITY) {
+		size_t len = strlen(search);
+		if (!strcmp(text, "\b")) {
+			while (len > 0 && ((unsigned char)search[len - 1] & 0xc0) == 0x80) len--;
+			if (len > 0) len--;
+			search[len] = 0;
+		} else if (!strcmp(text, "\n")) {
+			search_focus = false;
+			zmc_keyboard(false);
+		} else if ((unsigned char)text[0] >= ' ' && len + strlen(text) < sizeof(search) - 1) {
+			strcat(search, text);
+		}
+		search_run();
+		zmc_redraw();
+		return;
+	}
 	if (!label_focus || zmc.page != P_EDIT) return;
 	size_t len = strlen(edit.label);
 	if (!strcmp(text, "\b")) {
@@ -991,9 +1351,15 @@ static void typed(const char *text) {
 
 static bool back(void) {
 	if (zmc.page == P_RING) return true;	/* (it rings until it is answered) */
-	if (menu_for >= 0) {
-		menu_for = -1;
+	if (menu_for >= 0 || city_menu >= 0) {
+		menu_for = city_menu = -1;
 		zmc_redraw();
+		return true;
+	}
+	if (zmc.page == P_CITY) {
+		search_focus = false;
+		zmc_keyboard(false);
+		zmc_go(P_WORLD, -1);
 		return true;
 	}
 	if (zmc.page == P_EDIT) {
@@ -1018,7 +1384,7 @@ static bool back(void) {
 }
 
 static void arrived(int page) {
-	if (page == P_ALARMS || page == P_TIMER || page == P_STOPWATCH) zmc_pivot_changed();
+	if (page == P_ALARMS || page == P_TIMER || page == P_STOPWATCH || page == P_WORLD) zmc_pivot_changed();
 	if (page == P_ALARMS) load();
 	tick_set();
 }
@@ -1037,6 +1403,7 @@ int main(int argc, char **argv) {
 	snprintf(alarms_path, sizeof(alarms_path), "%s/alarms", dir);
 	snprintf(state_path, sizeof(state_path), "%s/alarms.state", dir);
 	snprintf(sw_path, sizeof(sw_path), "%s/stopwatch", dir);
+	snprintf(world_path, sizeof(world_path), "%s/worldclock", dir);
 	snprintf(ring_path, sizeof(ring_path), "%s/ztalarms-ringing", run);
 	snprintf(ctl_path, sizeof(ctl_path), "%s/ztalarmd.ctl", run);
 	snprintf(config_path, sizeof(config_path), "%s/.config/ztmetro/alarms", home);
@@ -1044,10 +1411,18 @@ int main(int argc, char **argv) {
 	tones_load();
 	load();
 	sw_load();
+	world_load();
 	if (argc == 4 && !strcmp(argv[1], "--render")) {
 		int page = !strcmp(argv[2], "timer") ? P_TIMER : !strcmp(argv[2], "stopwatch") ? P_STOPWATCH :
 			!strcmp(argv[2], "edit") ? P_EDIT : !strcmp(argv[2], "ring") ? P_RING :
-			!strcmp(argv[2], "settings") ? P_SETTINGS : !strcmp(argv[2], "pad") ? P_PAD : P_ALARMS;
+			!strcmp(argv[2], "settings") ? P_SETTINGS : !strcmp(argv[2], "pad") ? P_PAD :
+			!strcmp(argv[2], "world") ? P_WORLD : !strcmp(argv[2], "city") ? P_CITY : P_ALARMS;
+		if (page == P_CITY) {
+			zones_load();
+			snprintf(search, sizeof(search), "%s", getenv("ZT_SEARCH") ?: "san");
+			search_focus = true;
+			search_run();
+		}
 		if (page == P_PAD) {
 			edit.hh = 7;
 			snprintf(pad_digits, sizeof(pad_digits), "64");
