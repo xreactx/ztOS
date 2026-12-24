@@ -9,7 +9,10 @@
  *		colour, what was sent on the right, the time under each;
  *		a box to type the next into and a round button to send it.
  *   new	a number (or a name from People, offered as it is typed),
- *		the message, send.
+ *		the message, send. More than one person makes it a group
+ *		text: one picture message (MMS) to them all, "mmse A,B - TEXT",
+ *		and a conversation of its own, its "number" the numbers
+ *		with commas between them.
  *
  * A picture goes with a message from Photos (its --pick mode): a copy of it
  * small enough for the network is kept in ~/.local/share/ztmetro/mms and the
@@ -60,6 +63,7 @@ enum action {
 	ACT_RETRY,	/* arg: a message that was not sent */
 	ACT_PICTURE,	/* choose a picture to go with it */
 	ACT_UNPICK,	/* the chosen picture out again */
+	ACT_UNRECIP,	/* arg: a person off the new message's list */
 };
 
 enum state { M_IN, M_SENT, M_PENDING, M_FAILED };
@@ -67,9 +71,10 @@ enum state { M_IN, M_SENT, M_PENDING, M_FAILED };
 struct message {
 	enum state state;
 	time_t at;
-	char number[32];
+	char number[256];	/* a group: the numbers, with commas */
 	char text[8192];
 	char picture[256];	/* sent with it, if one was */
+	int delivered;		/* how many said it reached them (a picture or group message) */
 };
 
 static struct message messages[MAX_MSGS];
@@ -77,15 +82,18 @@ static int n_messages;
 
 /* a conversation: everything to and from one number */
 struct thread {
-	char number[32];
+	char number[256];
 	time_t last;
 	int last_message;
 };
 static struct thread threads[100];
 static int n_threads;
 
-static char with[32];		/* the number of the conversation that is open */
+static char with[256];		/* the number of the conversation that is open */
 static char draft[MAX_TEXT + 8], to[32];
+#define MAX_RECIPS 10
+static char recips[MAX_RECIPS][32];	/* who a new one goes to, besides what is in the box */
+static int n_recips;
 static int focus = -1;		/* 0 the message, 1 the number */
 static int menu_for = -1;
 static char note[80];
@@ -148,19 +156,51 @@ static bool has_letters(const char *s) {
 	return false;
 }
 
+static bool is_group(const char *s) {
+	return strchr(s, ',') != NULL;
+}
+
+/* a group's numbers, at most MAX_RECIPS */
+static int group_split(const char *s, char out[][32]) {
+	int n = 0;
+	while (*s && n < MAX_RECIPS) {
+		size_t len = strcspn(s, ",");
+		snprintf(out[n], 32, "%.*s", (int)(len < 31 ? len : 31), s);
+		if (out[n][0]) n++;
+		s += len;
+		if (*s == ',') s++;
+	}
+	return n;
+}
+
+/* the same people, in any order */
+static bool same_group(const char *a, const char *b) {
+	char x[MAX_RECIPS][32], y[MAX_RECIPS][32];
+	int nx = group_split(a, x), ny = group_split(b, y);
+	if (nx != ny) return false;
+	for (int i = 0; i < nx; i++) {
+		int j;
+		for (j = 0; j < ny && !same_number(x[i], y[j]); j++) {
+		}
+		if (j == ny) return false;
+	}
+	return true;
+}
+
 static bool same_sender(const char *a, const char *b) {
+	if (is_group(a) || is_group(b)) return is_group(a) && is_group(b) && same_group(a, b);
 	if (has_letters(a) || has_letters(b)) return !strcasecmp(a, b);
 	return same_number(a, b) || !strcmp(a, b);
 }
 
 /* messages.hidden (deleted here: nothing older is shown) and messages.read:
  * both are read once, not for every row on every look. */
-struct mark { char number[32]; time_t at; };
+struct mark { char number[256]; time_t at; };
 static struct mark hidden_marks[200], read_marks[200];
 static int n_hidden, n_read;
 
 static int marks_load(const char *name, struct mark *marks, int cap) {
-	char path[500], line[100];
+	char path[500], line[400];
 	int n = 0;
 	data_path(path, sizeof(path), name);
 	FILE *f = fopen(path, "r");
@@ -172,7 +212,7 @@ static int marks_load(const char *name, struct mark *marks, int cap) {
 		}
 		if (i == n) {
 			if (n == cap) continue;
-			snprintf(marks[n].number, sizeof(marks[n].number), "%.31s", number);
+			snprintf(marks[n].number, sizeof(marks[n].number), "%.255s", number);
 			marks[n++].at = 0;
 		}
 		if (at > marks[i].at) marks[i].at = at;
@@ -249,6 +289,7 @@ static void load(void) {
 		unescape(m->text, sizeof(m->text), next_field(&cursor));
 		snprintf(m->picture, sizeof(m->picture), "%s", next_field(&cursor));
 		m->state = M_PENDING;
+		m->delivered = 0;
 		if (m->number[0]) {
 			n_messages++;
 		}
@@ -271,14 +312,28 @@ static void load(void) {
 			struct message *m = &messages[n_messages++];
 			m->state = M_IN;
 			m->picture[0] = 0;
+			m->delivered = 0;
 			m->at = at;
 			snprintf(m->number, sizeof(m->number), "%s", number);
 			unescape(m->text, sizeof(m->text), text);
+		} else if (!strcmp(dir, "delivered")) {
+			/* the newest one sent to them (alone or in a group) before this */
+			for (int i = sent - 1; i >= 0; i--) {
+				struct message *m = &messages[i];
+				char each[MAX_RECIPS][32];
+				int n = group_split(m->number, each), k;
+				for (k = 0; k < n && !same_number(each[k], number); k++) {
+				}
+				if (m->at <= at + 2 && k < n) {
+					if (m->delivered < n) m->delivered++;
+					break;
+				}
+			}
 		} else if (!strcmp(dir, "out")) {
 			/* the oldest one to that number still waiting, sent before this */
 			for (int i = 0; i < sent; i++) {
 				struct message *m = &messages[i];
-				if (m->state == M_PENDING && m->at <= at + 2 && same_number(m->number, number)) {
+				if (m->state == M_PENDING && m->at <= at + 2 && same_sender(m->number, number)) {
 					m->state = !strcmp(text, "ok") ? M_SENT : M_FAILED;
 					break;
 				}
@@ -337,6 +392,20 @@ static void group(void) {
 			}
 		}
 	}
+}
+
+/* who a conversation is with: a group's names, with commas */
+static const char *thread_name(const char *number) {
+	if (!is_group(number)) return name_of(number);
+	static char out[400];
+	char each[MAX_RECIPS][32];
+	int n = group_split(number, each);
+	out[0] = 0;
+	for (int i = 0; i < n; i++) {
+		size_t len = strlen(out);
+		snprintf(out + len, sizeof(out) - len, "%s%s", i ? ", " : "", name_of(each[i]));
+	}
+	return out;
 }
 
 static bool in_thread(const struct message *m, const char *number) {
@@ -539,7 +608,7 @@ static double draw_threads(cairo_t *cr) {
 		bool unread = m->state == M_IN && m->at > read_before(m->number);
 		if (unread) zmc_accent(cr); else zmc_fg(cr);
 		const double tile = 56, left = MARGIN + tile + 12;
-		const char *name = name_of(threads[t].number);
+		const char *name = thread_name(threads[t].number);
 		if (selecting) {
 			/* the tile makes way for the box that says it is chosen */
 			if (selected[t]) zmc_accent(cr); else zmc_fg(cr);
@@ -549,7 +618,11 @@ static double draw_threads(cairo_t *cr) {
 		} else {
 			/* who it is: a square with their initial (no photos here yet) */
 			char initial[8] = "#";
-			if (has_letters(name)) {
+			if (is_group(threads[t].number)) {
+				int people = 1;
+				for (const char *c = threads[t].number; *c; c++) people += *c == ',';
+				snprintf(initial, sizeof(initial), "%d", people);	/* how many it goes to */
+			} else if (has_letters(name)) {
 				size_t len = 1;
 				while (((unsigned char)name[len] & 0xc0) == 0x80) len++;
 				snprintf(initial, sizeof(initial), "%.*s", (int)len, name);
@@ -856,10 +929,17 @@ static void bubble(cairo_t *cr, const struct message *m, double x, double y, dou
 /* How big a message's bubble comes out, and the line in its foot. */
 static void bubble_size(cairo_t *cr, const struct message *m, char *stamp, size_t size, double *w_out, double *h_out) {
 	const double most = zmc.width * 0.78, pad = 10;
-	char at[24];
+	char at[24], got[40] = "";
 	when_text(m->at, at, sizeof(at));
+	if (m->delivered && is_group(m->number)) {
+		int people = 1;
+		for (const char *c = m->number; *c; c++) people += *c == ',';
+		snprintf(got, sizeof(got), "  delivered to %d of %d", m->delivered, people);
+	} else if (m->delivered) {
+		snprintf(got, sizeof(got), "  delivered");
+	}
 	snprintf(stamp, size, "%s%s", at, m->state == M_PENDING ? "  sending..." :
-		m->state == M_FAILED ? "  not sent, tap to try again" : "");
+		m->state == M_FAILED ? "  not sent, tap to try again" : got);
 	/* as wide as it needs, up to most of the screen */
 	double w = most, stamp_w = zmc_text_width(stamp, FONT_REGULAR, 11.5) + 2 * pad;
 	if (!strchr(m->text, '\n')) {
@@ -877,7 +957,7 @@ static void bubble_size(cairo_t *cr, const struct message *m, char *stamp, size_
 }
 
 static double draw_thread(cairo_t *cr) {
-	const char *name = name_of(with);
+	const char *name = thread_name(with);
 	double y = zmc_header(cr, "");
 	zmc_fg(cr);
 	/* (in the header: under the caps line, which is higher in landscape) */
@@ -974,7 +1054,18 @@ static void rise_begin(int message) {
 
 static double draw_new(cairo_t *cr) {
 	double y = zmc_header(cr, "new");
-	y = zmc_textbox(cr, y, "To: a number, or a name from People", to, focus == 1, ACT_BOX, 1);
+	/* the people it goes to so far; a tap takes one off */
+	for (int i = 0; i < n_recips; i++) {
+		const char *name = name_of(recips[i]);
+		y = zmc_entry(cr, y, name, strcmp(name, recips[i]) ? recips[i] : "tap to take off", ACT_UNRECIP, i);
+	}
+	y = zmc_textbox(cr, y, n_recips ? "To: add another, or type the message" : "To: a number, or a name from People",
+		to, focus == 1, ACT_BOX, 1);
+	if (n_recips) {
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		y += zmc_text(cr, n_recips + (to[0] != 0) > 1 ? "A group text: everyone gets it as one picture message."
+			: "Add more people to make it a group text.", FONT_REGULAR, 13, MARGIN, y + 4, zmc.width - 2 * MARGIN) + 8;
+	}
 	/* people whose name or number holds what has been typed */
 	int offered = 0;
 	for (int i = 0; i < n_contacts && to[0] && offered < 4 && focus == 1; i++) {
@@ -1011,38 +1102,72 @@ static double render(cairo_t *cr, int page) {
 
 /* ---- what taps do --------------------------------------------------------- */
 
-static void send_draft(void) {
-	const char *number = zmc.page == P_NEW ? to : with;
-	char digits[32];
+/* A number as typed, or a name in full from People, to its digits: 0 if it is
+ * neither, -1 if it is a number too short or long to be one. */
+static int to_digits(const char *typed, char *digits, size_t size) {
+	const char *number = typed;
 	size_t o = 0;
-	/* a name typed in full stands for its number */
-	if (zmc.page == P_NEW) {
-		for (int i = 0; i < n_contacts; i++) {
-			if (!strcasecmp(contacts[i].name, to) && contacts[i].mobile[0]) {
-				number = contacts[i].mobile;
-			}
-		}
+	for (int i = 0; i < n_contacts; i++) {
+		if (!strcasecmp(contacts[i].name, typed) && contacts[i].mobile[0]) number = contacts[i].mobile;
 	}
-	if (strspn(number, "+0123456789 ()-.") != strlen(number)) {
-		if (zmc.page == P_THREAD) {
-			snprintf(note, sizeof(note), "This sender cannot take replies.");
-			return;
-		}
-		snprintf(note, sizeof(note), "Choose a person or enter a phone number.");
-		focus = 1;
-		return;
-	}
-	for (const char *c = number; *c && o + 1 < sizeof(digits); c++) {
-		if (isdigit((unsigned char)*c) || (*c == '+' && o == 0)) {
-			digits[o++] = *c;
-		}
+	if (strspn(number, "+0123456789 ()-.") != strlen(number)) return 0;
+	for (const char *c = number; *c && o + 1 < size; c++) {
+		if (isdigit((unsigned char)*c) || (*c == '+' && o == 0)) digits[o++] = *c;
 	}
 	digits[o] = 0;
-	if (o < 3 || o > 21 || strspn(digits + (digits[0] == '+'), "0123456789") != strlen(digits + (digits[0] == '+'))) {
+	if (o < 3 || o > 21 || strspn(digits + (digits[0] == '+'), "0123456789") != strlen(digits + (digits[0] == '+')))
+		return -1;
+	return 1;
+}
+
+/* What is in the To box onto the list of people. */
+static bool recip_add(const char *typed) {
+	char digits[32];
+	if (!typed[0]) return true;
+	if (to_digits(typed, digits, sizeof(digits)) != 1) {
 		snprintf(note, sizeof(note), "Who to? Type a number, or pick a name.");
-		if (zmc.page == P_NEW) focus = 1;
-		return;
+		return false;
 	}
+	for (int i = 0; i < n_recips; i++) if (same_number(recips[i], digits)) return true;
+	if (n_recips == MAX_RECIPS) {
+		snprintf(note, sizeof(note), "A group text goes to %d people at most.", MAX_RECIPS);
+		return false;
+	}
+	snprintf(recips[n_recips++], sizeof(recips[0]), "%s", digits);
+	return true;
+}
+
+static void send_draft(void) {
+	char digits[256] = "";
+	int people = 0;
+	if (zmc.page == P_NEW) {
+		if (!recip_add(to)) {
+			focus = 1;
+			return;
+		}
+		to[0] = 0;
+		for (int i = 0; i < n_recips; i++) {
+			size_t len = strlen(digits);
+			snprintf(digits + len, sizeof(digits) - len, "%s%s", i ? "," : "", recips[i]);
+		}
+		people = n_recips;
+		if (!people) {
+			snprintf(note, sizeof(note), "Choose a person or enter a phone number.");
+			focus = 1;
+			return;
+		}
+	} else if (is_group(with)) {
+		snprintf(digits, sizeof(digits), "%s", with);
+		people = 2;
+	} else {
+		int r = to_digits(with, digits, sizeof(digits));
+		if (r != 1) {
+			snprintf(note, sizeof(note), r ? "Who to? Type a number, or pick a name." : "This sender cannot take replies.");
+			return;
+		}
+		people = 1;
+	}
+	size_t o;
 	if (!draft[0] && !attach[0]) {
 		snprintf(note, sizeof(note), "Nothing to send yet.");
 		focus = 0;
@@ -1073,6 +1198,9 @@ static void send_draft(void) {
 			return;
 		}
 		n = snprintf(command, sizeof(command), "mmse %s %s %s\n", digits, picture, flat);
+	} else if (people > 1) {
+		/* a group text is a picture message, picture or not */
+		n = snprintf(command, sizeof(command), "mmse %s - %s\n", digits, flat);
 	} else {
 		n = snprintf(command, sizeof(command), "smse %s %s\n", digits, flat);
 	}
@@ -1099,6 +1227,7 @@ static void send_draft(void) {
 	zmc_haptic("click");
 	draft[0] = 0;
 	attach[0] = 0;
+	n_recips = 0;
 	snprintf(with, sizeof(with), "%s", digits);
 	load();
 	group();
@@ -1139,6 +1268,7 @@ static void activate(int action, int arg) {
 	case ACT_NEW:
 		more = false;
 		to[0] = draft[0] = note[0] = attach[0] = 0;
+		n_recips = 0;
 		focus = 1;
 		zmc_go(P_NEW, 1);
 		zmc_keyboard(true);
@@ -1154,8 +1284,14 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_PICK:
 		if (arg >= 0 && arg < n_contacts) {
-			snprintf(to, sizeof(to), "%s", contacts[arg].mobile);
-			focus = 0;
+			to[0] = 0;
+			if (recip_add(contacts[arg].mobile)) focus = 0;
+		}
+		break;
+	case ACT_UNRECIP:
+		if (arg >= 0 && arg < n_recips) {
+			memmove(&recips[arg], &recips[arg + 1], (size_t)(n_recips - arg - 1) * sizeof(recips[0]));
+			n_recips--;
 		}
 		break;
 	case ACT_MORE:
@@ -1295,9 +1431,14 @@ static void typed(const char *text) {
 			len--;
 		}
 		f[len > 0 ? len - 1 : 0] = 0;
+	} else if (focus == 1 && (text[0] == ',' || text[0] == ';')) {
+		if (recip_add(to)) to[0] = 0;	/* one more person; the next */
 	} else if (text[0] == '\n') {
 		if (focus == 1) {
-			focus = 0;	/* from who to what */
+			if (recip_add(to)) {
+				to[0] = 0;
+				focus = 0;	/* from who to what */
+			}
 		} else if (len < max) {
 			f[len] = '\n'; f[len + 1] = 0;
 		}
@@ -1444,6 +1585,7 @@ int main(int argc, char **argv) {
 			{ M_IN, 90000, "Dialog", "Your data bundle has been activated. Dial #678# to check the balance." },
 			{ M_FAILED, 200000, "0712223334", "Call me when you can" },
 			{ M_IN, 400000, "Bank1", "Your statement is ready." },
+			{ M_SENT, 3600, "0771234567,0712223334,0759998887", "Dinner at eight on Friday?" },
 			{ M_IN, 500000, "Shop1", "\xe0\xb6\xb4\xe0\xb7\x8a\xe2\x80\x8d\xe0\xb6\xbb\xe0\xb6\xb4\xe0\xb7\x8f sale, 20% off" },
 		};
 		sample = true;
@@ -1453,6 +1595,7 @@ int main(int argc, char **argv) {
 			m->at = time(NULL) - made[i].ago;
 			snprintf(m->number, sizeof(m->number), "%s", made[i].number);
 			snprintf(m->text, sizeof(m->text), "%s", made[i].text);
+			m->delivered = is_group(m->number);	/* (one said it came) */
 		}
 		qsort(messages, (size_t)n_messages, sizeof(messages[0]), by_time);
 		group();
@@ -1464,7 +1607,13 @@ int main(int argc, char **argv) {
 			snprintf(draft, sizeof(draft), "This one is long enough to need more than a single text message, so the box grows and the count shows the parts: "
 				"two of them, here, and it keeps on going for a good while yet, past four lines of the box, so that only the end of it shows.");
 		}
-		int page = !strcmp(argv[2], "thread") || !strcmp(argv[2], "draft") ? P_THREAD : !strcmp(argv[2], "new") ? P_NEW : P_THREADS;
+		if (!strcmp(argv[2], "group")) snprintf(with, sizeof(with), "0771234567,0712223334,0759998887");
+		if (!strcmp(argv[2], "new") && getenv("ZT_RECIPS")) {
+			n_recips = group_split(getenv("ZT_RECIPS"), recips);
+			focus = 1;
+		}
+		int page = !strcmp(argv[2], "thread") || !strcmp(argv[2], "draft") || !strcmp(argv[2], "group") ? P_THREAD
+			: !strcmp(argv[2], "new") ? P_NEW : P_THREADS;
 		return zmc_render_png(&messaging, page, 664, argv[3]);
 	}
 	load();
