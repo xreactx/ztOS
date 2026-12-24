@@ -4102,6 +4102,18 @@ static void round_glyph(cairo_t *cr, const char *g) {
 			cairo_arc(cr, (i % 3 - 1) * 7, (i / 3 - 1) * 7, 1.8, 0, 2 * M_PI);
 			cairo_fill(cr);
 		}
+	} else if (!strcmp(g, "picture")) {
+		/* a frame with a hill and the sun in it */
+		cairo_rectangle(cr, -10, -7.5, 20, 15);
+		cairo_stroke(cr);
+		cairo_move_to(cr, -9, 6.5);
+		cairo_line_to(cr, -3, -0.5);
+		cairo_line_to(cr, 2, 4);
+		cairo_line_to(cr, 5, 1.5);
+		cairo_line_to(cr, 9, 6.5);
+		cairo_stroke(cr);
+		cairo_arc(cr, 4.5, -3, 1.8, 0, 2 * M_PI);
+		cairo_fill(cr);
 	}
 }
 

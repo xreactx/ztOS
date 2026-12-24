@@ -11,6 +11,10 @@
  *   new	a number (or a name from People, offered as it is typed),
  *		the message, send.
  *
+ * A picture goes with a message from Photos (its --pick mode): a copy of it
+ * small enough for the network is kept in ~/.local/share/ztmetro/mms and the
+ * daemon sends it as a picture message ("mmse NUMBER FILE TEXT").
+ *
  * Sending goes to the modem daemon ("sms NUMBER TEXT" on its control pipe),
  * which does it and writes what came of it into its log; messages coming in
  * are in the same log (comm.h has both formats). What was sent is kept in
@@ -29,6 +33,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <cairo.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <limits.h>
+#include <pthread.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 
@@ -51,6 +58,8 @@ enum action {
 	ACT_CALL,
 	ACT_SELECT, ACT_DELETE, ACT_MORE, ACT_DISCARD,
 	ACT_RETRY,	/* arg: a message that was not sent */
+	ACT_PICTURE,	/* choose a picture to go with it */
+	ACT_UNPICK,	/* the chosen picture out again */
 };
 
 enum state { M_IN, M_SENT, M_PENDING, M_FAILED };
@@ -60,6 +69,7 @@ struct message {
 	time_t at;
 	char number[32];
 	char text[8192];
+	char picture[256];	/* sent with it, if one was */
 };
 
 static struct message messages[MAX_MSGS];
@@ -85,6 +95,13 @@ static const char *test_log;
 static unsigned footer_revision;
 static bool sample;		/* drawing a page into a file: made-up messages */
 static double box_h = 44;	/* how tall the message box is, for what is in it */
+static char attach[PATH_MAX];	/* the picture chosen to go with the next one */
+static char pick_path[PATH_MAX];	/* where Photos writes which one was chosen */
+#define PIC_STRIP 72		/* the chosen picture, over the box */
+#define PIC_W 200		/* a picture in a bubble, at most */
+#define PIC_MAX_H 260
+#define PIC_SEND_PX 1280	/* the long side of what is sent */
+#define PIC_SEND_BYTES 900000
 
 /* the newest bubble rising into place: drawn apart from the page, on the GPU */
 #define RISE_MS 260
@@ -94,6 +111,7 @@ static cairo_surface_t *rise_surface;
 static unsigned rise_revision;
 static double rise_x, rise_y, rise_w, rise_h;
 static void rise_stop(void);
+static void box_measure(void);
 
 /* ---- the messages --------------------------------------------------------- */
 
@@ -229,6 +247,7 @@ static void load(void) {
 		m->at = (time_t)atol(next_field(&cursor));
 		snprintf(m->number, sizeof(m->number), "%s", next_field(&cursor));
 		unescape(m->text, sizeof(m->text), next_field(&cursor));
+		snprintf(m->picture, sizeof(m->picture), "%s", next_field(&cursor));
 		m->state = M_PENDING;
 		if (m->number[0]) {
 			n_messages++;
@@ -251,6 +270,7 @@ static void load(void) {
 			if (pass-- > 0) continue;
 			struct message *m = &messages[n_messages++];
 			m->state = M_IN;
+			m->picture[0] = 0;
 			m->at = at;
 			snprintf(m->number, sizeof(m->number), "%s", number);
 			unescape(m->text, sizeof(m->text), text);
@@ -323,6 +343,183 @@ static bool in_thread(const struct message *m, const char *number) {
 	return same_sender(m->number, number);
 }
 
+/* ---- pictures ------------------------------------------------------------- */
+
+/* Pictures in bubbles, decoded at the size they show: the last few kept. */
+struct pic {
+	char path[256];
+	int w, h;		/* the file's own size; 0 not looked at, -1 not a picture */
+	int sw;			/* the surface's width, pixels */
+	cairo_surface_t *s;
+	unsigned used;
+};
+#define PICS 12
+static struct pic pics[PICS];
+static unsigned pic_clock;
+static pthread_mutex_t pic_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static cairo_surface_t *from_pixbuf(GdkPixbuf *pb) {
+	int w = gdk_pixbuf_get_width(pb), h = gdk_pixbuf_get_height(pb);
+	int n = gdk_pixbuf_get_n_channels(pb), stride = gdk_pixbuf_get_rowstride(pb);
+	bool alpha = gdk_pixbuf_get_has_alpha(pb);
+	cairo_surface_t *s = cairo_image_surface_create(alpha ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24, w, h);
+	if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(s);
+		return NULL;
+	}
+	cairo_surface_flush(s);
+	const guchar *src = gdk_pixbuf_read_pixels(pb);
+	unsigned char *dst = cairo_image_surface_get_data(s);
+	int dstride = cairo_image_surface_get_stride(s);
+	for (int y = 0; y < h; y++) {
+		const guchar *p = src + (size_t)y * stride;
+		uint32_t *q = (uint32_t *)(dst + (size_t)y * dstride);
+		for (int x = 0; x < w; x++, p += n) {
+			uint32_t a = alpha ? p[3] : 255;
+			uint32_t r = p[0] * a / 255, g = p[1] * a / 255, b = p[2] * a / 255;
+			q[x] = a << 24 | r << 16 | g << 8 | b;
+		}
+	}
+	cairo_surface_mark_dirty(s);
+	return s;
+}
+
+/* (with pic_lock held) */
+static struct pic *pic_find(const char *path) {
+	struct pic *oldest = &pics[0];
+	for (int i = 0; i < PICS; i++) {
+		if (!strcmp(pics[i].path, path)) { pics[i].used = ++pic_clock; return &pics[i]; }
+		if (pics[i].used < oldest->used) oldest = &pics[i];
+	}
+	if (oldest->s) cairo_surface_destroy(oldest->s);
+	memset(oldest, 0, sizeof(*oldest));
+	snprintf(oldest->path, sizeof(oldest->path), "%s", path);
+	if (!gdk_pixbuf_get_file_info(path, &oldest->w, &oldest->h) || oldest->w <= 0 || oldest->h <= 0) {
+		oldest->w = oldest->h = -1;
+	}
+	oldest->used = ++pic_clock;
+	return oldest;
+}
+
+/* How big a picture shows, at most `most` across; false if it cannot. */
+static bool pic_size(const char *path, double most, double max_h, double *w, double *h) {
+	if (!path[0]) return false;
+	pthread_mutex_lock(&pic_lock);
+	struct pic *p = pic_find(path);
+	bool ok = p->w > 0;
+	if (ok) {
+		double k = fmin(1.0, fmin(most / p->w, max_h / p->h));
+		*w = fmax(24, p->w * k);
+		*h = fmax(24, p->h * k);
+	}
+	pthread_mutex_unlock(&pic_lock);
+	return ok;
+}
+
+/* The picture drawn into w x h at (x, y); a grey box if it will not decode. */
+static void pic_draw(cairo_t *cr, const char *path, double x, double y, double w, double h) {
+	int want = (int)ceil(w * zmc.scale);
+	pthread_mutex_lock(&pic_lock);
+	struct pic *p = pic_find(path);
+	if (p->w > 0 && (!p->s || p->sw != want)) {
+		if (p->s) cairo_surface_destroy(p->s);
+		p->s = NULL;
+		GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, want, (int)ceil(h * zmc.scale), TRUE, NULL);
+		if (pb) { p->s = from_pixbuf(pb); g_object_unref(pb); }
+		p->sw = want;
+	}
+	cairo_save(cr);
+	cairo_rectangle(cr, x, y, w, h);
+	if (p->s) {
+		cairo_clip(cr);
+		cairo_translate(cr, x, y);
+		cairo_scale(cr, w / cairo_image_surface_get_width(p->s), h / cairo_image_surface_get_height(p->s));
+		cairo_set_source_surface(cr, p->s, 0, 0);
+		cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+		cairo_paint(cr);
+	} else {
+		cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+		cairo_fill(cr);
+	}
+	cairo_restore(cr);
+	pthread_mutex_unlock(&pic_lock);
+}
+
+/* A copy of the chosen picture small enough to send, upright, into
+ * ~/.local/share/ztmetro/mms; its path in out. */
+static bool pic_for_sending(const char *from, char *out, size_t size) {
+	char dir[400];
+	data_path(dir, sizeof(dir), "mms");
+	mkdir(dir, 0700);
+	GdkPixbuf *pb = NULL;
+	for (int px = PIC_SEND_PX, quality = 82; px >= 480; px = px * 3 / 4, quality -= 6) {
+		GdkPixbuf *raw = gdk_pixbuf_new_from_file_at_scale(from, px, px, TRUE, NULL);
+		if (!raw) return false;
+		pb = gdk_pixbuf_apply_embedded_orientation(raw);
+		g_object_unref(raw);
+		if (!pb) return false;
+		gchar *data = NULL;
+		gsize len = 0;
+		char q[8];
+		snprintf(q, sizeof(q), "%d", quality);
+		bool saved = gdk_pixbuf_save_to_buffer(pb, &data, &len, "jpeg", NULL, "quality", q, NULL);
+		g_object_unref(pb);
+		if (saved && len <= PIC_SEND_BYTES) {
+			struct timespec now;
+			clock_gettime(CLOCK_REALTIME, &now);
+			snprintf(out, size, "%s/%ld%03ld.jpg", dir, (long)now.tv_sec, now.tv_nsec / 1000000);
+			FILE *f = fopen(out, "wx");
+			bool ok = f && fwrite(data, 1, len, f) == len;
+			if (f && fclose(f) != 0) ok = false;
+			g_free(data);
+			if (!ok) unlink(out);
+			return ok;
+		}
+		g_free(data);
+	}
+	return false;
+}
+
+/* Photos has said which one was chosen (or nothing, for back). */
+static void picked(void) {
+	FILE *f = fopen(pick_path, "r");
+	if (!f) return;
+	char line[PATH_MAX];
+	if (fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		struct stat st;
+		if (line[0] == '/' && stat(line, &st) == 0 && S_ISREG(st.st_mode)) {
+			snprintf(attach, sizeof(attach), "%s", line);
+			note[0] = 0;
+		}
+	}
+	fclose(f);
+	unlink(pick_path);
+	footer_revision++;
+	box_measure();
+	if (zmc.page == P_THREAD) zmc_scroll_end();
+	zmc_redraw();
+}
+
+static void pick_event(int fd, void *data) {
+	(void)data;
+	char drain[1024];
+	while (read(fd, drain, sizeof(drain)) > 0) {
+	}
+	if (access(pick_path, F_OK) == 0) picked();
+}
+
+static void watch_pick(void) {
+	const char *run = getenv("XDG_RUNTIME_DIR");
+	if (!run) return;
+	snprintf(pick_path, sizeof(pick_path), "%s/ztmessages.pick", run);
+	unlink(pick_path);
+	int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0) return;
+	if (inotify_add_watch(fd, run, IN_MOVED_TO | IN_CLOSE_WRITE) < 0) { close(fd); return; }
+	zmc_watch_fd(fd, pick_event, NULL);
+}
+
 /* ---- the conversations ---------------------------------------------------- */
 
 static double draw_threads(cairo_t *cr) {
@@ -370,10 +567,11 @@ static double draw_threads(cairo_t *cr) {
 		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 		zmc_text(cr, when, FONT_REGULAR, 12.5, zmc.width - MARGIN - when_w, y + 8, 0);
 		/* its last line, on one line */
-		size_t snippet = strlen(m->text);
-		if (snippet > 100) { snippet = 100; while (((unsigned char)m->text[snippet] & 0xc0) == 0x80) snippet--; }
+		const char *said = m->text[0] || !m->picture[0] ? m->text : "a picture";
+		size_t snippet = strlen(said);
+		if (snippet > 100) { snippet = 100; while (((unsigned char)said[snippet] & 0xc0) == 0x80) snippet--; }
 		snprintf(line, sizeof(line), "%s%.*s", m->state == M_IN ? "" : m->state == M_FAILED ? "not sent: " : "you: ",
-			(int)snippet, m->text);
+			(int)snippet, said);
 		for (char *c = line; *c; c++) {
 			if (*c == '\n') {
 				*c = ' ';
@@ -466,13 +664,26 @@ static void sms_size(const char *text, int *used, int *of, int *parts) {
 }
 
 static void draw_compose(cairo_t *cr, double y, int page) {
+	const double pic_h = attach[0] ? PIC_STRIP : 0;
 	const double strip = box_h + 94, box_w = zmc.width - 2 * MARGIN;
 	bool dots = zmc.style == ZMC_STYLE_DOTMATRIX;
 	/* the strip is the page's own background (black in dots, as it was) */
 	if (dots) cairo_set_source_rgb(cr, 0, 0, 0);
 	else zmc_bg(cr);
-	cairo_rectangle(cr, 0, y, zmc.width, strip + (more ? 44 : 0));
+	cairo_rectangle(cr, 0, y, zmc.width, pic_h + strip + (more ? 44 : 0));
 	cairo_fill(cr);
+	if (attach[0]) {
+		/* the picture that goes with it, over the box; a tap takes it out */
+		double pw = 0, ph = 0, side = PIC_STRIP - 12;
+		if (pic_size(attach, side * 1.6, side, &pw, &ph)) pic_draw(cr, attach, MARGIN, y + 8, pw, ph);
+		if (dots) cairo_set_source_rgb(cr, 1, 1, 1); else zmc_fg(cr);
+		zmc_text(cr, "picture", FONT_REGULAR, 15, MARGIN + fmax(pw, side) + 12, y + 14, 0);
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, "tap to take it out", FONT_REGULAR, 12, MARGIN + fmax(pw, side) + 12, y + 36, 0);
+		cairo_new_path(cr);
+		zmc_add_hit(0, y, zmc.width, pic_h, ACT_UNPICK, 0);
+		y += pic_h;
+	}
 	/* Metro's box is pale with dark text; in dots a pale fill would drown
 	 * the text, so there it is an outline */
 	cairo_rectangle(cr, MARGIN, y + 8, box_w, box_h);
@@ -506,16 +717,20 @@ static void draw_compose(cairo_t *cr, double y, int page) {
 	/* Text leaves a current point. Never stroke it with the button paths. */
 	cairo_new_path(cr);
 	double row = y + box_h + 18;
-	double dim = draft[0] ? 1 : 0.45;
+	bool ready = draft[0] || attach[0];
+	double dim = ready ? 1 : 0.45;
 	/* the buttons in the page's ink (white on a light strip was nothing) */
-	if (draft[0] && !dots) zmc_fg(cr);
+	if (ready && !dots) zmc_fg(cr);
 	else cairo_set_source_rgb(cr, dim, dim, dim);
 	zmc_round_button(cr, 46, row, "send", "send", ACT_SEND, 0);
 	cairo_new_path(cr);
 	if (dots) cairo_set_source_rgb(cr, 1, 1, 1);
 	else zmc_fg(cr);
-	if (page == P_THREAD && !has_letters(with)) {
-		zmc_round_button(cr, 118, row, "call", "call", ACT_CALL, 0);
+	zmc_round_button(cr, 118, row, "picture", "picture", ACT_PICTURE, 0);
+	cairo_new_path(cr);
+	bool calls = page == P_THREAD && !has_letters(with);
+	if (calls) {
+		zmc_round_button(cr, 190, row, "call", "call", ACT_CALL, 0);
 		cairo_new_path(cr);
 	}
 	zmc_text(cr, "...", FONT_SEMIBOLD, 24, zmc.width - 40, row + 1, 0);
@@ -525,7 +740,7 @@ static void draw_compose(cairo_t *cr, double y, int page) {
 		zmc_text(cr, page == P_THREAD ? "delete conversation" : "discard draft", FONT_REGULAR,
 			18, MARGIN, y + strip + 8, zmc.width - 2 * MARGIN);
 	}
-	double say_x = 164, say_w = zmc.width - 54 - say_x;
+	double say_x = calls ? 236 : 164, say_w = zmc.width - 54 - say_x;
 	if (note[0]) {
 		zmc_accent(cr);
 		zmc_text(cr, note, FONT_REGULAR, 12, say_x, row + 4, say_w);
@@ -542,7 +757,9 @@ static void draw_compose(cairo_t *cr, double y, int page) {
 
 /* The page remains a GPU-scrolled cache; only this small fixed strip changes
  * with the draft. Its touches belong to the strip, never to a row behind it. */
-static int footer_height(int page) { return page == P_THREADS ? 76 : (int)box_h + 94 + (more ? 44 : 0); }
+static int footer_height(int page) {
+	return page == P_THREADS ? 76 : (int)box_h + 94 + (more ? 44 : 0) + (attach[0] ? PIC_STRIP : 0);
+}
 
 static void draw_footer(cairo_t *cr, int page) {
 	if (page != P_THREADS) { draw_compose(cr, 0, page); return; }
@@ -620,8 +837,13 @@ static void bubble(cairo_t *cr, const struct message *m, double x, double y, dou
 		cairo_fill(cr);
 	}
 	cairo_new_path(cr);
+	double pw, ph, used = 0;
+	if (pic_size(m->picture, PIC_W, PIC_MAX_H, &pw, &ph)) {
+		pic_draw(cr, m->picture, x + pad, y + 8 + pad, pw, ph);
+		used = ph + (m->text[0] ? 8 : 0);
+	}
 	cairo_set_source_rgb(cr, 1, 1, 1);
-	double used = zmc_text(cr, m->text, FONT_REGULAR, 15, x + pad, y + 8 + pad, w - 2 * pad);
+	if (m->text[0] || !used) used += zmc_text(cr, m->text, FONT_REGULAR, 15, x + pad, y + 8 + pad + used, w - 2 * pad);
 	cairo_new_path(cr);
 	/* when, and what became of it, in the foot of the bubble */
 	double sw = zmc_text_width(stamp, FONT_REGULAR, 11.5);
@@ -644,9 +866,14 @@ static void bubble_size(cairo_t *cr, const struct message *m, char *stamp, size_
 		double one = zmc_text_width(m->text, FONT_REGULAR, 15) + 2 * pad + 2;
 		if (one < most) w = fmax(one, fmax(stamp_w, 64));
 	}
+	double pw, ph;
+	bool pic = pic_size(m->picture, PIC_W, PIC_MAX_H, &pw, &ph);
+	if (pic && !m->text[0]) w = fmax(pw + 2 * pad, stamp_w);
+	else if (pic) w = fmax(w, pw + 2 * pad);
 	w = fmin(fmax(w, stamp_w), zmc.width - 2 * MARGIN);
 	*w_out = w;
-	*h_out = text_height(cr, m->text, FONT_REGULAR, 15, w - 2 * pad) + 2 * pad + 17;
+	*h_out = (m->text[0] || !pic ? text_height(cr, m->text, FONT_REGULAR, 15, w - 2 * pad) : 0) + 2 * pad + 17 +
+		(pic ? ph + (m->text[0] ? 8 : 0) : 0);
 }
 
 static double draw_thread(cairo_t *cr) {
@@ -816,7 +1043,7 @@ static void send_draft(void) {
 		if (zmc.page == P_NEW) focus = 1;
 		return;
 	}
-	if (!draft[0]) {
+	if (!draft[0] && !attach[0]) {
 		snprintf(note, sizeof(note), "Nothing to send yet.");
 		focus = 0;
 		return;
@@ -838,8 +1065,17 @@ static void send_draft(void) {
 		fprintf(stderr, "dry-run sms %s: %zu UTF-8 bytes\n", digits, strlen(draft));
 		return;
 	}
-	char command[MAX_TEXT * 2 + 64];
-	int n = snprintf(command, sizeof(command), "smse %s %s\n", digits, flat);
+	char command[MAX_TEXT * 2 + PATH_MAX + 64], picture[256] = "";
+	int n;
+	if (attach[0]) {
+		if (!pic_for_sending(attach, picture, sizeof(picture))) {
+			snprintf(note, sizeof(note), "That picture could not be read.");
+			return;
+		}
+		n = snprintf(command, sizeof(command), "mmse %s %s %s\n", digits, picture, flat);
+	} else {
+		n = snprintf(command, sizeof(command), "smse %s %s\n", digits, flat);
+	}
 	int fd = open(MODEM_CTL, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 	bool sent = fd >= 0 && write(fd, command, (size_t)n) == n;
 	if (fd >= 0) close(fd);
@@ -849,9 +1085,20 @@ static void send_draft(void) {
 	} else {
 		note[0] = 0;
 	}
-	message_save_record("out", time(NULL), digits, flat);
+	if (picture[0]) {
+		char path[400];
+		data_path(path, sizeof(path), "messages");
+		FILE *f = fopen(path, "a");
+		if (f) {
+			fprintf(f, "out\t%ld\t%s\t%s\t%s\n", (long)time(NULL), digits, flat, picture);
+			fclose(f);
+		}
+	} else {
+		message_save_record("out", time(NULL), digits, flat);
+	}
 	zmc_haptic("click");
 	draft[0] = 0;
+	attach[0] = 0;
 	snprintf(with, sizeof(with), "%s", digits);
 	load();
 	group();
@@ -869,6 +1116,7 @@ static void open_thread(const char *number) {
 	more = false;
 	snprintf(with, sizeof(with), "%s", number);
 	draft[0] = 0;
+	attach[0] = 0;
 	note[0] = 0;
 	focus = -1;
 	box_h = 44;
@@ -890,7 +1138,7 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_NEW:
 		more = false;
-		to[0] = draft[0] = note[0] = 0;
+		to[0] = draft[0] = note[0] = attach[0] = 0;
 		focus = 1;
 		zmc_go(P_NEW, 1);
 		zmc_keyboard(true);
@@ -924,6 +1172,8 @@ static void activate(int action, int arg) {
 		/* back into the box: sending it again is the person's own tap */
 		if (arg >= 0 && arg < n_messages && messages[arg].state == M_FAILED) {
 			snprintf(draft, sizeof(draft), "%.*s", MAX_TEXT, messages[arg].text);
+			if (messages[arg].picture[0] && access(messages[arg].picture, R_OK) == 0)
+				snprintf(attach, sizeof(attach), "%s", messages[arg].picture);
 			focus = 0;
 			snprintf(note, sizeof(note), "Not sent. Send again when ready.");
 			zmc_keyboard(true);
@@ -950,6 +1200,18 @@ static void activate(int action, int arg) {
 		break;
 	case ACT_SEND:
 		send_draft();
+		box_measure();
+		break;
+	case ACT_PICTURE:
+		if (pick_path[0] && !sample) {
+			char command[PATH_MAX + 64];
+			unlink(pick_path);
+			snprintf(command, sizeof(command), "ztphotos --pick '%s' ztmessages", pick_path);
+			if (!strchr(pick_path, '\'')) run_app(command);
+		}
+		break;
+	case ACT_UNPICK:
+		attach[0] = 0;
 		box_measure();
 		break;
 	case ACT_CALL:
@@ -996,11 +1258,17 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	if (phase == 2 && fabs(x - down_x) < 20 && fabs(y - down_y) < 20) {
 		if (zmc.page == P_THREADS) activate(x < zmc.width / 2 ?
 			(selecting ? ACT_DELETE : ACT_NEW) : ACT_SELECT, 0);
-		else if (y >= top + box_h + 94) activate(ACT_DISCARD, 0);
-		else if (y < top + box_h + 14) activate(ACT_BOX, 0);
-		else if (x >= zmc.width - 54) activate(ACT_MORE, 0);
-		else if (x < 82) activate(ACT_SEND, 0);
-		else if (x < 156 && zmc.page == P_THREAD) activate(ACT_CALL, 0);
+		else if (attach[0] && y < top + PIC_STRIP) activate(ACT_UNPICK, 0);
+		else {
+			if (attach[0]) top += PIC_STRIP;
+			bool calls = zmc.page == P_THREAD && !has_letters(with);
+			if (y >= top + box_h + 94) activate(ACT_DISCARD, 0);
+			else if (y < top + box_h + 14) activate(ACT_BOX, 0);
+			else if (x >= zmc.width - 54) activate(ACT_MORE, 0);
+			else if (x < 82) activate(ACT_SEND, 0);
+			else if (x < 154) activate(ACT_PICTURE, 0);
+			else if (x < 226 && calls) activate(ACT_CALL, 0);
+		}
 		zmc_redraw();
 	}
 	return true;
@@ -1208,6 +1476,7 @@ int main(int argc, char **argv) {
 		first = P_THREAD;
 	}
 	watch_files();
+	watch_pick();
 	zmc_every(5000, tick);
 	return zmc_run(&messaging, first);
 }

@@ -149,7 +149,7 @@ phone/ztphone: phone/ztphone.c comm/comm.h $(CORE_DEPS)
 	$(APP_BUILD) -Icomm -o $@ phone/ztphone.c $(CORE) $(APP_LIBS)
 
 messages/ztmessages: messages/ztmessages.c comm/comm.h $(CORE_DEPS)
-	$(APP_BUILD) -Icomm -o $@ messages/ztmessages.c $(CORE) $(APP_LIBS)
+	$(APP_BUILD) -pthread -Icomm -o $@ messages/ztmessages.c $(CORE) $(APP_LIBS) -pthread
 
 contacts/ztcontacts: contacts/ztcontacts.c comm/comm.h comm/contact-store.h $(CORE_DEPS)
 	$(APP_BUILD) -Icomm -o $@ contacts/ztcontacts.c $(CORE) $(APP_LIBS)

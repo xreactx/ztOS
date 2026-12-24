@@ -8,6 +8,10 @@
  *   ztphotos            the grid
  *   ztphotos FILE       FILE full screen, its folder's pictures either side;
  *                       back closes it (Files opens pictures this way)
+ *   ztphotos --pick FILE APP
+ *                       the grid, to choose one: its path is written to FILE
+ *                       (nothing for back), then APP is brought back and
+ *                       Photos closes (Messaging's picture button)
  *
  * Pictures are decoded on a thread of their own (a 12 MP PNG takes the better
  * part of a second); the window only ever waits for none. Each picture is held
@@ -58,6 +62,7 @@ static int n_items;
 static uint64_t grid_rev = 1;
 static bool from_file;		/* opened on one file: back closes the app */
 static char cache_dir[PATH_MAX];
+static const char *pick_file, *pick_app;	/* --pick: where the choice goes, whom to bring back */
 
 /* ---- decoding, on a thread ------------------------------------------------- */
 
@@ -488,7 +493,7 @@ static double render(cairo_t *cr, int page) {
 	}
 	zmc_bg(cr);
 	cairo_paint(cr);
-	double y = zmc_header(cr, "pictures");
+	double y = zmc_header(cr, pick_file ? "choose a picture" : "pictures");
 	if (!n_items) {
 		zmc_fg(cr);
 		return y + 10 + zmc_text(cr, "There are no pictures in Pictures or Downloads yet.",
@@ -761,6 +766,33 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 
 /* ---- the app --------------------------------------------------------------------- */
 
+/* ---- choosing one for another app ------------------------------------------------- */
+
+static void pick_done(const char *path) {
+	if (path) {
+		char tmp[PATH_MAX + 8];
+		snprintf(tmp, sizeof(tmp), "%s.new", pick_file);
+		FILE *f = fopen(tmp, "w");
+		if (f) {
+			fprintf(f, "%s\n", path);
+			if (fclose(f) == 0) rename(tmp, pick_file);
+			else unlink(tmp);
+		}
+	}
+	const char *run = getenv("XDG_RUNTIME_DIR");
+	char ctl[PATH_MAX];
+	snprintf(ctl, sizeof(ctl), "%s/ztmetro.ctl", run ? run : "/tmp");
+	int fd = open(ctl, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		char line[200];
+		int n = snprintf(line, sizeof(line), "focus %s\n", pick_app);
+		if (n > 0 && n < (int)sizeof(line) && write(fd, line, (size_t)n) != n) {
+		}
+		close(fd);
+	}
+	zmc_quit();
+}
+
 static void open_item(int i) {
 	cur = i;
 	zoom = 1;
@@ -770,7 +802,10 @@ static void open_item(int i) {
 }
 
 static void activate(int action, int arg) {
-	if (action == ACT_ITEM && arg >= 0 && arg < n_items) open_item(arg);
+	if (action == ACT_ITEM && arg >= 0 && arg < n_items) {
+		if (pick_file) pick_done(items[arg].path);
+		else open_item(arg);
+	}
 }
 
 static void arrived(int page) {
@@ -783,6 +818,7 @@ static void arrived(int page) {
 }
 
 static bool back(void) {
+	if (pick_file) { pick_done(NULL); return true; }
 	if (zmc.page == 1 && !from_file) {
 		zmc.page_solid = false;
 		gliding = false;
@@ -817,8 +853,15 @@ int main(int argc, char **argv) {
 	const char *file = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-			printf("usage: ztphotos [FILE]\n");
+			printf("usage: ztphotos [FILE | --pick FILE APP]\n");
 			return 0;
+		}
+		if (!strcmp(argv[i], "--pick") && i + 2 < argc && argv[i + 2][0] &&
+				strspn(argv[i + 2], "abcdefghijklmnopqrstuvwxyz0123456789.-_") == strlen(argv[i + 2])) {
+			pick_file = argv[i + 1];
+			pick_app = argv[i + 2];
+			i += 2;
+			continue;
 		}
 		file = argv[i];
 		if (!strncmp(file, "file://", 7)) file += 7;
@@ -829,7 +872,7 @@ int main(int argc, char **argv) {
 	mkdir(parent, 0700);
 	mkdir(cache_dir, 0700);
 	int first = 0;
-	if (file) {
+	if (file && !pick_file) {
 		char *real = realpath(file, NULL);
 		if (!real) {
 			fprintf(stderr, "ztphotos: %s: %s\n", file, strerror(errno));
