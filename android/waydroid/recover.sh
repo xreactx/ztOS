@@ -160,6 +160,48 @@ case $1 in
             am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n "$c"' \
             >/dev/null 2>&1	# (lxc-attach takes over the files it writes to: the shell's log was root's)
         ;;
+    # A file of the user's, opened in an Android app (Files' "open with
+    # Android app"): a copy in the link app's own files/view (edits there stay
+    # in the copy), which that app gives to the app Android opens it in, read
+    # and write, through its provider (links/View.java, Files.java): no app
+    # needs Android's storage permission. Android's chooser comes when more
+    # than one app will. Prints the package that opens it ("android" for the
+    # chooser). Exit 3: Android is not up; 4: no Android app opens that type;
+    # 5: Android refused, or the link app is missing.
+    view)
+        [[ $# == 3 && $3 =~ ^[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ ]] || exit 2
+        src=$(realpath -e -- "$2") || exit 2
+        waydroid_data="$ZTOS_HOME/.local/share/waydroid/data"
+        [[ $src == "$ZTOS_HOME"/* && $src != "$waydroid_data"/* && -f $src && ! -L $src ]] || exit 2
+        (( $(stat -c %s -- "$src") <= 1024 * 1024 * 1024 )) || exit 2
+        app_data="$waydroid_data/data/org.ztos.links"
+        token=$(cat "$ZTOS_HOME/.config/ztos/link-bridge.token" 2>/dev/null) || exit 5
+        [[ $token =~ ^[0-9a-f]{64}$ && -d $app_data && ! -L $app_data ]] || exit 5
+        name=$(basename -- "$src" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_' | cut -c1-120)
+        name=${name%_}	# (tr turned the line's end into one)
+        [[ $name == .* || -z $name ]] && name="file$name"
+        case $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) in
+            RUNNING) ;;
+            FROZEN|FREEZING)
+                lxc-unfreeze "${lxc_args[@]}" 2>/dev/null ||
+                    timeout 5 waydroid container unfreeze || true
+                ;;
+            *) exit 3 ;;
+        esac
+        [[ $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) == RUNNING ]] || exit 3
+        owner=$(stat -c %u:%g -- "$app_data")
+        dir="$app_data/files/view"
+        install -d -o "${owner%:*}" -g "${owner#*:}" -m 0700 -- "$app_data/files" "$dir"
+        find "$dir" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true	# (old copies)
+        install -o "${owner%:*}" -g "${owner#*:}" -m 0600 -- "$src" "$dir/$name"
+        android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
+            u=content://org.ztos.links.files/$1
+            c=$(cmd package resolve-activity --brief -a android.intent.action.VIEW -d "$u" -t "$2" | tail -n 1)
+            case $c in */*) ;; *) exit 4 ;; esac
+            cmd input keyevent KEYCODE_WAKEUP
+            am start -n org.ztos.links/.View --es name "$1" --es type "$2" --es token "$3" >/dev/null 2>&1 || exit 5
+            echo "${c%%/*}"' _ "$name" "$3" "$token" 2>/dev/null
+        ;;
     close)
         [[ $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] || exit 2
         env XDG_RUNTIME_DIR="$ZTOS_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="unix:path=$ZTOS_RUNTIME_DIR/bus" WAYLAND_DISPLAY=wayland-0 \

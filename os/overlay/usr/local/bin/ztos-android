@@ -604,6 +604,35 @@ def launch(path, arguments):
     os.execvpe(binary, [binary] + extra_args + [str(path)] + arguments, env)
 
 
+def file_type(path):
+    """A file's MIME type: by its name, else by what is in it."""
+    import mimetypes
+    kind = mimetypes.guess_type(path.name, strict=False)[0]
+    if not kind:
+        result = subprocess.run(['file', '--brief', '--mime-type', '--', str(path)], text=True, capture_output=True)
+        kind = result.stdout.strip() if result.returncode == 0 else ''
+    return kind if re.fullmatch(r'[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*', kind or '') else 'application/octet-stream'
+
+
+def view(path):
+    """A file opened in an Android app in Waydroid (Files' "open with
+    Android app"): a copy goes to Android's Download/ztOS, and Android opens
+    it in the app for its type, or asks which."""
+    path = path.expanduser().resolve(strict=True)
+    if not path.is_file():
+        raise ValueError('Not a file: '+str(path))
+    kind = file_type(path)
+    runtime_dir = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/'+str(os.getuid())))
+    result = subprocess.run(['ztos-waydroid-launch', '--view', str(path), kind],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if result.returncode == 0:
+        return
+    why = {4: 'No Android app opens this kind of file. Install one in Android, then try again.',
+           5: 'Android would not open the file.'}.get(result.returncode, 'Android could not be started.')
+    pipe_message(runtime_dir/'ztmetro.ctl', 'notify Files|'+path.name.replace('|', '/')[:80]+'|'+why)
+    raise ValueError(why)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -618,6 +647,7 @@ def main():
     item.add_argument('--runtime', choices=('atl', 'waydroid'))
     item = sub.add_parser('close'); item.add_argument('package')
     sub.add_parser('list'); sub.add_parser('doctor'); sub.add_parser('sync')
+    item = sub.add_parser('view'); item.add_argument('file', type=Path)
     args = parser.parse_args()
     if args.command == 'launch':
         if args.arguments[:1] == ['--runtime']:
@@ -676,6 +706,8 @@ def main():
             pipe_message(runtime_dir/'ztmetro.ctl', 'focus waydroid.'+args.package)
         else:
             launch(Path(metadata['apk']), args.arguments)
+    elif args.command == 'view':
+        view(args.file)
     elif args.command == 'sync':
         for change in sync_waydroid(): print(change)
         for metadata in installed().values():

@@ -5,6 +5,13 @@ a web link an Android app opens goes to the ztOS browser (Superscan, through
 `xdg-open`). A link an Android app claims by its site (YouTube: NewPipe,
 YouTube) goes to that app, with Android's chooser when there are several.
 
+It also hands files from ztOS's Files app to Android apps ("open with Android
+app"): `ztos-waydroid-recover view` copies the file into this app's own
+`files/view` folder and starts `View` with the file's name, type and the token;
+`View` opens it in the app for its type, which gets read and write access to
+that one file through the app's provider (`Files`, not exported). No app needs
+Android's storage permission, and edits stay in the copy.
+
 The app POSTs the link to `receiver.py` on the host side of waydroid0
 (192.168.240.1:17893), with a token baked into the app at build time. Only
 http and https links with a host are opened; nothing else is accepted.

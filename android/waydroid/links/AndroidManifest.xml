@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.ztos.links"
-    android:versionCode="1" android:versionName="1">
+    android:versionCode="2" android:versionName="2">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="Open in ztOS" android:usesCleartextTraffic="true" android:allowBackup="false">
@@ -15,5 +15,11 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+        <!-- A file from ztOS's Files app, opened in an Android app (View, Files). -->
+        <activity android:name=".View" android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay" android:excludeFromRecents="true"
+            android:noHistory="true" android:taskAffinity="" />
+        <provider android:name=".Files" android:authorities="org.ztos.links.files"
+            android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>
