@@ -64,6 +64,7 @@ static bool lc_open(bool front) { (void)front; return false; }
 static void lc_close(void) {}
 static const char *lc_name(void) { return ""; }
 static bool lc_view(bool full) { (void)full; return false; }
+static int lc_wake_fd(void) { return -1; }
 #define LC_BUFS 1
 struct lc_frame { int index, fd, w, h, stride; uint32_t fourcc; int turn; bool mirror; };
 static const struct lc_frame *lc_next(void) { return NULL; }
@@ -437,6 +438,7 @@ static void lc_draw(void) {
 static void source_stop(void) {
 	raw_close();
 	if (src.kind == SRC_LIBCAM) {
+		if (lc_wake_fd() >= 0) zmc_watch_fd(lc_wake_fd(), NULL, NULL);
 		lc_forget();
 		lc_close();
 	}
@@ -558,6 +560,7 @@ static bool replay_open(const char *path, int w, int h, double rate) {
 }
 
 static void v4l2_ready(int fd, void *data);
+static void lc_woke(int fd, void *data);
 
 static void source_start(enum source_kind want) {
 	source_stop();
@@ -565,6 +568,7 @@ static void source_start(enum source_kind want) {
 	case SRC_LIBCAM:
 		if (lc_open(ui.front)) {
 			src.kind = SRC_LIBCAM;
+			if (lc_wake_fd() >= 0) zmc_watch_fd(lc_wake_fd(), lc_woke, NULL);
 			if (ui.mode == MODE_VIDEO) lc_view(false);	/* (it opens photo-sized) */
 			snprintf(src.name, sizeof(src.name), "%s %s", ui.front ? "front" : "rear", lc_name());
 			break;
@@ -2859,6 +2863,32 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 
 static void v4l2_ready(int fd, void *data);
 
+/* the newest frame from libcamera, if there is one since the last */
+static bool lc_take(void) {
+	const struct lc_frame *f = lc_next();
+	if (!f) {
+		return false;
+	}
+	lc_now = f;
+	frame_arrived();
+	if (record_pending) {
+		record_pending = false;
+		record_start();
+	}
+	return true;
+}
+
+/* libcamera has a frame ready: shown now, not at the next tick */
+static void lc_woke(int fd, void *data) {
+	(void)data;
+	uint64_t n;
+	if (read(fd, &n, sizeof(n)) < 0) {
+	}
+	if (src.kind == SRC_LIBCAM && lc_take()) {
+		zmc_present();
+	}
+}
+
 static void tick(void) {
 	uint32_t now = zmc_now_ms();
 	static uint32_t last_scene;
@@ -2911,15 +2941,10 @@ static void tick(void) {
 				frame_arrived();
 			}
 		} else if (src.kind == SRC_LIBCAM) {
-			const struct lc_frame *f = lc_next();
-			if (f) {
-				lc_now = f;
-				frame_arrived();
-				if (record_pending) {
-					record_pending = false;
-					record_start();
-				}
+			if (lc_wake_fd() >= 0) {
+				return;		/* each frame wakes lc_woke as it comes */
 			}
+			lc_take();
 		} else if (src.kind == SRC_SCENE) {
 			scene_frame(now / 1000.0);
 			frame_arrived();

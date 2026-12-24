@@ -8,6 +8,8 @@
 #include "libcam-source.h"
 
 #include <algorithm>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -40,7 +42,8 @@ const Size VIEW(1600, 1200);
 const Size FULL(4640, 3480);
 
 const int LENS_MAX = 2047, LENS_COARSE = 128, LENS_FINE = 32;
-const int LENS_SETTLE = 3;	/* frames at a position before it is scored */
+const int LENS_SETTLE = 2;	/* frames at a position before it is scored: the first after a move is
+				 * the one exposed while the lens moved, the second is clean */
 
 struct Mapped { uint8_t *data; size_t len; };
 
@@ -188,10 +191,14 @@ void autofocus(const uint8_t *px) {
 	}
 	double now = sharpness(px);
 	if (s.af == Source::AF_HOLD) {
+		/* A third of a second apart; the sharpest seen since the lock, let go
+		 * of slowly, so that one busy scene does not hold the measure up
+		 * for good. Soft for about half a second: look again (it was two
+		 * seconds, and in a video the picture stayed soft that long). */
 		s.wait = 10;
-		s.held = std::max(s.held, now);
-		s.low = now < s.held * 0.5 ? s.low + 1 : 0;
-		if (s.low >= 6) {
+		s.held = std::max(now, s.held * 0.97);
+		s.low = now < s.held * 0.6 ? s.low + 1 : 0;
+		if (s.low >= 2) {
 			s.af = Source::AF_WAIT;
 		}
 		return;
@@ -273,6 +280,10 @@ void again(Request *r) {
 	}
 }
 
+/* written once a frame is ready, so the window takes it at once rather than at
+ * its next tick: a 33 ms tick against a 33.3 ms camera drops one frame in four */
+int wake_fd = -1;
+
 /* libcamera's thread */
 void completed(Request *r) {
 	if (r->status() == Request::RequestCancelled) {
@@ -309,6 +320,12 @@ void completed(Request *r) {
 		tap(px, tap_arg);
 	}
 	s.came.notify_all();
+	if (wake_fd >= 0) {
+		uint64_t one = 1;
+		if (write(wake_fd, &one, sizeof(one)) < 0) {
+			/* (full: the window has not read the last ones yet; it will) */
+		}
+	}
 	again(old);
 }
 
@@ -637,4 +654,11 @@ uint8_t *lc_photo(int *w, int *h, int *stride) {
 		fprintf(stderr, "ztcamera: the viewfinder did not come back\n");
 	}
 	return out;
+}
+
+int lc_wake_fd(void) {
+	if (wake_fd < 0) {
+		wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	}
+	return wake_fd;
 }

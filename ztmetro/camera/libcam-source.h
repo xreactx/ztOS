@@ -31,6 +31,8 @@ const uint8_t *lc_pixels(const struct lc_frame *f);
  * screen's tick would miss some); NULL stops it. The pixels are good for the
  * call only. */
 void lc_tap(void (*fn)(const uint8_t *px, void *arg), void *arg);
+/* readable (an eventfd) whenever a new frame is ready for lc_next */
+int lc_wake_fd(void);
 unsigned lc_count(void);			/* frames the camera has given since it started */
 void lc_focus(void);			/* look for the focus again */
 /* the focus dial: 0 auto, 1 macro, 2 normal, 3 infinity (a lens held there) */
