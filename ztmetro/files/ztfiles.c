@@ -35,9 +35,10 @@ static char home[PATH_SIZE], location[PATH_SIZE], selected[PATH_SIZE];
 static GAppInfo *handlers[MAX_HANDLERS];
 static int n_handlers;
 static char mime_type[256];
-static const char *menu_items[MAX_HANDLERS * 2 + 1];
+static const char *menu_items[MAX_HANDLERS * 2 + 2];
 static char menu_labels[MAX_HANDLERS * 2][192];
 static int android_item = -1;	/* "open with Android app", where it is in the menu */
+static int share_item = -1;	/* "share with Android app" */
 static int menu_count;
 static enum menu_kind menu;
 static pid_t job = -1;
@@ -134,6 +135,7 @@ static void menu_open_file(const char *path) {
 	memmove(selected, path, path_len);
 	selected[path_len] = 0;
 	android_item = -1;
+	share_item = -1;
 	if (!n_handlers) {
 		menu = MENU_OPEN;
 		menu_labels[0][0] = 0;
@@ -144,6 +146,9 @@ static void menu_open_file(const char *path) {
 		if (waydroid) {
 			menu_items[0] = "open with Android app";
 			android_item = 0;
+			menu_items[1] = "share with Android app";
+			share_item = 1;
+			menu_count = 2;
 			g_free(waydroid);
 		}
 	} else {
@@ -159,6 +164,8 @@ static void menu_open_file(const char *path) {
 		if (waydroid) {
 			menu_items[menu_count] = "open with Android app";
 			android_item = menu_count++;
+			menu_items[menu_count] = "share with Android app";
+			share_item = menu_count++;
 			g_free(waydroid);
 		}
 	}
@@ -269,17 +276,18 @@ static void child_start_inspect(const char *path) {
 	}
 }
 
-/* The file opened in an Android app: ztos-android view, which starts
- * Android if it must and says so itself if no Android app opens it. Left
- * to run on its own (forked twice: nobody here waits for it). */
-static void launch_android(void) {
+/* The file opened in an Android app, or shared with one: ztos-android view
+ * (or share), which starts Android if it must and says so itself if no
+ * Android app takes it. Left to run on its own (forked twice: nobody here
+ * waits for it). */
+static void launch_android(bool share) {
 	pid_t pid = fork();
 	if (pid == 0) {
 		if (fork() == 0) {
 			setsid();
 			int null = open("/dev/null", O_RDWR | O_CLOEXEC);
 			if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
-			execlp("ztos-android", "ztos-android", "view", selected, (char *)NULL);
+			execlp("ztos-android", "ztos-android", share ? "share" : "view", selected, (char *)NULL);
 			_exit(127);
 		}
 		_exit(0);
@@ -371,7 +379,8 @@ static void activate(int action, int arg) {
 	if (action == ACT_CANCEL) { menu = MENU_NONE; handlers_clear(); zmc_redraw(); return; }
 	if (action == ACT_INSTALL_DONE) { job_done = false; zmc_go(0, -1); return; }
 	if (action == ACT_MENU && menu == MENU_OPEN) {
-		if (arg == android_item && android_item >= 0) { launch_android(); return; }
+		if (arg == android_item && android_item >= 0) { launch_android(false); return; }
+		if (arg == share_item && share_item >= 0) { launch_android(true); return; }
 		if (!n_handlers) return;
 		if (arg < n_handlers) launch_handler(arg, false);
 		else launch_handler(arg - n_handlers, true);

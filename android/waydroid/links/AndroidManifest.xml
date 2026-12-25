@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.ztos.links"
-    android:versionCode="5" android:versionName="5">
+    android:versionCode="6" android:versionName="6">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="Open in ztOS" android:usesCleartextTraffic="true" android:allowBackup="false">

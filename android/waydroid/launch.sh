@@ -7,8 +7,11 @@ install_apk=
 remove_package=
 view_file=
 view_type=
-if [[ ${1:-} == --view && $# == 3 && -f $2 ]]; then
-    # a file opened in an Android app: recover.sh's view, once Android is up
+view_share=
+if [[ (${1:-} == --view || ${1:-} == --share) && $# == 3 && -f $2 ]]; then
+    # a file opened in an Android app, or shared with one (Android's share
+    # sheet): recover.sh's view, once Android is up
+    [[ $1 == --share ]] && view_share=share
     view_file=$(realpath -- "$2")
     view_type=$3
     package=android.view	# (none yet: whichever app Android picks)
@@ -19,7 +22,7 @@ elif [[ ${1:-} == --remove && $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0
 elif [[ $# == 1 && $1 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]]; then
     package=$1
 else
-    echo 'Usage: ztos-waydroid-launch PACKAGE | --install APK | --remove PACKAGE | --view FILE TYPE' >&2; exit 2
+    echo 'Usage: ztos-waydroid-launch PACKAGE | --install APK | --remove PACKAGE | --view FILE TYPE | --share FILE TYPE' >&2; exit 2
 fi
 if [[ -n $install_apk ]]; then
     package=$(ztos-android inspect "$install_apk" | cut -f1)
@@ -70,15 +73,16 @@ for attempt in 1 2; do
     if [[ -n $view_file ]] && "$responsive" && sudo -n /usr/local/libexec/ztos-waydroid-recover ready; then
         printf '%s\n' "$compositor_generation" > "$session_generation"	# (Android is up for this compositor)
         status=0
-        opened=$(sudo -n /usr/local/libexec/ztos-waydroid-recover view "$view_file" "$view_type") || status=$?
+        opened=$(sudo -n /usr/local/libexec/ztos-waydroid-recover view "$view_file" "$view_type" $view_share) || status=$?
         # (a file that did not open is said so, never cause to restart Android)
         (( status == 0 )) || exit "$status"
         if (( status == 0 )); then
-            # the app's window to the front; Android's chooser is its own.
+            # the app's window to the front (for a share, the share sheet's:
+            # the app picked in it comes up over it).
             # Android is kept awake for it meanwhile (the launch marker): an
             # office app can take half a minute to draw its first window, and
             # Android put to sleep before then never shows it.
-            if [[ $opened =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ && -p $XDG_RUNTIME_DIR/ztmetro.ctl ]]; then
+            if [[ $opened =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)*$ && -p $XDG_RUNTIME_DIR/ztmetro.ctl ]]; then
                 for ((i=0; i<60; i++)); do
                     timeout 1 bash -c 'printf "focus waydroid.%s\n" "$1" > "$2"' _ "$opened" "$XDG_RUNTIME_DIR/ztmetro.ctl" || true
                     [[ $(cat "$XDG_RUNTIME_DIR/ztos-waydroid-visible" 2>/dev/null) == "$opened" ]] && break

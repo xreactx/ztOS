@@ -9,10 +9,11 @@ import java.io.File;
 /**
  * A file from ztOS's Files app, opened in an Android app. The ztOS side has
  * put a copy in this app's files/view folder (see Files) and starts this with
- *     --es name NAME --es type MIME --es token TOKEN
+ *     --es name NAME --es type MIME --es token TOKEN [--es action send]
  * the token being the one the link app shares with the ztOS side, so that no
  * other Android app can have files given out through it. Android's chooser
- * comes when more than one app opens the type.
+ * comes when more than one app opens the type. With action "send" it is
+ * shared instead (Android's share sheet).
  */
 public final class View extends Activity {
     @Override protected void onCreate(Bundle saved) {
@@ -23,11 +24,27 @@ public final class View extends Activity {
         String token = in == null ? null : in.getStringExtra("token");
         if (name != null && type != null && BuildConfig.TOKEN.equals(token) && !name.contains("/")
                 && !name.startsWith(".") && new File(Files.folder(this), name).isFile()) {
-            Intent view = new Intent(Intent.ACTION_VIEW);
-            view.setDataAndType(new Uri.Builder().scheme("content").authority(Files.AUTHORITY)
-                .appendPath(name).build(), type);
-            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            Uri uri = new Uri.Builder().scheme("content").authority(Files.AUTHORITY)
+                .appendPath(name).build();
+            Intent view;
+            if ("send".equals(in.getStringExtra("action"))) {
+                // Files' "share with Android app": Android's share sheet,
+                // without "Save to ztOS" (it came from there), read only
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType(type);
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.setClipData(android.content.ClipData.newRawUri(name, uri));
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                view = Intent.createChooser(send, null);
+                view.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    new android.content.ComponentName[] { new android.content.ComponentName(this, Share.class) });
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } else {
+                view = new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(uri, type);
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            }
             try {
                 startActivity(view);
             } catch (RuntimeException ignored) {

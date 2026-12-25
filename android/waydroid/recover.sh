@@ -169,6 +169,8 @@ case $1 in
     # chooser). Exit 3: Android is not up; 4: no Android app opens that type;
     # 5: Android refused, or the link app is missing.
     view)
+        share=
+        [[ $# == 4 && $4 == share ]] && { share=1; set -- "$1" "$2" "$3"; }
         [[ $# == 3 && $3 =~ ^[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ ]] || exit 2
         src=$(realpath -e -- "$2") || exit 2
         waydroid_data="$ZTOS_HOME/.local/share/waydroid/data"
@@ -195,7 +197,9 @@ case $1 in
         find "$dir" -maxdepth 1 -type f -mtime +7 -delete 2>/dev/null || true	# (old copies)
         install -o "${owner%:*}" -g "${owner#*:}" -m 0600 -- "$src" "$dir/$name"
         # where the copy came from, for edits saved in Android to go back there
-        # (viewsync.py, which is started for them if it is not running)
+        # (viewsync.py, which is started for them if it is not running); a
+        # file shared is a copy given away, not kept in step
+        [[ -n $share ]] || {
         mkdir -p -m 0700 /run/ztos-waydroid-view
         (
             flock -w 5 8 || exit 0
@@ -208,6 +212,24 @@ case $1 in
         systemctl is-active --quiet ztos-waydroid-viewsync.service ||
             systemd-run --quiet --collect --unit=ztos-waydroid-viewsync \
                 /usr/local/libexec/ztos-waydroid-viewsync "$dir" >/dev/null 2>&1 || true
+        }
+        if [[ -n $share ]]; then
+            # Files' "share with Android app": Android's share sheet (the
+            # "android" window), the apps that take the type in it, but never
+            # the link app's own "Save to ztOS". Prints "android", or the one
+            # app that takes it (Android opens that without asking).
+            android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
+                apps=$(cmd package query-activities --brief -a android.intent.action.SEND -t "$2" |
+                    grep / | grep -v "^ *org\.ztos\.links/" | sed "s/^ *//; s|/.*||" | sort -u)
+                [ -n "$apps" ] || exit 4
+                [ "$(echo "$apps" | wc -l)" = 1 ] && front=$apps || front=android
+                cmd input keyevent KEYCODE_WAKEUP
+                setprop waydroid.active_apps "$front"
+                am start -n org.ztos.links/.View --es name "$1" --es type "$2" --es token "$3" \
+                    --es action send >/dev/null 2>&1 || exit 5
+                echo "$front"' _ "$name" "$3" "$token" 2>/dev/null
+            exit
+        fi
         android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
             u=content://org.ztos.links.files/$1
             c=$(cmd package resolve-activity --brief -a android.intent.action.VIEW -d "$u" -t "$2" | tail -n 1)

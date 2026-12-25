@@ -21,6 +21,12 @@ free. A small "Saving to ztOS…" box stays up until all is sent: Android ends
 the process of an activity with nothing on screen at once, and refuses it a
 background service.
 
+Files' "share with Android app" goes the same way as "open with Android app"
+(`ztos-waydroid-recover view FILE TYPE share`): `View` with `action=send` gives
+the copy, read only, to Android's share sheet, without "Save to ztOS" in it.
+The share sheet's window is "android"; when one app alone takes the type,
+Android opens it without asking, and that app's window is the one brought up.
+
 The app POSTs the link to `receiver.py` on the host side of waydroid0
 (192.168.240.1:17893), with a token baked into the app at build time. Only
 http and https links with a host are opened; nothing else is accepted.
