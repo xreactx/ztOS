@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Weather
+Comment=The weather where you are, and the week ahead
+Exec=ztweather
+Terminal=false
+Type=Application
+Icon=ztweather
+Categories=Utility;

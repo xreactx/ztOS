@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""ztweatherd: the weather where the phone is, for Weather's tile and app.
+
+Every 30 minutes (and at once on SIGUSR1: Weather's refresh) it asks
+Open-Meteo (api.open-meteo.com, no account) for the weather at the phone's
+place, rounded to two decimals (about a kilometre: no closer place leaves the
+phone), and writes
+
+    ~/.cache/ztweather/forecast     what Weather (ztweather) shows
+    $XDG_RUNTIME_DIR/ztos-live/ztweather   its tile (see TILE-SIGNALS.md)
+
+The place: the GPS (ztos-gnss-gate's 127.0.0.1:10110, whose last fix it is
+handed at once; a new fix is waited for at most a minute and a half, every
+six hours), else the last one kept (rounded, in ~/.local/share/ztmetro/
+weather-place), else the city of the phone's time zone. Degrees: Fahrenheit
+where the time zone is in the United States, else Celsius, or as
+~/.config/ztmetro/weather has it ("unit = f" or "unit = c").
+
+The forecast file, one field a line:
+    updated=EPOCH   place=NAME   unit=F|C   now=TEMP   code=WMO
+    day=YYYY-MM-DD<tab>WMO<tab>HIGH<tab>LOW<tab>RAIN%
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = HOME / '.cache/ztweather'
+FORECAST = CACHE / 'forecast'
+PLACE = HOME / '.local/share/ztmetro/weather-place'
+CONFIG = HOME / '.config/ztmetro/weather'
+RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid())
+EVERY = 30 * 60
+GPS_EVERY = 6 * 3600
+
+CODES = {0: 'Clear', 1: 'Mostly clear', 2: 'Partly cloudy', 3: 'Cloudy', 45: 'Fog', 48: 'Fog',
+         51: 'Drizzle', 53: 'Drizzle', 55: 'Drizzle', 56: 'Freezing drizzle', 57: 'Freezing drizzle',
+         61: 'Light rain', 63: 'Rain', 65: 'Heavy rain', 66: 'Freezing rain', 67: 'Freezing rain',
+         71: 'Light snow', 73: 'Snow', 75: 'Heavy snow', 77: 'Snow', 80: 'Showers', 81: 'Showers',
+         82: 'Heavy showers', 85: 'Snow showers', 86: 'Snow showers', 95: 'Thunderstorms',
+         96: 'Thunderstorms', 99: 'Thunderstorms'}
+
+
+def condition(code):
+    return CODES.get(code, 'Cloudy')
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.new')
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def timezone():
+    try:
+        return os.readlink('/etc/localtime').split('zoneinfo/', 1)[1]
+    except (OSError, IndexError):
+        return ''
+
+
+def zone_place():
+    """the time zone's city: zone1970.tab's coordinates (+DDMM[SS]+DDDMM[SS])"""
+    zone = timezone()
+    for tab in ('/usr/share/zoneinfo/zone1970.tab', '/usr/share/zoneinfo/zone.tab'):
+        try:
+            for line in open(tab):
+                f = line.rstrip('\n').split('\t')
+                if len(f) >= 3 and f[2] == zone:
+                    c = f[1]
+                    split = max(c.rfind('+'), c.rfind('-'))
+
+                    def deg(s, width):
+                        sign = -1 if s[0] == '-' else 1
+                        d, rest = int(s[1:1 + width]), s[1 + width:]
+                        m = int(rest[:2]) if rest else 0
+                        sec = int(rest[2:4]) if len(rest) >= 4 else 0
+                        return sign * (d + m / 60 + sec / 3600)
+                    name = zone.rsplit('/', 1)[-1].replace('_', ' ')
+                    return deg(c[:split], 2), deg(c[split:], 3), name
+        except OSError:
+            continue
+    return None
+
+
+def gps_fix(wait=90):
+    """(lat, lon) from the GPS, or None: the gate's last fix ($PZTLF) if it is
+    under six hours old, else the first fix within `wait` seconds"""
+    try:
+        s = socket.create_connection(('127.0.0.1', 10110), timeout=5)
+    except OSError:
+        return None
+    end = time.monotonic() + wait
+    buf = b''
+    try:
+        while time.monotonic() < end:
+            s.settimeout(max(1, end - time.monotonic()))
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                f = line.decode(errors='replace').strip().split('*')[0].split(',')
+                try:
+                    if f[0] == '$PZTLF' and time.time() - float(f[4]) < GPS_EVERY:
+                        return float(f[1]), float(f[2])
+                    if f[0].endswith('GGA') and f[6] not in ('', '0') and f[2] and f[4]:
+                        lat = int(f[2][:2]) + float(f[2][2:]) / 60
+                        lon = int(f[4][:3]) + float(f[4][3:]) / 60
+                        return (-lat if f[3] == 'S' else lat), (-lon if f[5] == 'W' else lon)
+                except (IndexError, ValueError):
+                    continue
+    finally:
+        s.close()
+    return None
+
+
+def kept_place():
+    try:
+        f = PLACE.read_text().split('\t')
+        return float(f[0]), float(f[1]), f[2].strip(), float(f[3])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def place():
+    kept = kept_place()
+    if not kept or time.time() - kept[3] > GPS_EVERY:
+        fix = gps_fix()
+        if fix:
+            lat, lon = round(fix[0], 2), round(fix[1], 2)
+            zone = zone_place()
+            name = kept[2] if kept and abs(kept[0] - lat) < 0.2 and abs(kept[1] - lon) < 0.2 else ''
+            if not name and zone and abs(zone[0] - lat) < 0.5 and abs(zone[1] - lon) < 0.5:
+                name = zone[2]
+            write(PLACE, '%.2f\t%.2f\t%s\t%d\n' % (lat, lon, name, time.time()))
+            return lat, lon, name
+    if kept:
+        return kept[0], kept[1], kept[2]
+    zone = zone_place()
+    return (round(zone[0], 2), round(zone[1], 2), zone[2]) if zone else None
+
+
+def unit():
+    try:
+        for line in CONFIG.read_text().splitlines():
+            k, _, v = line.partition('=')
+            if k.strip() == 'unit' and v.strip().lower() in ('f', 'c'):
+                return v.strip().upper()
+    except OSError:
+        pass
+    us = ('America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+          'America/Phoenix', 'America/Anchorage', 'Pacific/Honolulu', 'America/Detroit', 'America/Boise')
+    zone = timezone()
+    return 'F' if zone in us or zone.startswith('America/Indiana') or zone.startswith('America/Kentucky') \
+        or zone.startswith('America/North_Dakota') else 'C'
+
+
+def fetch(lat, lon, u):
+    url = ('https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f'
+           '&current=temperature_2m,weather_code'
+           '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+           '&timezone=auto&forecast_days=7%s') % (lat, lon, '&temperature_unit=fahrenheit' if u == 'F' else '')
+    req = urllib.request.Request(url, headers={'User-Agent': 'ztOS weather'})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def tile(now, code, days, u):
+    lines = ['title=Weather', 'line=%d° %s' % (round(now), condition(code))]
+    if days:
+        lines.append('line=High %d° Low %d°' % (round(days[0][2]), round(days[0][3])))
+    if len(days) > 1:
+        lines.append('line=Tomorrow %s, %d°' % (condition(days[1][1]).lower(), round(days[1][2])))
+    write(RUNTIME / 'ztos-live/ztweather', '\n'.join(lines) + '\n')
+
+
+def update():
+    where = place()
+    if not where:
+        return False
+    u = unit()
+    try:
+        data = fetch(where[0], where[1], u)
+        cur, daily = data['current'], data['daily']
+        days = []
+        for i, day in enumerate(daily['time']):
+            rain = (daily.get('precipitation_probability_max') or [None] * 99)[i]
+            days.append((day, int(daily['weather_code'][i]), float(daily['temperature_2m_max'][i]),
+                         float(daily['temperature_2m_min'][i]), -1 if rain is None else int(rain)))
+        now, code = float(cur['temperature_2m']), int(cur['weather_code'])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+    out = ['updated=%d' % time.time(), 'place=%s' % where[2], 'unit=%s' % u,
+           'now=%.1f' % now, 'code=%d' % code]
+    out += ['day=%s\t%d\t%.1f\t%.1f\t%d' % d for d in days]
+    write(FORECAST, '\n'.join(out) + '\n')
+    tile(now, code, days, u)
+    return True
+
+
+class Woken(Exception):
+    pass
+
+
+def wake(*_):
+    raise Woken()	# (time.sleep would otherwise carry on after the signal)
+
+
+def main():
+    while True:
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)	# (not in the middle of a fetch)
+        ok = update()
+        signal.signal(signal.SIGUSR1, wake)
+        try:
+            time.sleep(EVERY if ok else 300)	# (no network: again in five minutes)
+        except Woken:
+            pass
+
+
+def own_name():
+    """"ztweatherd" in ps and to pgrep -x (it is python3 otherwise): the shell
+    starts it only if none is running, and Weather signals it by name"""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, b'ztweatherd', 0, 0, 0)	# PR_SET_NAME
+    except (OSError, AttributeError):
+        pass
+
+
+if __name__ == '__main__':
+    own_name()
+    if sys.argv[1:] == ['--once']:
+        sys.exit(0 if update() else 1)
+    main()

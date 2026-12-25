@@ -810,6 +810,7 @@ struct zt_server {
 	struct zt_layer osk_layer, nav_layer, status_layer, shade_layer;
 	struct zt_layer lock_layer, keypop_layer;
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
+	struct zt_layer lock_media_layer;	/* what is playing, under the lock's status row (draw_lock_media) */
 	struct zt_layer lock_status_layer;	/* the Metro lock's status row, a layer over its photo */
 	/* wallpapers (config start_wallpaper, lock_wallpaper): Start's photo
 	 * as a texture taller than the screen for its parallax, the lock
@@ -8941,6 +8942,38 @@ static void draw_lock_notes(struct zt_server *server) {
 	zt_buffer_show(server, &server->lock_note_layer, buffer, cr, view_w(server), LOCK_NOTE_H);
 }
 
+/* What is playing, on the lock under its status row, as Windows Phone has it:
+ * the track, who it is by, and back, play or pause, on (LOCK_MEDIA_Y, a
+ * layer of its own, LOCK_MEDIA_H high). Taps on the buttons work the player
+ * (lock_media_hit); anywhere else the lock is swiped as ever. */
+static void media_buttons(cairo_t *cr, double bx, double bw, double cy, bool playing);
+#define LOCK_MEDIA_Y ((double)STATUS_H + 18)
+#define LOCK_MEDIA_H 110.0
+#define LOCK_MEDIA_BW 64.0
+static void draw_lock_media(struct zt_server *server) {
+	if (!server->media) return;	/* (drawn over only while there is a player) */
+	cairo_t *cr;
+	double W = view_w(server);
+	struct zt_buffer *buffer = zt_buffer_create(server, W, LOCK_MEDIA_H, &cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_text(cr, server->media_title[0] ? server->media_title : "Unknown", FONT_SEMIBOLD, 19,
+		20, 0, W - 40, 0, false);
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.75);
+	draw_text(cr, server->media_artist, FONT_REGULAR, 15, 20, 28, W - 40, 0, false);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	media_buttons(cr, 20 - (LOCK_MEDIA_BW - 30) / 2, LOCK_MEDIA_BW, 80, server->media_playing);
+	zt_buffer_show(server, &server->lock_media_layer, buffer, cr, W, LOCK_MEDIA_H);
+}
+
+/* which of the lock's media buttons (0 back, 1 play or pause, 2 on) is at
+ * x, y in the view, or -1 */
+static int lock_media_hit(struct zt_server *server, double x, double y) {
+	if (!server->media || retro_on(server) || server->pc_pad) return -1;
+	double top = LOCK_MEDIA_Y + 80 - 30, bx = 20 - (LOCK_MEDIA_BW - 30) / 2;
+	if (y < top || y >= top + 60 || x < bx || x >= bx + 3 * LOCK_MEDIA_BW) return -1;
+	return (int)((x - bx) / LOCK_MEDIA_BW);
+}
+
 /* Raise the clock block (and show the row) while any notification waits, and
  * lower it again with the last gone: eased out over 300 ms when the lock
  * screen is in view and `animated`, else at once. */
@@ -9061,6 +9094,7 @@ static void draw_lock(struct zt_server *server) {
 	 * that a notification arriving moves them without redrawing the photo */
 	draw_lock_clock(server);
 	draw_lock_notes(server);
+	draw_lock_media(server);
 	lock_lift_sync(server, false);
 }
 
@@ -15378,6 +15412,35 @@ static void output_next(struct zt_server *server) {
 	wlr_log(WLR_INFO, "audio output: %s", out[(cur + 1) % n].desc);
 }
 
+/* back, play or pause, on: three buttons bw wide from bx, centred on cy, in
+ * the current source colour (the volume banner's, the lock's) */
+static void media_buttons(cairo_t *cr, double bx, double bw, double cy, bool playing) {
+	for (int k = 0; k < 3; k++) {
+		double cx = bx + bw * k + bw / 2;
+		if (k == 1 && playing) {
+			cairo_rectangle(cr, cx - 7, cy - 9, 5, 18);
+			cairo_rectangle(cr, cx + 2, cy - 9, 5, 18);
+		} else if (k == 1) {
+			cairo_move_to(cr, cx - 6, cy - 10);
+			cairo_line_to(cr, cx + 9, cy);
+			cairo_line_to(cr, cx - 6, cy + 10);
+			cairo_close_path(cr);
+		} else {
+			/* two triangles and a bar: back to the left, on to the right */
+			double d = k == 0 ? -1 : 1;
+			for (int j = 0; j < 2; j++) {
+				double x0 = cx - d * 9 + d * j * 8;
+				cairo_move_to(cr, x0, cy - 7);
+				cairo_line_to(cr, x0 + d * 8, cy);
+				cairo_line_to(cr, x0, cy + 7);
+				cairo_close_path(cr);
+			}
+			cairo_rectangle(cr, cx + d * 8 - 1, cy - 7, 2, 14);
+		}
+		cairo_fill(cr);
+	}
+}
+
 static double banner_h(struct zt_server *server) {
 	return VOLUME_H + (server->media ? MEDIA_H : 0) + OUTPUT_H;
 }
@@ -15418,30 +15481,7 @@ static void draw_volume(struct zt_server *server) {
 		cairo_set_source_rgb(cr, grey2, grey2, grey2);
 		draw_text(cr, server->media_artist, FONT_REGULAR, 12.5, 16, y + 31, bx - 28, 0, false);
 		cairo_set_source_rgb(cr, ink, ink, ink);
-		for (int k = 0; k < 3; k++) {
-			double cx = bx + bw * k + bw / 2;
-			if (k == 1 && server->media_playing) {
-				cairo_rectangle(cr, cx - 7, cy - 9, 5, 18);
-				cairo_rectangle(cr, cx + 2, cy - 9, 5, 18);
-			} else if (k == 1) {
-				cairo_move_to(cr, cx - 6, cy - 10);
-				cairo_line_to(cr, cx + 9, cy);
-				cairo_line_to(cr, cx - 6, cy + 10);
-				cairo_close_path(cr);
-			} else {
-				/* two triangles and a bar: back to the left, on to the right */
-				double d = k == 0 ? -1 : 1;
-				for (int j = 0; j < 2; j++) {
-					double x0 = cx - d * 9 + d * j * 8;
-					cairo_move_to(cr, x0, cy - 7);
-					cairo_line_to(cr, x0 + d * 8, cy);
-					cairo_line_to(cr, x0, cy + 7);
-					cairo_close_path(cr);
-				}
-				cairo_rectangle(cr, cx + d * 8 - 1, cy - 7, 2, 14);
-			}
-			cairo_fill(cr);
-		}
+		media_buttons(cr, bx, bw, cy, server->media_playing);
 	}
 	/* where it plays: the output's name, and the way to the next one */
 	struct output_entry out[MAX_OUTPUTS];
@@ -18360,6 +18400,17 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 			}
 			if (server->pc_required) wlr_log(WLR_ERROR, "passcode: status stale, falling back to swipe");
 			lock_open(server);
+		} else if (!p->moved && !cancelled && lock_media_hit(server, p->x0, p->y0) >= 0) {
+			/* a tap on what is playing: the player, the lock stays */
+			static const char *const what[] = { "previous", "play-pause", "next" };
+			int k = lock_media_hit(server, p->x0, p->y0);
+			hap(server, HAP_TAP, HG_SYSTEM);
+			run_detached("playerctl", what[k], NULL, NULL);
+			if (k == 1) {
+				server->media_playing = !server->media_playing;	/* until it says so itself */
+				draw_lock_media(server);
+				damage(server);
+			}
 		} else if (!p->moved) {
 			/* a tap: it lifts a little and drops, to show which way it goes */
 			server->lock_y = -26.0f;
@@ -19796,6 +19847,10 @@ static void ctl_command(struct zt_server *server, char *line) {
 		server->media_playing = strcmp(f[0], "Playing") == 0;
 		snprintf(server->media_title, sizeof(server->media_title), "%s", server->media ? f[1] : "");
 		snprintf(server->media_artist, sizeof(server->media_artist), "%s", server->media ? f[2] : "");
+		if (server->width > 0 && server->lock_layer.tex && !retro_on(server)) {
+			draw_lock_media(server);
+			damage(server);
+		}
 		if (server->width > 0 && server->screen_on) {
 			if (server->media && server->media_playing && (!was || !played || new_track)) {
 				/* something started: the banner comes down to say what */
@@ -24723,6 +24778,9 @@ static void render_frame(struct zt_server *server) {
 			layer_draw(server, &server->lock_clock_layer, lock_dx,
 				server->lock_y + (float)LOCK_CLOCK_Y(server) - LOCK_LIFT * lift + lock_dy, 1.0f);
 		}
+		if (server->lock_media_layer.tex && server->media && !server->pc_pad && !lock_bar_turned) {
+			layer_draw(server, &server->lock_media_layer, 0, server->lock_y + (float)LOCK_MEDIA_Y, 1.0f);
+		}
 		if (server->lock_note_layer.tex && lift > 0.0f && !server->pc_pad) {
 			layer_draw(server, &server->lock_note_layer, lock_dx,
 				server->lock_y + (float)LOCK_NOTE_Y(server) + LOCK_LIFT * (1.0f - lift) + lock_dy, lift);
@@ -25872,6 +25930,8 @@ int main(int argc, char *argv[]) {
 	/* Messaging's Start tile: the unread count and the newest message,
 	 * whether or not Messaging is open (messages/ztmsgtiled.c) */
 	run_detached("sh", "-c", "pgrep -x ztmsgtiled >/dev/null || exec ztmsgtiled", NULL);
+	/* the weather where the phone is, every half hour, for Weather's tile */
+	run_detached("sh", "-c", "pgrep -x ztweatherd >/dev/null || exec ztweatherd", NULL);
 	/* whether Bluetooth is on, for its quick action (bluetoothd keeps it
 	 * across restarts) */
 	FILE *bt = popen("timeout 2 bluetoothctl show 2>/dev/null", "r");

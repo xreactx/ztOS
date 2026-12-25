@@ -131,7 +131,9 @@ static void menu_open_file(const char *path) {
 	GList *apps = g_app_info_get_all_for_type(mime_type);
 	for (GList *it = apps; it && n_handlers < MAX_HANDLERS; it = it->next) {
 		GAppInfo *app = it->data;
-		if (!g_app_info_should_show(app) || !g_app_info_supports_files(app)) continue;
+		/* (%f/%F or %u/%U: g_app_info_launch gives either a file; a player
+		 * such as Celluloid or mpv takes URIs, and was left out) */
+		if (!g_app_info_should_show(app) || !(g_app_info_supports_files(app) || g_app_info_supports_uris(app))) continue;
 		handlers[n_handlers++] = g_object_ref(app);
 	}
 	g_list_free_full(apps, g_object_unref);
