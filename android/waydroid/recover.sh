@@ -181,7 +181,12 @@ case $1 in
         [[ $# == 3 && $3 =~ ^[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ ]] || exit 2
         src=$(realpath -e -- "$2") || exit 2
         waydroid_data="$ZTOS_HOME/.local/share/waydroid/data"
-        [[ $src == "$ZTOS_HOME"/* && $src != "$waydroid_data"/* && -f $src && ! -L $src ]] || exit 2
+        # the user's files, Android's shared storage among them (Files'
+        # "Android downloads"), never an Android app's own data; and only a
+        # file the user can read (this copies it as root)
+        [[ $src == "$ZTOS_HOME"/* && ( $src != "$waydroid_data"/* || $src == "$waydroid_data"/media/0/* ) &&
+           -f $src && ! -L $src ]] || exit 2
+        runuser -u "$ZTOS_USER" -- test -r "$src" || exit 2
         (( $(stat -c %s -- "$src") <= 1024 * 1024 * 1024 )) || exit 2
         app_data="$waydroid_data/data/org.ztos.links"
         token=$(cat "$ZTOS_HOME/.config/ztos/link-bridge.token" 2>/dev/null) || exit 5

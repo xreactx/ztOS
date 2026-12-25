@@ -37,6 +37,12 @@ static int n_handlers;
 static char mime_type[256];
 static const char *menu_items[MAX_HANDLERS * 2 + 2];
 static char menu_labels[MAX_HANDLERS * 2][192];
+/* Home's places, first in it. Android's Download: what Android apps save
+ * (a browser's downloads, an app's exports), seen here as it is there. */
+static const char *const shortcut_dirs[] = { "Downloads", "Documents", "Pictures", "Music", "Videos", "Android/Download", "Android" };
+static const char *const shortcut_titles[] = { "Downloads", "Documents", "Pictures", "Music", "Videos", "Android downloads", "Android" };
+static const char *const shortcut_details[] = { "folder", "folder", "folder", "folder", "folder", "what Android apps saved", "Android apps' storage" };
+#define N_SHORTCUTS 7
 static int android_item = -1;	/* "open with Android app", where it is in the menu */
 static int share_item = -1;	/* "share with Android app" */
 static int menu_count;
@@ -346,11 +352,10 @@ static double render(cairo_t *cr, int page) {
 	y = zmc_field(cr, y, "location", shown);
 	if (strcmp(location, "/")) y = zmc_entry(cr, y, "  up", "parent folder", ACT_PARENT, 0);
 	if (!strcmp(location, home)) {
-		static const char *const dirs[] = { "Downloads", "Documents", "Pictures", "Music", "Videos", "Android" };
-		for (int i = 0; i < 6; i++) {
+		for (int i = 0; i < N_SHORTCUTS; i++) {
 			char path[PATH_SIZE]; struct stat st;
-			if (snprintf(path, sizeof(path), "%s/%s", home, dirs[i]) < (int)sizeof(path) && stat(path, &st) == 0 && S_ISDIR(st.st_mode))
-				y = zmc_entry(cr, y, dirs[i], i == 5 ? "Android apps' storage" : "folder", ACT_SHORTCUT, i);
+			if (snprintf(path, sizeof(path), "%s/%s", home, shortcut_dirs[i]) < (int)sizeof(path) && stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+				y = zmc_entry(cr, y, shortcut_titles[i], shortcut_details[i], ACT_SHORTCUT, i);
 		}
 	}
 	int end = file_offset + 100;
@@ -400,10 +405,9 @@ static void activate(int action, int arg) {
 	if (action == ACT_PARENT) { go_parent(); return; }
 	if (action == ACT_MORE) { file_offset += 100; zmc_turn(1); return; }
 	if (action == ACT_SHORTCUT) {
-		static const char *const dirs[] = { "Downloads", "Documents", "Pictures", "Music", "Videos", "Android" };
 		char path[PATH_SIZE];
-		if (arg < 0 || arg >= 6) return;
-		if (!join_path(home, dirs[arg], path) || stat(path, &(struct stat){0}) < 0) return;
+		if (arg < 0 || arg >= N_SHORTCUTS) return;
+		if (!join_path(home, shortcut_dirs[arg], path) || stat(path, &(struct stat){0}) < 0) return;
 		snprintf(location, sizeof(location), "%s", path);
 		scan_location(); zmc_turn(1); return;
 	}
