@@ -14,6 +14,7 @@
  * playing with this page in front.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -60,7 +61,7 @@ struct playlist { char *name; struct tracks t; };
 struct row { char letter; int track; };	/* a head if letter, a track otherwise */
 struct rows { struct row *v; int n; uint64_t rev; };
 
-static struct tracks saved, favs, recent, results, queue_t;
+static struct tracks saved, favs, recent, results, queue_t, local;
 static struct playlist lists[16];
 static int n_lists, open_list = -1;
 static struct rows lib_rows, fav_rows;
@@ -291,9 +292,64 @@ static void add_unique(struct tracks *to, const struct tracks *from) {
 	for (int i = 0; i < from->n; i++)
 		if (tracks_find(to, from->v[i].uri) < 0) tracks_add(to, &from->v[i]);
 }
+/* ---- the phone's own songs: ~/Music, and Android's Music folder ----
+ * Each file is a track whose uri is its path (the engine plays a bare path
+ * itself). Its name says what it is: "Artist - Title.mp3", or the title alone. */
+static bool audio_name(const char *n) {
+	const char *e = strrchr(n, '.');
+	static const char *const ext[] = { "mp3", "flac", "m4a", "ogg", "opus", "wav", "aac", "wma", "webm", NULL };
+	for (int i = 0; e && ext[i]; i++) if (!strcasecmp(e + 1, ext[i])) return true;
+	return false;
+}
+static void local_scan_dir(const char *dir, int depth) {
+	DIR *d = opendir(dir);
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d)) && local.n < 4000) {
+		if (e->d_name[0] == '.') continue;
+		char path[1024];
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		struct stat sb;
+		if (stat(path, &sb) != 0) continue;
+		if (S_ISDIR(sb.st_mode)) {
+			if (depth > 0) local_scan_dir(path, depth - 1);
+			continue;
+		}
+		if (!S_ISREG(sb.st_mode) || !audio_name(e->d_name)) continue;
+		char name[512];
+		snprintf(name, sizeof(name), "%s", e->d_name);
+		*strrchr(name, '.') = 0;
+		char *dash = strstr(name, " - ");
+		struct track t = { 0 };
+		t.uri = path;
+		if (dash) {
+			*dash = 0;
+			t.artist = name;
+			t.title = dash + 3;
+		} else {
+			t.artist = "";
+			t.title = name;
+		}
+		t.album = t.art = "";
+		if (tracks_find(&local, path) < 0) tracks_add(&local, &t);
+	}
+	closedir(d);
+}
+static void local_scan(void) {
+	const char *h = getenv("HOME");
+	char dir[512];
+	tracks_clear(&local);
+	snprintf(dir, sizeof(dir), "%s/Music", h ? h : "/tmp");
+	local_scan_dir(dir, 3);
+	snprintf(dir, sizeof(dir), "%s/Android/Music", h ? h : "/tmp");
+	local_scan_dir(dir, 3);
+}
+static bool is_local(const struct track *t) { return t->uri && t->uri[0] == '/'; }
+
 static void lib_rebuild(void) {
 	zmc_list_lock(true);
 	tracks_clear(&lib_all);
+	add_unique(&lib_all, &local);
 	add_unique(&lib_all, &saved);
 	add_unique(&lib_all, &favs);
 	for (int i = 0; i < n_lists; i++) add_unique(&lib_all, &lists[i].t);
@@ -919,7 +975,8 @@ static void menu_open(const struct track *t) {
 	n_menu = 0;
 	menu_add("play next", M_NEXT);
 	menu_add(tracks_find(&favs, t->uri) >= 0 ? "remove from favourites" : "add to favourites", M_FAV);
-	menu_add(tracks_find(&saved, t->uri) >= 0 ? "remove offline copy" : "save offline", tracks_find(&saved, t->uri) >= 0 ? M_UNSAVE : M_SAVE);
+	if (!is_local(t))	/* (a song of the phone's own is offline already) */
+		menu_add(tracks_find(&saved, t->uri) >= 0 ? "remove offline copy" : "save offline", tracks_find(&saved, t->uri) >= 0 ? M_UNSAVE : M_SAVE);
 	for (int i = 0; i < n_lists && n_menu < MENU_MAX; i++) {
 		char s[72];
 		snprintf(s, sizeof(s), "add to %s", lists[i].name);
@@ -1743,6 +1800,7 @@ int main(int argc, char **argv) {
 	}
 	signal(SIGPIPE, SIG_IGN);
 	lib_load();
+	local_scan();
 	lib_rebuild();
 	eng_connect();
 	if (eng_fd >= 0) { eng_cmd("{\"cmd\":\"get\"}"); eng_cmd("{\"cmd\":\"saved\"}"); }

@@ -6360,6 +6360,7 @@ static void live_signal(struct zt_server *server, char *args) {
  * nothing has to look for them. If the watch cannot be had, live_tick looks
  * every third second instead. */
 static void lock_notes_changed(struct zt_server *server);
+static void draw_lock_clock(struct zt_server *server);
 static int live_watch_readable(int fd, uint32_t mask, void *data) {
 	struct zt_server *server = data;
 	char buf[2048];
@@ -6374,6 +6375,10 @@ static int live_watch_readable(int fd, uint32_t mask, void *data) {
 	}
 	live_read(server);
 	lock_notes_changed(server);	/* (Messaging's and Phone's counts are on the lock) */
+	if (server->width && server->lock_layer.tex && !retro_on(server)) {
+		draw_lock_clock(server);	/* (and the weather, by the time) */
+		damage(server);
+	}
 	if (gone) {
 		/* the directory itself went: poll until it is back */
 		wl_event_source_remove(server->live_source);
@@ -8897,6 +8902,32 @@ static void draw_lock_clock(struct zt_server *server) {
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 156, 0, 0, false);
 	strftime(line, sizeof(line), "%B %-d", &tm);
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 120, 0, 0, false);
+	/* the weather, right of the time where it stands level with it: Weather's
+	 * tile's first line, "56° Cloudy" (ztweatherd), the degrees large over
+	 * the rest */
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char wpath[384], wl[160], weather[96] = "";
+	snprintf(wpath, sizeof(wpath), "%s/ztos-live/ztweather", runtime ? runtime : "/tmp");
+	FILE *wf = fopen(wpath, "r");
+	while (wf && fgets(wl, sizeof(wl), wf)) {
+		if (!strncmp(wl, "line=", 5)) {
+			wl[strcspn(wl, "\n")] = 0;
+			snprintf(weather, sizeof(weather), "%s", wl + 5);
+			break;
+		}
+	}
+	if (wf) fclose(wf);
+	char *space = strchr(weather, ' ');
+	if (space) {
+		*space = 0;
+		double W = view_w(server), time_w = text_width("00:00", FONT_LIGHT, 92) + 16 + 24;
+		double cond_w = text_width(space + 1, FONT_SEMILIGHT, 20), deg_w = text_width(weather, FONT_LIGHT, 52);
+		double right = W - 20, col_w = fmax(cond_w, deg_w);
+		if (right - col_w > time_w) {	/* (only where it fits beside the time) */
+			draw_text(cr, weather, FONT_LIGHT, 52, right - deg_w, H - 250, 0, 0, false);
+			draw_text(cr, space + 1, FONT_SEMILIGHT, 20, right - cond_w, H - 186, 0, 0, false);
+		}
+	}
 	zt_buffer_show(server, &server->lock_clock_layer, buffer, cr, view_w(server), LOCK_CLOCK_H);
 }
 

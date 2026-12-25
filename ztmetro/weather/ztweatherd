@@ -194,10 +194,93 @@ def fetch(lat, lon, u):
     url = ('https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f'
            '&current=temperature_2m,weather_code'
            '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+           '&minutely_15=precipitation&forecast_minutely_15=4'
            '&timezone=auto&forecast_days=7%s') % (lat, lon, '&temperature_unit=fahrenheit' if u == 'F' else '')
     req = urllib.request.Request(url, headers={'User-Agent': 'ztOS weather'})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
+
+
+ALERTED = CACHE / 'alerted'
+RAIN_QUIET = 3 * 3600
+
+
+def notify(title, text):
+    """a notification from Weather, which opens it when tapped"""
+    def clean(t):
+        return ' '.join(str(t).split()).replace('|', '/')[:200]
+    try:
+        fd = os.open(RUNTIME / 'ztmetro.ctl', os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            os.write(fd, ('notifyo ztweather|Weather|%s|%s\n' % (clean(title), clean(text))).encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def alerted():
+    """what has been said: rain=EPOCH, and the warnings' ids"""
+    rain, ids = 0, set()
+    try:
+        for line in ALERTED.read_text().splitlines():
+            if line.startswith('rain='):
+                rain = int(line[5:])
+            elif line:
+                ids.add(line)
+    except (OSError, ValueError):
+        pass
+    return rain, ids
+
+
+def rain_soon(data, state):
+    """dry now and rain within the next 45 minutes (a quarter hour's
+    0.2 mm or more): said once, and not again for three hours"""
+    try:
+        times = data['minutely_15']['time']
+        rain = [x or 0 for x in data['minutely_15']['precipitation']]
+    except (KeyError, TypeError):
+        return state
+    if not rain or rain[0] >= 0.1 or time.time() - state < RAIN_QUIET:
+        return state
+    for at, mm in list(zip(times, rain))[1:4]:
+        if mm >= 0.2:
+            hh, mi = int(at[11:13]), int(at[14:16])
+            notify('Rain soon', 'Rain is expected around %d:%02d %s.' %
+                   ((hh - 1) % 12 + 1, mi, 'AM' if hh < 12 else 'PM'))
+            return int(time.time())
+    return state
+
+
+def warnings(lat, lon, seen):
+    """the National Weather Service's warnings where the phone is (the
+    United States only; anywhere else it answers nothing): each said once"""
+    url = 'https://api.weather.gov/alerts/active?point=%.2f,%.2f' % (lat, lon)
+    req = urllib.request.Request(url, headers={'User-Agent': 'ztOS-weather/1.0',
+                                               'Accept': 'application/geo+json'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            features = json.load(r).get('features', [])
+    except (OSError, ValueError):
+        return seen
+    active = set()
+    for f in features:
+        p = f.get('properties', {})
+        aid = str(p.get('id', ''))
+        if not aid or p.get('severity') not in ('Extreme', 'Severe', 'Moderate'):
+            continue
+        active.add(aid)
+        if aid not in seen:
+            notify(p.get('event', 'Weather warning'), p.get('headline') or p.get('event', ''))
+    return active	# (forgotten once over: a new one of the same is said again)
+
+
+def alerts(data, lat, lon, u):
+    rain, seen = alerted()
+    rain = rain_soon(data, rain)
+    if u == 'F':	# (a US time zone, or set so: elsewhere nothing to ask)
+        seen = warnings(lat, lon, seen)
+    write(ALERTED, 'rain=%d\n' % rain + ''.join(i + '\n' for i in sorted(seen)))
 
 
 def tile(now, code, days, u, name):
@@ -230,6 +313,7 @@ def update():
     out += ['day=%s\t%d\t%.1f\t%.1f\t%d' % d for d in days]
     write(FORECAST, '\n'.join(out) + '\n')
     tile(now, code, days, u, where[2])
+    alerts(data, where[0], where[1], u)
     return True
 
 
