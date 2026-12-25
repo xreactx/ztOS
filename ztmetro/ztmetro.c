@@ -17001,12 +17001,13 @@ static void pc_submit(struct zt_server *server) {
 }
 
 /* the pad's geometry, in view points. Upright: the panel from 0.26 of the
- * height down, the keys across under the boxes. Landscape (a turned panel,
+ * height down, the keys across under the dots. Landscape (a turned panel,
  * whose view is too short for that): the panel over the whole view, the key
  * grid on the right half centred between the status row and the bottom, and
- * on the left "enter PIN" level with the grid's top, the boxes, the note,
- * and "emergency call" level with the grid's bottom. */
-struct pc_geo { double W, H, top, box_y, note_y, keys_y, kx, kw, kh, gap, em_x, em_y, em_w; bool land; };
+ * on the left the dots, the note, and "emergency call" level with the
+ * grid's bottom. The dots and the note are centred across the view upright,
+ * across the left half turned (cx, cw). */
+struct pc_geo { double W, H, top, box_y, note_y, keys_y, kx, kw, kh, gap, em_x, em_y, em_w, cx, cw; bool land; };
 static struct pc_geo pc_geo(struct zt_server *server) {
 	struct pc_geo g;
 	g.W = view_w(server);
@@ -17023,7 +17024,9 @@ static struct pc_geo pc_geo(struct zt_server *server) {
 		g.top = g.keys_y - 8 - 16;	/* (so that the text's capitals stand level with the grid's top) */
 		g.box_y = g.top + 62;	/* (the text, boxes and note spaced as upright) */
 		g.note_y = g.box_y + 46;
-		g.em_x = 24;
+		g.cx = 0;
+		g.cw = g.kx - 12;
+		g.em_x = round(g.cx + (g.cw - g.em_w) / 2);
 		g.em_y = g.keys_y + grid - 38 - 3;	/* (the button sits 3 into its 44 row) */
 		return g;
 	}
@@ -17035,6 +17038,8 @@ static struct pc_geo pc_geo(struct zt_server *server) {
 	g.kw = (g.W - 2 * 24 - 2 * g.gap) / 3;
 	g.em_y = g.keys_y + 4 * (g.kh + g.gap) + 4;
 	g.em_x = (g.W - g.em_w) / 2;
+	g.cx = 0;
+	g.cw = g.W;
 	return g;
 }
 
@@ -17066,11 +17071,13 @@ static void draw_pc(struct zt_server *server) {
 	cairo_rectangle(cr, 0, panel_top, W, H - panel_top);
 	cairo_fill(cr);
 	cairo_set_source_rgb(cr, 1, 1, 1);
-	draw_text(cr, "enter PIN", FONT_SEMILIGHT, 24, 24, g.top + 16, 0, 0, false);
+	/* (no "enter PIN": the dots say it) */
 	if (server->pc_note[0]) {
 		if (server->pc_note_err) cairo_set_source_rgb(cr, ar, ag, ab);
 		else cairo_set_source_rgb(cr, 0.65, 0.65, 0.65);
-		draw_text(cr, server->pc_note, FONT_REGULAR, 14, 24, g.note_y, 0, 0, false);
+		double nw = text_width(server->pc_note, FONT_REGULAR, 14);
+		if (nw > g.cw - 48) nw = g.cw - 48;
+		draw_text(cr, server->pc_note, FONT_REGULAR, 14, round(g.cx + (g.cw - nw) / 2), g.note_y, nw + 1, 0, false);
 	}
 	static const char *labels[PC_KEYS] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "delete", "0", "ok" };
 	for (int i = 0; i < PC_KEYS; i++) {
@@ -17092,19 +17099,27 @@ static void draw_pc(struct zt_server *server) {
 	if (server->pc_pressed == PC_EMERGENCY) cairo_set_source_rgb(cr, 0, 0, 0);
 	draw_text(cr, "emergency call", FONT_SEMILIGHT, 17, g.em_x, g.em_y + 3, ew, 38, true);
 	zt_buffer_show(server, &server->pc_layer, buffer, cr, W, H);
-	/* the boxes, a layer of their own: they shake without a redraw */
+	/* the dots, a layer of their own: they shake without a redraw. Filled
+	 * in the accent as digits are typed, rings before. */
 	struct zt_buffer *bb = zt_buffer_create(server, W, 40, &cr);
 	int n = server->pc_length > 0 ? server->pc_length : 4, typed = (int)strlen(server->pc_typed);
-	double bw = 22, bgap = 10, bx = 24;
+	double d = 18, bgap = 16, total = n * d + (n - 1) * bgap;
+	if (total > g.cw - 48 && n > 1) {	/* (a long PIN: closer together) */
+		bgap = fmax(6, (g.cw - 48 - n * d) / (n - 1));
+		total = n * d + (n - 1) * bgap;
+	}
+	double bx = g.cx + (g.cw - total) / 2;
 	for (int i = 0; i < n; i++) {
+		double cx = bx + i * (d + bgap) + d / 2;
 		if (i < typed) {
 			cairo_set_source_rgb(cr, ar, ag, ab);
-			cairo_rectangle(cr, bx + i * (bw + bgap), 4, bw, 30);
+			cairo_arc(cr, cx, 19, d / 2, 0, 2 * M_PI);
 			cairo_fill(cr);
 		} else {
 			cairo_set_source_rgb(cr, 1, 1, 1);
 			cairo_set_line_width(cr, 2);
-			cairo_rectangle(cr, bx + i * (bw + bgap) + 1, 5, bw - 2, 28);
+			cairo_new_sub_path(cr);
+			cairo_arc(cr, cx, 19, d / 2 - 1, 0, 2 * M_PI);
 			cairo_stroke(cr);
 		}
 	}
