@@ -12,7 +12,9 @@ phone), and writes
 The place: the GPS (ztos-gnss-gate's 127.0.0.1:10110, whose last fix it is
 handed at once; a new fix is waited for at most a minute and a half, every
 six hours), else the last one kept (rounded, in ~/.local/share/ztmetro/
-weather-place), else the city of the phone's time zone. Degrees: Fahrenheit
+weather-place), else the city of the phone's time zone. The town's name
+(the tile's title, Weather's) is OpenStreetMap Nominatim's for the same
+rounded place, asked when it changes. Degrees: Fahrenheit
 where the time zone is in the United States, else Celsius, or as
 ~/.config/ztmetro/weather has it ("unit = f" or "unit = c").
 
@@ -125,6 +127,23 @@ def gps_fix(wait=90):
     return None
 
 
+def place_name(lat, lon):
+    """the town at a rounded place, from OpenStreetMap's Nominatim (sent the
+    same rounded place as Open-Meteo, only when it changes), or '' """
+    url = ('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14'
+           '&lat=%.2f&lon=%.2f&accept-language=en') % (lat, lon)
+    req = urllib.request.Request(url, headers={'User-Agent': 'ztOS-weather/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            address = json.load(r).get('address', {})
+    except (OSError, ValueError):
+        return ''
+    for key in ('city', 'town', 'village', 'municipality', 'hamlet', 'suburb', 'county'):
+        if address.get(key):
+            return str(address[key]).replace('\t', ' ').replace('\n', ' ')[:60]
+    return ''
+
+
 def kept_place():
     try:
         f = PLACE.read_text().split('\t')
@@ -139,13 +158,18 @@ def place():
         fix = gps_fix()
         if fix:
             lat, lon = round(fix[0], 2), round(fix[1], 2)
-            zone = zone_place()
-            name = kept[2] if kept and abs(kept[0] - lat) < 0.2 and abs(kept[1] - lon) < 0.2 else ''
-            if not name and zone and abs(zone[0] - lat) < 0.5 and abs(zone[1] - lon) < 0.5:
-                name = zone[2]
+            # the name kept while the place has not moved; asked again when it has
+            same = kept and abs(kept[0] - lat) < 0.005 and abs(kept[1] - lon) < 0.005
+            name = kept[2] if same and kept[2] else place_name(lat, lon)
             write(PLACE, '%.2f\t%.2f\t%s\t%d\n' % (lat, lon, name, time.time()))
             return lat, lon, name
     if kept:
+        if not kept[2]:
+            # (kept before names were asked for, or the lookup failed)
+            name = place_name(kept[0], kept[1])
+            if name:
+                write(PLACE, '%.2f\t%.2f\t%s\t%d\n' % (kept[0], kept[1], name, kept[3]))
+                return kept[0], kept[1], name
         return kept[0], kept[1], kept[2]
     zone = zone_place()
     return (round(zone[0], 2), round(zone[1], 2), zone[2]) if zone else None
@@ -176,8 +200,8 @@ def fetch(lat, lon, u):
         return json.load(r)
 
 
-def tile(now, code, days, u):
-    lines = ['title=Weather', 'line=%d° %s' % (round(now), condition(code))]
+def tile(now, code, days, u, name):
+    lines = ['title=%s' % (name or 'Weather'), 'line=%d° %s' % (round(now), condition(code))]
     if days:
         lines.append('line=High %d° Low %d°' % (round(days[0][2]), round(days[0][3])))
     if len(days) > 1:
@@ -205,7 +229,7 @@ def update():
            'now=%.1f' % now, 'code=%d' % code]
     out += ['day=%s\t%d\t%.1f\t%.1f\t%d' % d for d in days]
     write(FORECAST, '\n'.join(out) + '\n')
-    tile(now, code, days, u)
+    tile(now, code, days, u, where[2])
     return True
 
 

@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "zrnmetrocore.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
@@ -97,7 +98,11 @@ static void refresh(void) {
 static double render(cairo_t *cr, int page) {
 	(void)page;
 	load();
-	double y = zmc_header(cr, "weather");
+	/* the town's name as the title (Metro's lower case), as the tile has it */
+	char title[96];
+	snprintf(title, sizeof(title), "%s", place[0] ? place : "weather");
+	for (char *c = title; *c; c++) *c = (char)tolower((unsigned char)*c);
+	double y = zmc_header(cr, title);
 	double w = zmc.width - 2 * MARGIN;
 	if (now_code < 0) {
 		zmc_fg(cr);
@@ -117,8 +122,7 @@ static double render(cairo_t *cr, int page) {
 	if (n_days) {
 		cairo_set_source_rgba(cr, ((zmc_fg_color() >> 16) & 0xff) / 255.0, ((zmc_fg_color() >> 8) & 0xff) / 255.0,
 			(zmc_fg_color() & 0xff) / 255.0, 0.65);
-		snprintf(text, sizeof(text), "high %d°  low %d°%s%s", (int)lround(days[0].high), (int)lround(days[0].low),
-			place[0] ? "  ·  " : "", place);
+		snprintf(text, sizeof(text), "high %d°  low %d°", (int)lround(days[0].high), (int)lround(days[0].low));
 		zmc_text_line(cr, text, FONT_REGULAR, 16, MARGIN, y, w);
 		y += 26;
 	}

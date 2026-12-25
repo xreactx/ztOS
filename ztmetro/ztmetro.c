@@ -9295,20 +9295,40 @@ static void shade_tile_rect(struct zt_server *server, int index, double *x, doub
 	*y = SHADE_TOP + (index / 4) * (*h + SHADE_GAP);
 }
 
-static double shade_links_y(struct zt_server *server) {
+/* What is playing, under the quick actions while there is a player: the
+ * track and who it is by, and back, play or pause, on to the right, as the
+ * volume banner has them (SHADE_MEDIA_H high, from shade_media_y). */
+#define SHADE_MEDIA_H 60
+#define SHADE_MEDIA_BW 46
+static bool shade_media_shown(struct zt_server *server) {
+	return server->media && server->desk_shade_entry < 0;
+}
+static double shade_media_y(struct zt_server *server) {
 	double x, y, w, h;
 	shade_tile_rect(server, 4, &x, &y, &w, &h);
-	return y + h + 12;
+	return y + h + 6;
+}
+
+static double shade_links_y(struct zt_server *server) {
+	return shade_media_y(server) + 6 + (shade_media_shown(server) ? SHADE_MEDIA_H : 0);
 }
 
 /* What is at (x, y) of the panel: 0..7 a quick action, 8 CLEAR ALL,
- * 9 ALL SETTINGS, 10 the bar along the bottom, 20.. a notification, -1 nothing. */
+ * 9 ALL SETTINGS, 10 the bar along the bottom, 11..13 what is playing's back,
+ * play or pause, and on, 20.. a notification, -1 nothing. */
 static int shade_hit(struct zt_server *server, double x, double y) {
 	for (int i = 0; i < 8 && server->desk_shade_entry < 0; i++) {	/* desk: no actions under an entry's data */
 		double tx, ty, tw, th;
 		shade_tile_rect(server, i, &tx, &ty, &tw, &th);
 		if (x >= tx && x < tx + tw && y >= ty && y < ty + th) {
 			return i;
+		}
+	}
+	if (shade_media_shown(server)) {
+		double my = shade_media_y(server), bx = server->width - 10 - 3 * SHADE_MEDIA_BW;
+		if (y >= my && y < my + SHADE_MEDIA_H && x >= bx) {
+			int k = (int)((x - bx) / SHADE_MEDIA_BW);
+			return 11 + (k > 2 ? 2 : k);
 		}
 	}
 	double links = shade_links_y(server);
@@ -9613,6 +9633,9 @@ static uint64_t shade_panel_sig_gen(struct zt_server *server, uint64_t gen) {
 	s = s * 31 + (uint64_t)server->orient;
 	s = s * 31 + (uint64_t)server->width * 7 + (uint64_t)server->height;
 	s = s * 31 + (uint64_t)(server->desk_shade_entry + 1) + server->desk_info_sig;	/* desk */
+	s = s * 31 + (uint64_t)server->media * 2 + (uint64_t)server->media_playing;	/* what is playing */
+	for (const char *c = server->media_title; *c; c++) s = s * 31 + (unsigned char)*c;
+	for (const char *c = server->media_artist; *c; c++) s = s * 31 + (unsigned char)*c;
 	return s | 1;
 }
 static uint64_t shade_panel_sig(struct zt_server *server) {
@@ -9727,6 +9750,18 @@ static void draw_shade(struct zt_server *server) {
 		cairo_restore(cr);
 	}
 
+	if (shade_media_shown(server)) {
+		double my = shade_media_y(server), bx = server->width - 10 - 3 * SHADE_MEDIA_BW;
+		bool light = shell_light(server);
+		set_rgb(cr, shell_fg_color(server));
+		draw_text(cr, server->media_title[0] ? server->media_title : "Unknown", FONT_SEMIBOLD, 14.5,
+			14, my + 8, bx - 24, 0, false);
+		if (light) cairo_set_source_rgb(cr, 0.40, 0.40, 0.40);
+		else cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
+		draw_text(cr, server->media_artist, FONT_REGULAR, 13, 14, my + 30, bx - 24, 0, false);
+		set_rgb(cr, shell_fg_color(server));
+		media_buttons(cr, bx, SHADE_MEDIA_BW, my + SHADE_MEDIA_H / 2.0, server->media_playing);
+	}
 	double links = shade_links_y(server);
 	bool desk_entry = server->desk_shade_entry >= 0;	/* desk: an entry's data, nothing else under it */
 	set_rgb(cr, shell_fg_color(server));
@@ -13270,6 +13305,18 @@ static void note_invoke(uint32_t nid) {
 }
 
 static void shade_activate(struct zt_server *server, int index) {
+	if (index >= 11 && index <= 13) {
+		/* what is playing: back, play or pause, on */
+		static const char *const what[] = { "previous", "play-pause", "next" };
+		hap(server, HAP_TAP, HG_SYSTEM);
+		run_detached("playerctl", what[index - 11], NULL, NULL);
+		if (index == 12) {
+			server->media_playing = !server->media_playing;	/* until it says so itself */
+			draw_shade(server);
+			damage(server);
+		}
+		return;
+	}
 	if (index >= 8) {
 		hap(server, HAP_TICK, HG_SYSTEM);
 	}
@@ -19849,6 +19896,10 @@ static void ctl_command(struct zt_server *server, char *line) {
 		snprintf(server->media_artist, sizeof(server->media_artist), "%s", server->media ? f[2] : "");
 		if (server->width > 0 && server->lock_layer.tex && !retro_on(server)) {
 			draw_lock_media(server);
+			damage(server);
+		}
+		if (server->width > 0 && (server->shade_open || server->shade_h > 0.1f)) {
+			draw_shade(server);	/* (its strip of what is playing) */
 			damage(server);
 		}
 		if (server->width > 0 && server->screen_on) {

@@ -310,6 +310,21 @@ static struct app *app_holding(pid_t pid) {
 	return NULL;
 }
 
+/* The app a stream with no process id belongs to: the one whose id (its
+ * Wayland app id) is the stream's application.name, case aside. */
+static struct app *app_named(const char *obj) {
+	const char *key = strstr(obj, "\"application.name\":\"");
+	if (!key) return NULL;
+	key += 20;
+	const char *end = strchr(key, '"');
+	if (!end || end == key) return NULL;
+	for (int i = 0; i < n_apps; i++) {
+		size_t n = strlen(apps[i].id);
+		if (n == (size_t)(end - key) && !strncasecmp(apps[i].id, key, n)) return &apps[i];
+	}
+	return NULL;
+}
+
 /* --- a call in Waydroid ---------------------------------------------------- *
  * A WhatsApp (or any) call in Android opens the microphone through Waydroid's
  * audio HAL: a source-output named "Waydroid", next to its playing
@@ -423,6 +438,15 @@ static void audio_scan(void) {
 			}
 			if (strstr(obj, "\"corked\":false") && pidkey) {
 				struct app *a = app_holding(atoi(pidkey + 26));
+				if (a) {
+					a->audio = true;
+					a->audio_until = 0;
+				}
+			} else if (strstr(obj, "\"corked\":false")) {
+				/* no process id: Celluloid's stream (mpv's PipeWire output)
+				 * has none, and the music stuttered once its 30 s were up.
+				 * Its application.name is the app's id, as ztMETRO has it */
+				struct app *a = app_named(obj);
 				if (a) {
 					a->audio = true;
 					a->audio_until = 0;
