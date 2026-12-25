@@ -92,36 +92,45 @@ for attempt in 1 2; do
             echo "$opened"
             exit 0
         fi
-    elif [[ -z $view_file ]] && "$responsive" && sudo -n /usr/local/libexec/ztos-waydroid-recover ready &&
-       { if [[ -n $install_apk ]]; then sudo -n /usr/local/libexec/ztos-waydroid-recover install "$install_apk"; elif [[ -n $remove_package ]]; then sudo -n /usr/local/libexec/ztos-waydroid-recover remove "$remove_package"; else timeout 20 waydroid app launch "$package"; fi; }; then
+    elif [[ -z $view_file && ( -n $install_apk || -n $remove_package ) ]] && "$responsive" &&
+         sudo -n /usr/local/libexec/ztos-waydroid-recover ready; then
         printf '%s\n' "$compositor_generation" > "$session_generation"
-        if [[ -n $install_apk || -n $remove_package ]]; then
-            for ((i=0; i<3; i++)); do
-                if apps=$(timeout 5 waydroid app list) && grep -q "^packageName: " <<< "$apps"; then
-                    if [[ -n $install_apk ]] && grep -Fqx "packageName: $package" <<< "$apps"; then exit 0; fi
-                    if [[ -n $remove_package ]] && ! grep -Fqx "packageName: $package" <<< "$apps"; then exit 0; fi
-                fi
-                sleep 1
-            done
-            echo "Waydroid did not confirm package operation for $package." >&2
+        status=0
+        if [[ -n $install_apk ]]; then
+            sudo -n /usr/local/libexec/ztos-waydroid-recover install "$install_apk" || status=$?
         else
-            # A different app or the boot surface can already count as a window.
-            # Keep the launch marker until ztMETRO has shown this package.
-            for ((i=0; i<20; i++)); do
-                if [[ -p $XDG_RUNTIME_DIR/ztmetro.ctl ]]; then
-                    timeout 1 bash -c 'printf "focus waydroid.%s\n" "$1" > "$2"' _ \
-                        "$package" "$XDG_RUNTIME_DIR/ztmetro.ctl" || true
-                    if [[ -r $XDG_RUNTIME_DIR/ztos-waydroid-visible ]] &&
-                       [[ $(cat "$XDG_RUNTIME_DIR/ztos-waydroid-visible") == "$package" ]]; then
-                        exit 0
-                    fi
-                elif timeout 3 waydroid prop get waydroid.open_windows | grep -Eq '^[1-9][0-9]*$'; then
+            sudo -n /usr/local/libexec/ztos-waydroid-recover remove "$remove_package" || status=$?
+        fi
+        # waydroid's answer is not always its last word: Android's own list
+        # of packages is (a slow removal is still a removal)
+        for ((i=0; i<15; i++)); do
+            if apps=$(timeout 5 waydroid app list) && grep -q "^packageName: " <<< "$apps"; then
+                if [[ -n $install_apk ]] && grep -Fqx "packageName: $package" <<< "$apps"; then exit 0; fi
+                if [[ -n $remove_package ]] && ! grep -Fqx "packageName: $package" <<< "$apps"; then exit 0; fi
+            fi
+            sleep 1
+        done
+        echo "Waydroid did not confirm package operation for $package (status $status)." >&2
+        exit 6	# (never a restart: see below)
+    elif [[ -z $view_file ]] && "$responsive" && sudo -n /usr/local/libexec/ztos-waydroid-recover ready &&
+       timeout 20 waydroid app launch "$package"; then
+        printf '%s\n' "$compositor_generation" > "$session_generation"
+        # A different app or the boot surface can already count as a window.
+        # Keep the launch marker until ztMETRO has shown this package.
+        for ((i=0; i<20; i++)); do
+            if [[ -p $XDG_RUNTIME_DIR/ztmetro.ctl ]]; then
+                timeout 1 bash -c 'printf "focus waydroid.%s\n" "$1" > "$2"' _ \
+                    "$package" "$XDG_RUNTIME_DIR/ztmetro.ctl" || true
+                if [[ -r $XDG_RUNTIME_DIR/ztos-waydroid-visible ]] &&
+                   [[ $(cat "$XDG_RUNTIME_DIR/ztos-waydroid-visible") == "$package" ]]; then
                     exit 0
                 fi
-                sleep 1
-            done
-            echo "No visible Waydroid window for $package." >&2
-        fi
+            elif timeout 3 waydroid prop get waydroid.open_windows | grep -Eq '^[1-9][0-9]*$'; then
+                exit 0
+            fi
+            sleep 1
+        done
+        echo "No visible Waydroid window for $package." >&2
     fi
     if [[ $attempt == 1 ]]; then
         timeout 25 waydroid session stop || true

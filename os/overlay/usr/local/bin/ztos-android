@@ -724,7 +724,13 @@ def main():
         metadata = application(registry, args.package, args.runtime)
         runtime = metadata.get('runtime', 'atl')
         if runtime == 'waydroid':
-            subprocess.run(['ztos-waydroid-launch', '--remove', args.package], check=True)
+            if subprocess.run(['ztos-waydroid-launch', '--remove', args.package],
+                              stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                runtime_dir = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/'+str(os.getuid())))
+                pipe_message(runtime_dir/'ztmetro.ctl', 'notify Android apps|'+
+                             metadata.get('name', args.package).replace('|', '/')[:80]+
+                             '|Android did not uninstall it. Try again in a moment.')
+                raise SystemExit('Android did not uninstall '+args.package)
         del registry[registry_key(args.package, runtime)]
         (Path(os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share')))/'applications'/
          ('ztos-android-'+args.package+'-'+runtime+'.desktop')).unlink(missing_ok=True)

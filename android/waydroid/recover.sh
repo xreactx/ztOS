@@ -135,7 +135,14 @@ case $1 in
     remove)
         [[ $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] || exit 2
         ztos_as_user WAYLAND_DISPLAY=wayland-0 \
-            timeout 60 waydroid app remove "$2"
+            timeout 60 waydroid app remove "$2" || true
+        # Waydroid's removal fails for some apps ("Failed with code: -1",
+        # one another store installed) and says nothing of it: Android's own
+        # package manager then, and its list is the answer
+        installed() { android_sh 'cmd package list packages "$1" | grep -Fqx "package:$1"' _ "$1"; }
+        installed "$2" || exit 0
+        android_sh 'cmd package uninstall "$1"' _ "$2" >/dev/null 2>&1 || true
+        ! installed "$2"
         ;;
     # An app Android still has, back in front (ztmetro's switcher, a card
     # whose window Android took away): its task brought forward as a home
