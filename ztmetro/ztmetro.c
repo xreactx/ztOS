@@ -811,6 +811,8 @@ struct zt_server {
 	struct zt_layer lock_layer, keypop_layer;
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
 	struct zt_layer lock_media_layer;	/* what is playing, under the lock's status row (draw_lock_media) */
+	struct zt_layer lock_weather_layer;	/* the weather, in the top right under the row (draw_lock_weather) */
+	double lock_weather_w;			/* how wide it is; 0 while there is none */
 	struct zt_layer lock_status_layer;	/* the Metro lock's status row, a layer over its photo */
 	/* wallpapers (config start_wallpaper, lock_wallpaper): Start's photo
 	 * as a texture taller than the screen for its parallax, the lock
@@ -6360,7 +6362,8 @@ static void live_signal(struct zt_server *server, char *args) {
  * nothing has to look for them. If the watch cannot be had, live_tick looks
  * every third second instead. */
 static void lock_notes_changed(struct zt_server *server);
-static void draw_lock_clock(struct zt_server *server);
+static void draw_lock_weather(struct zt_server *server);
+static void draw_lock_media(struct zt_server *server);
 static int live_watch_readable(int fd, uint32_t mask, void *data) {
 	struct zt_server *server = data;
 	char buf[2048];
@@ -6376,7 +6379,8 @@ static int live_watch_readable(int fd, uint32_t mask, void *data) {
 	live_read(server);
 	lock_notes_changed(server);	/* (Messaging's and Phone's counts are on the lock) */
 	if (server->width && server->lock_layer.tex && !retro_on(server)) {
-		draw_lock_clock(server);	/* (and the weather, by the time) */
+		draw_lock_weather(server);	/* (Weather's, in the lock's corner) */
+		draw_lock_media(server);	/* (which keeps left of it) */
 		damage(server);
 	}
 	if (gone) {
@@ -8902,32 +8906,6 @@ static void draw_lock_clock(struct zt_server *server) {
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 156, 0, 0, false);
 	strftime(line, sizeof(line), "%B %-d", &tm);
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 120, 0, 0, false);
-	/* the weather, right of the time where it stands level with it: Weather's
-	 * tile's first line, "56° Cloudy" (ztweatherd), the degrees large over
-	 * the rest */
-	const char *runtime = getenv("XDG_RUNTIME_DIR");
-	char wpath[384], wl[160], weather[96] = "";
-	snprintf(wpath, sizeof(wpath), "%s/ztos-live/ztweather", runtime ? runtime : "/tmp");
-	FILE *wf = fopen(wpath, "r");
-	while (wf && fgets(wl, sizeof(wl), wf)) {
-		if (!strncmp(wl, "line=", 5)) {
-			wl[strcspn(wl, "\n")] = 0;
-			snprintf(weather, sizeof(weather), "%s", wl + 5);
-			break;
-		}
-	}
-	if (wf) fclose(wf);
-	char *space = strchr(weather, ' ');
-	if (space) {
-		*space = 0;
-		double W = view_w(server), time_w = text_width("00:00", FONT_LIGHT, 92) + 16 + 24;
-		double cond_w = text_width(space + 1, FONT_SEMILIGHT, 20), deg_w = text_width(weather, FONT_LIGHT, 52);
-		double right = W - 20, col_w = fmax(cond_w, deg_w);
-		if (right - col_w > time_w) {	/* (only where it fits beside the time) */
-			draw_text(cr, weather, FONT_LIGHT, 52, right - deg_w, H - 250, 0, 0, false);
-			draw_text(cr, space + 1, FONT_SEMILIGHT, 20, right - cond_w, H - 186, 0, 0, false);
-		}
-	}
 	zt_buffer_show(server, &server->lock_clock_layer, buffer, cr, view_w(server), LOCK_CLOCK_H);
 }
 
@@ -8981,16 +8959,53 @@ static void media_buttons(cairo_t *cr, double bx, double bw, double cy, bool pla
 #define LOCK_MEDIA_Y ((double)STATUS_H + 18)
 #define LOCK_MEDIA_H 110.0
 #define LOCK_MEDIA_BW 64.0
+/* The weather in the lock's top right corner, under the clock of its status
+ * row: Weather's tile line, "56° Cloudy" (ztweatherd), the degrees large
+ * over the rest, both to the right edge. What is playing keeps left of it. */
+#define LOCK_WEATHER_H 90.0
+static void draw_lock_weather(struct zt_server *server) {
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char path[384], l[160], weather[96] = "";
+	snprintf(path, sizeof(path), "%s/ztos-live/ztweather", runtime ? runtime : "/tmp");
+	FILE *f = fopen(path, "r");
+	while (f && fgets(l, sizeof(l), f)) {
+		if (!strncmp(l, "line=", 5)) {
+			l[strcspn(l, "\n")] = 0;
+			snprintf(weather, sizeof(weather), "%s", l + 5);
+			break;
+		}
+	}
+	if (f) fclose(f);
+	char *space = strchr(weather, ' ');
+	server->lock_weather_w = 0;
+	if (!space) return;
+	*space = 0;
+	const char *cond = space + 1;
+	double W = view_w(server), right = W - 20;
+	double deg_w = text_width(weather, FONT_LIGHT, 46);
+	double cond_w = fmin(text_width(cond, FONT_SEMILIGHT, 17), W / 2 - 20);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, W, LOCK_WEATHER_H, &cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_text(cr, weather, FONT_LIGHT, 46, right - deg_w, -8, 0, 0, false);
+	cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+	draw_text(cr, cond, FONT_SEMILIGHT, 17, right - cond_w, 52, cond_w, 0, false);
+	zt_buffer_show(server, &server->lock_weather_layer, buffer, cr, W, LOCK_WEATHER_H);
+	server->lock_weather_w = fmax(deg_w, cond_w);
+}
+
 static void draw_lock_media(struct zt_server *server) {
 	if (!server->media) return;	/* (drawn over only while there is a player) */
 	cairo_t *cr;
 	double W = view_w(server);
+	/* (left of the weather, when there is weather) */
+	double text_w = W - 40 - (server->lock_weather_w > 0 ? server->lock_weather_w + 16 : 0);
 	struct zt_buffer *buffer = zt_buffer_create(server, W, LOCK_MEDIA_H, &cr);
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	draw_text(cr, server->media_title[0] ? server->media_title : "Unknown", FONT_SEMIBOLD, 19,
-		20, 0, W - 40, 0, false);
+		20, 0, text_w, 0, false);
 	cairo_set_source_rgba(cr, 1, 1, 1, 0.75);
-	draw_text(cr, server->media_artist, FONT_REGULAR, 15, 20, 28, W - 40, 0, false);
+	draw_text(cr, server->media_artist, FONT_REGULAR, 15, 20, 28, text_w, 0, false);
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	media_buttons(cr, 20 - (LOCK_MEDIA_BW - 30) / 2, LOCK_MEDIA_BW, 80, server->media_playing);
 	zt_buffer_show(server, &server->lock_media_layer, buffer, cr, W, LOCK_MEDIA_H);
@@ -9125,6 +9140,7 @@ static void draw_lock(struct zt_server *server) {
 	 * that a notification arriving moves them without redrawing the photo */
 	draw_lock_clock(server);
 	draw_lock_notes(server);
+	draw_lock_weather(server);	/* (first: what is playing keeps left of it) */
 	draw_lock_media(server);
 	lock_lift_sync(server, false);
 }
@@ -24859,6 +24875,9 @@ static void render_frame(struct zt_server *server) {
 		if (server->lock_clock_layer.tex && !server->pc_pad) {
 			layer_draw(server, &server->lock_clock_layer, lock_dx,
 				server->lock_y + (float)LOCK_CLOCK_Y(server) - LOCK_LIFT * lift + lock_dy, 1.0f);
+		}
+		if (server->lock_weather_layer.tex && server->lock_weather_w > 0 && !server->pc_pad && !lock_bar_turned) {
+			layer_draw(server, &server->lock_weather_layer, 0, server->lock_y + (float)LOCK_MEDIA_Y, 1.0f);
 		}
 		if (server->lock_media_layer.tex && server->media && !server->pc_pad && !lock_bar_turned) {
 			layer_draw(server, &server->lock_media_layer, 0, server->lock_y + (float)LOCK_MEDIA_Y, 1.0f);
