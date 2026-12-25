@@ -6358,6 +6358,7 @@ static void live_signal(struct zt_server *server, char *args) {
 /* ztos-live/ is watched, so that a file written there shows at once and
  * nothing has to look for them. If the watch cannot be had, live_tick looks
  * every third second instead. */
+static void lock_notes_changed(struct zt_server *server);
 static int live_watch_readable(int fd, uint32_t mask, void *data) {
 	struct zt_server *server = data;
 	char buf[2048];
@@ -6371,6 +6372,7 @@ static int live_watch_readable(int fd, uint32_t mask, void *data) {
 		}
 	}
 	live_read(server);
+	lock_notes_changed(server);	/* (Messaging's and Phone's counts are on the lock) */
 	if (gone) {
 		/* the directory itself went: poll until it is back */
 		wl_event_source_remove(server->live_source);
@@ -8670,8 +8672,28 @@ static void plug_over(struct zt_server *server, float oy, bool lock) {
 	}
 }
 
+/* A live tile's count (ztos-live/KEY's count=), 0 for none: whether or not
+ * the tile is pinned. */
+static int live_count(const char *key) {
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	char path[384], line[300];
+	snprintf(path, sizeof(path), "%s/ztos-live/%s", runtime ? runtime : "/tmp", key);
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	int count = 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (!strncmp(line, "count=", 6)) count = atoi(line + 6);
+	}
+	fclose(f);
+	return count > 0 ? count : 0;
+}
+
 /* The apps with notifications waiting, newest first, and how many each has:
- * the lock screen's row of marks. Returns how many apps (at most cap). */
+ * the lock screen's row of marks. Returns how many apps (at most cap).
+ * Messaging's unread texts and Phone's missed calls count as their tiles
+ * have them (ztmsgtiled), as many as their notifications if more: a text
+ * read elsewhere goes, and one left unread stays after its notification is
+ * cleared. */
 static int note_apps(struct zt_server *server, const char **names, int *counts, int cap) {
 	int n = 0;
 	for (int i = 0; i < server->n_notes; i++) {
@@ -8683,6 +8705,20 @@ static int note_apps(struct zt_server *server, const char **names, int *counts, 
 		} else if (n < cap) {
 			names[n] = app;
 			counts[n++] = 1;
+		}
+	}
+	static const struct { const char *app, *key; } TILES[] = {
+		{ "Messaging", "ztmessages" }, { "Phone", "ztphone" },
+	};
+	for (size_t t = 0; t < sizeof(TILES) / sizeof(TILES[0]); t++) {
+		int count = live_count(TILES[t].key);
+		int k = 0;
+		while (k < n && strcmp(names[k], TILES[t].app) != 0) k++;
+		if (k < n) {
+			if (count > counts[k]) counts[k] = count;
+		} else if (count > 0 && n < cap) {
+			names[n] = TILES[t].app;
+			counts[n++] = count;
 		}
 	}
 	return n;

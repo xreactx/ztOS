@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Photos: the pictures in ~/Pictures (the camera roll among them) and
- * ~/Downloads as a grid, and one picture at a time full screen, as Windows
+ * Photos: the pictures in ~/Pictures (the camera roll among them),
+ * ~/Downloads and Android's (its DCIM, Pictures and Download) as a grid, and one picture at a time full screen, as Windows
  * Phone's Photos hub: a swipe across goes to the next or the one before, two
  * fingers zoom in (a double tap too), one finger moves a zoomed picture about.
  *
@@ -393,6 +393,15 @@ static void scan_all(void) {
 	scan(dir, 3);
 	snprintf(dir, sizeof(dir), "%s/Downloads", home);
 	scan(dir, 1);
+	/* Android's: its camera's and apps' pictures, and what its apps saved
+	 * (Files' "Android downloads"); hidden folders, .thumbnails among them,
+	 * are not looked in */
+	snprintf(dir, sizeof(dir), "%s/Android/DCIM", home);
+	scan(dir, 3);
+	snprintf(dir, sizeof(dir), "%s/Android/Pictures", home);
+	scan(dir, 3);
+	snprintf(dir, sizeof(dir), "%s/Android/Download", home);
+	scan(dir, 1);
 	qsort(items, n_items, sizeof(items[0]), newest_first);
 }
 
@@ -496,7 +505,7 @@ static double render(cairo_t *cr, int page) {
 	double y = zmc_header(cr, pick_file ? "choose a picture" : "pictures");
 	if (!n_items) {
 		zmc_fg(cr);
-		return y + 10 + zmc_text(cr, "There are no pictures in Pictures or Downloads yet.",
+		return y + 10 + zmc_text(cr, "There are no pictures in Pictures, Downloads or Android yet.",
 			FONT_SEMILIGHT, 20, MARGIN, y + 10, zmc.width - 2 * MARGIN) + 20;
 	}
 	struct zmc_list list = { .count = (n_items + COLS - 1) / COLS, .row_h = cell() + GAP,
