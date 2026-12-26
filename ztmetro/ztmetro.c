@@ -1144,6 +1144,9 @@ struct zt_server {
 	uint32_t ftrace_until;		/* "frametrace MS": frame times to /tmp/zt-frametrace.log */
 	FILE *ftrace;
 	bool record_top;
+	bool shot_pending;		/* a screenshot: the next frame drawn is saved (shot_take) */
+	bool volup_down;		/* volume up held: power with it takes a screenshot */
+	char shot_name[64];		/* the last one saved, for its banner */
 
 	struct tile tiles[MAX_TILES];
 	int n_tiles;
@@ -1337,6 +1340,7 @@ static void draw_dialog(struct zt_server *);
 static void ftrace_mark(struct zt_server *server, const char *what, double ms);
 static double ftrace_clock(void);
 static void run_detached(const char *, const char *, const char *, const char *);
+static void shot_request(struct zt_server *server);
 static void pc_status_refresh(struct zt_server *server);
 static void pc_pad_close(struct zt_server *server);
 static void pc_render(struct zt_server *server);
@@ -20250,6 +20254,8 @@ static void ctl_command(struct zt_server *server, char *line) {
 		}
 		server->ftrace_until = now_ms() + (uint32_t)id;
 		damage(server);
+	} else if (!strcmp(line, "screenshot")) {
+		shot_request(server);
 	} else if (sscanf(line, "recordtop %d", &id) == 1) {
 		mkdir("/tmp/ztrec", 0755);
 		server->record_top = true;
@@ -20647,6 +20653,10 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 	 * press goes no further (no screen change, no volume banner); its release
 	 * neither. Not ringing, every key is as ever. */
 	static uint32_t swallowed_key;
+	if (event->keycode == KEY_VOLUMEUP) {
+		/* (first, so no key taken below leaves it held) */
+		server->volup_down = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+	}
 	if (event->state != WL_KEYBOARD_KEY_STATE_PRESSED && event->keycode == swallowed_key) {
 		swallowed_key = 0;
 		return;
@@ -20674,6 +20684,15 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			}
 			server->power_down = true;
 			server->power_long = false;
+			if (server->volup_down) {
+				/* volume up held first: a screenshot, and the power key
+				 * neither turns the screen off nor brings up its menu */
+				server->power_long = true;
+				server->volume_repeat_by = 0;
+				wl_event_source_timer_update(server->volume_repeat_timer, 0);
+				shot_request(server);
+				return;
+			}
 			wl_event_source_timer_update(server->power_timer, POWER_HOLD_MS);
 		} else if (server->power_down) {
 			server->power_down = false;
@@ -20742,6 +20761,16 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			}
 		}
 		return;
+	}
+	if (event->keycode == KEY_VOLUMEUP) {
+		if (server->volup_down && server->power_down) {
+			/* power held, then volume up: a screenshot, and not a step
+			 * of the volume; the power key's release does nothing */
+			server->power_long = true;
+			wl_event_source_timer_update(server->power_timer, 0);
+			shot_request(server);
+			return;
+		}
 	}
 	if (event->keycode == KEY_VOLUMEUP || event->keycode == KEY_VOLUMEDOWN) {
 		/* DemoLoop owns volume down; three presses stop it, touches never do. */
@@ -24043,6 +24072,125 @@ static void nav_bar_draw(struct zt_server *server, float angle) {
 
 #include "desk/desk-tiling-draw.c"
 
+/* Screenshots: power and volume up together (or "screenshot" on the
+ * control socket). The next frame drawn is read back before it goes to the
+ * panel, and a thread of its own turns it upright, takes the software
+ * brightness and the night light back out of it (frame_tint multiplied them
+ * into every quad) and writes it as a PNG to ~/Pictures/Screenshots, where
+ * Photos finds it. */
+struct shot_job {
+	uint8_t *rgba;		/* as glReadPixels gave it */
+	int w, h, orient;
+	float tint[3];
+	char path[PATH_MAX];
+};
+
+static void *shot_write(void *data) {
+	struct shot_job *job = data;
+	bool turned = job->orient % 180 != 0;
+	int ow = turned ? job->h : job->w, oh = turned ? job->w : job->h;
+	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_RGB24, ow, oh);
+	if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
+		uint8_t *dst = cairo_image_surface_get_data(s);
+		int stride = cairo_image_surface_get_stride(s);
+		uint8_t lut[3][256];
+		for (int c = 0; c < 3; c++) {
+			float t = job->tint[c] > 0.05f ? job->tint[c] : 1.0f;
+			for (int v = 0; v < 256; v++) {
+				float u = v / t + 0.5f;
+				lut[c][v] = u >= 255.0f ? 255 : (uint8_t)u;
+			}
+		}
+		cairo_surface_flush(s);
+		for (int y = 0; y < oh; y++) {
+			uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
+			for (int x = 0; x < ow; x++) {
+				/* (x, y) of the upright picture in the panel's
+				 * picture (its rows from the top, as the output's
+				 * buffer holds them) */
+				int sx, sy;
+				switch (job->orient) {
+				case 90:  sx = job->w - 1 - y; sy = x; break;
+				case 180: sx = job->w - 1 - x; sy = job->h - 1 - y; break;
+				case 270: sx = y; sy = job->h - 1 - x; break;
+				default:  sx = x; sy = y; break;
+				}
+				const uint8_t *p = job->rgba + ((size_t)sy * job->w + sx) * 4;
+				row[x] = 0xff000000u | (uint32_t)lut[0][p[0]] << 16 |
+					(uint32_t)lut[1][p[1]] << 8 | lut[2][p[2]];
+			}
+		}
+		cairo_surface_mark_dirty(s);
+		char tmp[PATH_MAX + 8];
+		snprintf(tmp, sizeof(tmp), "%s.part", job->path);
+		if (cairo_surface_write_to_png(s, tmp) == CAIRO_STATUS_SUCCESS) {
+			rename(tmp, job->path);
+		} else {
+			unlink(tmp);
+			wlr_log(WLR_ERROR, "screenshot: could not write %s", job->path);
+		}
+	}
+	cairo_surface_destroy(s);
+	free(job->rgba);
+	free(job);
+	return NULL;
+}
+
+static void shot_banner_idle(void *data) {
+	struct zt_server *server = data;
+	note_add(server, "photos", "Screenshot saved", server->shot_name);
+}
+
+/* In render_frame, with the frame's picture bound and complete. */
+static void shot_take(struct zt_server *server, struct wlr_output *output) {
+	server->shot_pending = false;
+	const char *home = getenv("HOME");
+	if (!home) return;
+	struct shot_job *job = calloc(1, sizeof(*job));
+	if (!job) return;
+	job->w = OUT_W(output);
+	job->h = OUT_H(output);
+	job->orient = ((server->orient % 360) + 360) % 360;
+	memcpy(job->tint, server->tint, sizeof(job->tint));
+	job->rgba = malloc((size_t)job->w * job->h * 4);
+	if (!job->rgba) { free(job); return; }
+	glReadPixels(0, 0, job->w, job->h, GL_RGBA, GL_UNSIGNED_BYTE, job->rgba);
+	char dir[PATH_MAX];
+	snprintf(dir, sizeof(dir), "%s/Pictures", home);
+	mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/Pictures/Screenshots", home);
+	mkdir(dir, 0755);
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	char day[16];
+	strftime(day, sizeof(day), "%Y%m%d", &tm);
+	for (int n = 1; n < 10000; n++) {
+		snprintf(server->shot_name, sizeof(server->shot_name), "wp_ss_%s_%04d.png", day, n);
+		snprintf(job->path, sizeof(job->path), "%s/%s", dir, server->shot_name);
+		if (access(job->path, F_OK) != 0) break;
+	}
+	pthread_t th;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&th, &attr, shot_write, job) != 0) {
+		free(job->rgba);
+		free(job);
+	} else {
+		wlr_log(WLR_INFO, "screenshot: %s", job->path);
+		hap(server, HAP_TAP, HG_NAV);
+		wl_event_loop_add_idle(server->loop, shot_banner_idle, server);
+	}
+	pthread_attr_destroy(&attr);
+}
+
+static void shot_request(struct zt_server *server) {
+	if (!server->screen_on) return;
+	server->shot_pending = true;
+	damage(server);
+}
+
 static void render_frame(struct zt_server *server) {
 	struct wlr_output *output = server->output->wlr_output;
 	uint32_t now = now_ms();
@@ -25151,6 +25299,9 @@ static void render_frame(struct zt_server *server) {
 	/* the colour temperature and the software brightness are not drawn here:
 	 * every quad is multiplied by them as it is drawn (frame_tint) */
 
+	if (server->shot_pending) {
+		shot_take(server, output);
+	}
 	if (server->record_until && (int32_t)(server->record_until - now) > 0) {
 		/* Read a smaller title region when debugging resume, and write each
 		 * image once. Per-pixel stdio used to stall the transition we measured. */
