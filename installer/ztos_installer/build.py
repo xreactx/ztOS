@@ -298,6 +298,8 @@ rm -rf "$R/usr/src/ztos-apprepo"; mkdir -p "$R/usr/src/ztos-apprepo"
 ch sh -c "cd /usr/src/ztos-apprepo && git init -q && git fetch -q --depth 1 https://github.com/Zerone-Laboratories/ztOS-apprepo $APPREPO && git checkout -q --detach FETCH_HEAD && [ \"\$(git rev-parse HEAD)\" = $APPREPO ]"
 cpin "$SRC/installer/patches/ztos-apprepo-extract-race.patch" "$R/usr/src/ztos-apprepo/extract-race.patch"
 ch sh -c "cd /usr/src/ztos-apprepo && git apply extract-race.patch && make -C client install PREFIX=/usr"
+# (the launcher behind every installed app must load, or no app opens)
+ch sh -c "zrn --version >/dev/null && python3 -c 'import sys; sys.path.insert(0, \"/usr/lib/zrn-sdk/tools\"); from zrnlib.zexec import open_zexec; from zrnlib.launcher import launch'"
 rm -rf "$R/usr/src/ztos-apprepo"
 
 step "building ztMETRO and its apps"
