@@ -633,7 +633,14 @@ static void sms_arrived(const char *pdu)
 			*c = *c == '|' ? '/' : ' ';
 	char who[64];
 	sms_who(number, who, sizeof(who));
-	snprintf(note, sizeof(note), "notify Messaging|%s|%s\n", who, line);
+	/* a number that takes replies: answered from the banner (notifyr); a
+	 * sender's name ("BANK", "Google") only told */
+	const char *digits = number + (number[0] == '+');
+	bool replies = digits[0] && strspn(digits, "0123456789") == strlen(digits) && strlen(number) < 32;
+	if (replies)
+		snprintf(note, sizeof(note), "notifyr %s|Messaging|%s|%s\n", number, who, line);
+	else
+		snprintf(note, sizeof(note), "notify Messaging|%s|%s\n", who, line);
 	if (!sms_test) tell_shell(note);
 	else fprintf(stderr, "test notification: %s", note);
 }

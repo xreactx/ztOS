@@ -215,6 +215,7 @@ static int nav_h = NAV_BAR_H;
 #define MEDIA_H		74	/* what is playing, and its buttons, under the volume */
 #define OUTPUT_H	44	/* where the sound goes, at the banner's foot: tap for the next */
 #define TOAST_H		58	/* a notification's banner, where the volume's goes */
+#define TOAST_REPLY_W	76	/* a text's REPLY on it */
 #define TOAST_MS	4500
 #define MAX_NOTES	12
 #define STATUS_IN_MS	150	/* a status icon growing from its middle */
@@ -899,6 +900,10 @@ struct zt_server {
 	 * "wallpaper_ink" ctl command, never per frame. */
 	int lock_status_ink;
 	int battery_level;
+	/* battery saver (saver_set): on, turned on by itself at 20 %, and the
+	 * power profile it took the place of */
+	bool saver, saver_auto;
+	char saver_profile[16];
 	uint32_t net_active_ms;		/* when the network last carried anything */
 	bool shade_row;			/* the action centre's own status row is being redrawn apart */
 	bool shade_row_only;		/* the panel's row is stale under that: the panel drawn again at rest */
@@ -912,6 +917,7 @@ struct zt_server {
 		char who[96];		/* whose it is, as the sender said (note_key) */
 		uint32_t nid;		/* ztnotifyd's id, when a tap is to reach its sender */
 		char open[32];		/* or the app a tap opens (notifyo) */
+		char reply[32];		/* a text's number, to answer it from here (notifyr) */
 		time_t at;
 		bool expanded;		/* tapped in the action centre: all of its text */
 	} notes[MAX_NOTES];
@@ -4316,18 +4322,19 @@ static char *trim(char *s) {
  * actions puts one in each of the eight places; `quick` in the config). */
 enum quick {
 	Q_WIFI, Q_DATA, Q_BLUETOOTH, Q_AIRPLANE, Q_ROTATION, Q_FLASHLIGHT, Q_LOCATION,
-	Q_BRIGHTNESS, Q_SETTINGS, Q_VIBRATE, Q_NONE, Q_COUNT,
+	Q_BRIGHTNESS, Q_SETTINGS, Q_VIBRATE, Q_SAVER, Q_NONE, Q_COUNT,
 };
 static const struct { const char *id, *icon, *label; } QUICK[Q_COUNT] = {
 	{ "wifi", "wifi", "WI-FI" }, { "data", "", "MOBILE DATA" },
 	{ "bluetooth", "bluetooth", "BLUETOOTH" }, { "airplane", "airplane", "AIRPLANE MODE" },
 	{ "rotation", "rotation", "ROTATION LOCK" }, { "flashlight", "flashlight", "FLASHLIGHT" },
 	{ "location", "location", "LOCATION" }, { "brightness", "brightness", "BRIGHTNESS" },
-	{ "settings", "gear", "ALL SETTINGS" }, { "vibrate", "", "VIBRATION" }, { "none", "", "" },
+	{ "settings", "gear", "ALL SETTINGS" }, { "vibrate", "", "VIBRATION" },
+	{ "saver", "", "BATTERY SAVER" }, { "none", "", "" },
 };
 static const int QUICK_DEFAULT[8] = {
-	Q_WIFI, Q_DATA, Q_BLUETOOTH, Q_AIRPLANE, Q_ROTATION, Q_FLASHLIGHT, Q_BRIGHTNESS, Q_SETTINGS,
-};
+	Q_WIFI, Q_DATA, Q_BLUETOOTH, Q_AIRPLANE, Q_ROTATION, Q_FLASHLIGHT, Q_BRIGHTNESS, Q_SAVER,
+};	/* (ALL SETTINGS is under the actions as well) */
 
 /* "wifi,data,airplane,...": up to eight, the rest as they come by default. */
 static void quick_parse(struct zt_server *server, const char *value) {
@@ -4553,7 +4560,17 @@ static int bl_ramp_redraw(int fd, uint32_t mask, void *data) {
 }
 
 /* the goal, in L*: a hand (speed 0) or the light sensor (BL_AUTO_SPEED) */
+/* Battery saver keeps the light at SAVER_LIGHT % at most, whatever is asked
+ * (by hand or by the light sensor); what was asked is kept, and given again
+ * when it goes off (saver_set). */
+#define SAVER_LIGHT 40
+static bool g_saver;
+static double saver_cap(double l) { return g_saver && l > SAVER_LIGHT ? SAVER_LIGHT : l; }
+static void saver_set(struct zt_server *server, bool on, bool automatic);
+static void saver_mark(bool on);
+
 static void ramp_goal(double l, double speed, bool automatic) {
+	l = saver_cap(l);
 	if (l < BL_L_MIN) l = BL_L_MIN;
 	if (l > 100.0) l = 100.0;
 	pthread_mutex_lock(&bl.lock);
@@ -4568,6 +4585,7 @@ static void ramp_goal(double l, double speed, bool automatic) {
 /* straight there: the panel is dark or has just lost its level, so nothing
  * can be seen moving and the level must go out even if it looks unchanged */
 static void ramp_snap(double l) {
+	l = saver_cap(l);
 	if (l < BL_L_MIN) l = BL_L_MIN;
 	if (l > 100.0) l = 100.0;
 	pthread_mutex_lock(&bl.lock);
@@ -4772,6 +4790,7 @@ static void backlight_set(int percent) {
 	}
 	if (percent < 1) percent = 1;
 	if (percent > 100) percent = 100;
+	percent = (int)saver_cap(percent);
 	bl.target = percent;
 	if (bl.mode == BL_TABLE) {
 		ramp_goal(percent, 0.0, false);
@@ -4995,6 +5014,12 @@ static void load_config(struct zt_server *server) {
 			server->units_cfg = server->units;
 		} else if (strcmp(key, "brightness") == 0) {
 			server->shade_brightness = atoi(value);
+		} else if (strcmp(key, "saver") == 0) {
+			server->saver = g_saver = atoi(value) != 0;
+		} else if (strcmp(key, "saver-auto") == 0) {
+			server->saver_auto = atoi(value) != 0;
+		} else if (strcmp(key, "saver-profile") == 0) {
+			snprintf(server->saver_profile, sizeof(server->saver_profile), "%s", value);
 		} else if (strcmp(key, "timeout") == 0) {
 			/* seconds without input before the screen sleeps; 0: never */
 			server->screen_timeout = atoi(value);
@@ -5056,6 +5081,7 @@ static void load_config(struct zt_server *server) {
 		}
 	}
 	fclose(f);
+	saver_mark(server->saver);	/* (Weather's and Settings' mark, as kept) */
 	if (demoloop_active()) {
 		server->demo_saved_timeout = server->screen_timeout;
 		server->screen_timeout = 0;
@@ -9276,6 +9302,14 @@ static int net_tick(void *data) {
 	    ((server->battery_level > 15 && battery <= 15) || (server->battery_level > 5 && battery <= 5))) {
 		ui_sound(server, UIS_BATTERY_LOW);
 	}
+	/* battery saver: on by itself going down through 20 % unplugged (not
+	 * again if put off by hand below it), off by itself on the charger if it
+	 * came on by itself */
+	if (!charging && battery >= 0 && server->battery_level > 20 && battery <= 20 && !server->saver) {
+		saver_set(server, true, true);
+	} else if (charging && server->saver && server->saver_auto) {
+		saver_set(server, false, true);
+	}
 	if (charging != server->charging || (battery >= 0 && battery != server->battery_level)) {
 		server->charging = charging;
 		server->battery_level = battery;
@@ -9333,6 +9367,7 @@ static int clock_tick(void *data) {
 #define NOTE_HEAD_H	40	/* an app's name above its first notification */
 #define NOTE_GROUP_GAP	10	/* and the gap after its last */
 #define NOTE_FIRST_Y	16	/* where the list's first line sits in its window */
+#define NOTE_REPLY_H	30	/* a text's REPLY under it */
 
 static void shade_tile_rect(struct zt_server *server, int index, double *x, double *y,
 		double *w, double *h) {
@@ -9362,7 +9397,7 @@ static double shade_links_y(struct zt_server *server) {
 
 /* What is at (x, y) of the panel: 0..7 a quick action, 8 CLEAR ALL,
  * 9 ALL SETTINGS, 10 the bar along the bottom, 11..13 what is playing's back,
- * play or pause, and on, 20.. a notification, -1 nothing. */
+ * play or pause, and on, 20.. a notification, 40.. a text's REPLY, -1 nothing. */
 static int shade_hit(struct zt_server *server, double x, double y) {
 	for (int i = 0; i < 8 && server->desk_shade_entry < 0; i++) {	/* desk: no actions under an entry's data */
 		double tx, ty, tw, th;
@@ -9391,9 +9426,13 @@ static int shade_hit(struct zt_server *server, double x, double y) {
 		double at = y - server->note_top + server->note_scroll;
 		for (int k = 0; k < server->n_notes; k++) {
 			double from = server->note_ty[k] + (server->note_head[k] ? NOTE_HEAD_H : 0) - 4;
-			if (at >= from && at < server->note_ty[k] + server->note_th[k] -
-					(server->note_last[k] ? NOTE_GROUP_GAP : 0) - 12) {
-				return 20 + server->note_slot[k];
+			double to = server->note_ty[k] + server->note_th[k] - (server->note_last[k] ? NOTE_GROUP_GAP : 0) - 12;
+			if (at >= from && at < to) {
+				int i = server->note_slot[k];
+				if (server->notes[i].reply[0] && at >= to - NOTE_REPLY_H - 4 && x < 160) {
+					return 40 + i;	/* its REPLY */
+				}
+				return 20 + i;
 			}
 		}
 	}
@@ -9423,7 +9462,7 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
 		q == Q_FLASHLIGHT ? server->shade_torch : q == Q_BLUETOOTH ? server->shade_bt :
-		q == Q_ROTATION ? server->rotation_lock : q == Q_BRIGHTNESS;
+		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver : q == Q_BRIGHTNESS;
 	bool desk_q = server->desk_avail && q == Q_FLASHLIGHT;	/* the flashlight's place: Desktop Mode */
 	if (desk_q) {
 		missing = false;
@@ -9462,6 +9501,20 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 			cairo_line_to(cr, x + d, 8 + 11);
 			cairo_stroke(cr);
 		}
+	} else if (q == Q_SAVER) {
+		/* a battery on its side, a little in it, and a plus: the saver */
+		cairo_set_line_width(cr, 1.6);
+		cairo_rectangle(cr, 8 + 0.8, 8 + 5.8, 19, 11);
+		cairo_stroke(cr);
+		cairo_rectangle(cr, 8 + 20, 8 + 9, 2.4, 4.6);
+		cairo_fill(cr);
+		cairo_rectangle(cr, 8 + 3, 8 + 8, 5, 6.6);
+		cairo_fill(cr);
+		cairo_move_to(cr, 8 + 14, 8 + 7.8);
+		cairo_line_to(cr, 8 + 14, 8 + 14.8);
+		cairo_move_to(cr, 8 + 10.5, 8 + 11.3);
+		cairo_line_to(cr, 8 + 17.5, 8 + 11.3);
+		cairo_stroke(cr);
 	} else if (desk_q) {
 		draw_text(cr, server->desk_mode ? DESK_GLYPH_TABLET : DESK_GLYPH_DESKTOP, DESK_GLYPH_FONT,
 			17, 8, 8, 24, 24, false);
@@ -9533,12 +9586,18 @@ static void note_draw(struct zt_server *server, cairo_t *cr, int slot) {
 	} else {
 		cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
 	}
+	double text_h = 19;
 	if (server->notes[i].expanded) {
 		/* all of it, on as many lines as it takes */
-		wrap_text(cr, server->notes[i].text, FONT_REGULAR, 13.5, 14, y, server->width - 28, false);
+		text_h = wrap_text(cr, server->notes[i].text, FONT_REGULAR, 13.5, 14, y, server->width - 28, false);
 	} else {
 		draw_text(cr, server->notes[i].text, FONT_REGULAR, 13.5, 14, y,
 			server->width - 28 - when_w - 12, 0, false);
+	}
+	if (server->notes[i].reply[0]) {
+		/* a text: answered from here (NOTE_REPLY_H under the text) */
+		set_rgb(cr, server->accent);
+		draw_text(cr, "REPLY", FONT_SEMIBOLD, 11, 14, y + text_h + 4 + 3, 0, 0, false);
 	}
 }
 
@@ -9571,7 +9630,8 @@ static void notes_layout(struct zt_server *server) {
 			server->note_head[at] = i == first;
 			server->note_last[at] = false;
 			server->note_ty[at] = (float)y;
-			server->note_th[at] = (float)((i == first ? NOTE_HEAD_H : 0) + 21 + text_h + 16);
+			server->note_th[at] = (float)((i == first ? NOTE_HEAD_H : 0) + 21 + text_h + 16 +
+				(server->notes[i].reply[0] ? NOTE_REPLY_H : 0));
 			y += server->note_th[at];
 			last = at++;
 		}
@@ -9634,7 +9694,7 @@ static uint64_t shade_tile_sig(struct zt_server *server, int i, double w, double
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
 		q == Q_FLASHLIGHT ? server->shade_torch : q == Q_BLUETOOTH ? server->shade_bt :
-		q == Q_ROTATION ? server->rotation_lock : q == Q_BRIGHTNESS;
+		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver : q == Q_BRIGHTNESS;
 	uint64_t s = (uint64_t)q;
 	if (q == Q_FLASHLIGHT && server->desk_avail) {
 		s = s * 31 + 2 + (uint64_t)server->desk_mode;	/* Desktop Mode's tile */
@@ -13351,6 +13411,64 @@ static void note_invoke(uint32_t nid) {
 	run_detached("ztnotifyd", "--invoke", id, NULL);
 }
 
+/* Battery saver, on or off: the power saver profile (which has its own,
+ * harder, pause of apps in the background: zrnperfd's tickle "saver"), the
+ * light at SAVER_LIGHT % at most, and a mark for Weather and Settings
+ * (~/.local/share/ztmetro/battery-saver) that slower is wanted. Off, the
+ * profile it took the place of and the light asked for come back.
+ * `automatic`: on by itself at 20 %, and off by itself on the charger. */
+static void note_add(struct zt_server *server, const char *app, const char *title, const char *text);
+static void saver_mark(bool on) {
+	const char *home = getenv("HOME");
+	char path[512];
+	snprintf(path, sizeof(path), "%s/.local/share/ztmetro/battery-saver", home ? home : "/tmp");
+	if (on) close(open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+	else unlink(path);
+}
+static void saver_set(struct zt_server *server, bool on, bool automatic) {
+	if (on == server->saver) return;
+	if (on) {
+		/* the profile now, to go back to (perhaps already power saver) */
+		char line[64], was[16] = "balanced";
+		FILE *f = fopen("/run/zrnperfd.status", "r");
+		while (f && fgets(line, sizeof(line), f))
+			if (sscanf(line, "profile=%15s", was) == 1) break;
+		if (f) fclose(f);
+		snprintf(server->saver_profile, sizeof(server->saver_profile), "%s", was);
+		perf_tell("profile powersave\n");
+	} else {
+		char cmd[48];
+		snprintf(cmd, sizeof(cmd), "profile %s\n", server->saver_profile[0] ? server->saver_profile : "balanced");
+		perf_tell(cmd);
+	}
+	server->saver = g_saver = on;
+	server->saver_auto = on && automatic;
+	config_keep("saver", on);
+	config_keep("saver-auto", server->saver_auto);
+	config_keep_text("saver-profile", server->saver_profile[0] ? server->saver_profile : "balanced");
+	saver_mark(on);
+	backlight_set(server->shade_brightness);	/* (capped now, or not) */
+	wlr_log(WLR_INFO, "battery saver %s%s", on ? "on" : "off", automatic ? " (by itself)" : "");
+	if (on && automatic)
+		note_add(server, "Battery", "Battery saver is on",
+			"The battery is at 20%. It goes off when the phone is charging.");
+	if (server->width) {
+		if (server->shade_open || server->shade_h > 0.1f) draw_shade(server);
+		draw_status(server);
+		damage(server);
+	}
+}
+
+static void note_remove(struct zt_server *server, int i);
+/* A text's notification: its conversation in Messaging, or (reply) Messaging
+ * just to answer it, which goes once it is sent. The notification goes. */
+static void note_reply(struct zt_server *server, int i, bool reply) {
+	char cmd[64];
+	snprintf(cmd, sizeof(cmd), "ztmessages %s%s", reply ? "--reply " : "", server->notes[i].reply);
+	note_remove(server, i);
+	launch(server, cmd);
+}
+
 static void shade_activate(struct zt_server *server, int index) {
 	if (index >= 11 && index <= 13) {
 		/* what is playing: back, play or pause, on */
@@ -13477,6 +13595,10 @@ static void shade_activate(struct zt_server *server, int index) {
 		shade_set_open(server, false);
 		launch_cmd(server, "ztsettings");
 		break;
+	case 100 + Q_SAVER:
+		hap(server, HAP_TAP, HG_SYSTEM);
+		saver_set(server, !server->saver, false);
+		break;
 	case 8: /* CLEAR ALL */
 		server->n_notes = 0;
 		server->notes_dirty = true;
@@ -13494,6 +13616,21 @@ static void shade_activate(struct zt_server *server, int index) {
 		shade_set_open(server, false);
 		break;
 	default:
+		if (index >= 40 && index - 40 < server->n_notes) {
+			/* a text's REPLY: Messaging's reply, to that number alone */
+			note_reply(server, index - 40, true);
+			draw_shade(server);
+			shade_set_open(server, false);
+			damage(server);
+			break;
+		}
+		if (index >= 20 && index - 20 < server->n_notes && server->notes[index - 20].reply[0]) {
+			note_reply(server, index - 20, false);	/* a text: its conversation */
+			draw_shade(server);
+			shade_set_open(server, false);
+			damage(server);
+			break;
+		}
 		if (index >= 20 && index - 20 < server->n_notes) {
 			if (server->notes[index - 20].nid || server->notes[index - 20].open[0]) {
 				/* its sender opens it, or its app is opened */
@@ -15614,8 +15751,19 @@ static void draw_toast(struct zt_server *server) {
 		zt_buffer_show(server, &server->toast_layer, buffer, cr, area_w(server), TOAST_H);
 		return;
 	}
-	draw_text(cr, server->notes[0].title, FONT_SEMIBOLD, 15, 16, 9, area_w(server) - 32, 0, false);
-	draw_text(cr, server->notes[0].text, FONT_REGULAR, 13, 16, 31, area_w(server) - 32, 0, false);
+	double text_w = area_w(server) - 32;
+	if (server->notes[0].reply[0]) {
+		/* a text: REPLY on the right (TOAST_REPLY_W), outlined in white */
+		double bx = area_w(server) - 12 - TOAST_REPLY_W;
+		cairo_set_line_width(cr, 2);
+		cairo_rectangle(cr, bx + 1, 13, TOAST_REPLY_W - 2, TOAST_H - 26);
+		cairo_stroke(cr);
+		double lw = text_width("REPLY", FONT_SEMIBOLD, 11);
+		draw_text(cr, "REPLY", FONT_SEMIBOLD, 11, bx + (TOAST_REPLY_W - lw) / 2, TOAST_H / 2.0 - 8, 0, 0, false);
+		text_w = bx - 16 - 12;
+	}
+	draw_text(cr, server->notes[0].title, FONT_SEMIBOLD, 15, 16, 9, text_w, 0, false);
+	draw_text(cr, server->notes[0].text, FONT_REGULAR, 13, 16, 31, text_w, 0, false);
 	zt_buffer_show(server, &server->toast_layer, buffer, cr, area_w(server), TOAST_H);
 }
 
@@ -17544,7 +17692,10 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 	if (server->toast_y > 0.5f && y < TOAST_H && in_area) {
 		/* a finger on a notification's banner puts it away, and opens it
 		 * if its sender can (behind the lock, it stays in the list) */
-		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 &&
+		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 && server->notes[0].reply[0]) {
+			/* a text: REPLY answers it, the rest opens its conversation */
+			note_reply(server, 0, x - area_x(server) >= area_w(server) - 12 - TOAST_REPLY_W - 8);
+		} else if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 &&
 				(server->notes[0].nid || server->notes[0].open[0])) {
 			char open[32];
 			uint32_t nid = server->notes[0].nid;
@@ -20018,6 +20169,34 @@ static void ctl_command(struct zt_server *server, char *line) {
 			note_add_from(server, word ? cmd : "", app, title, text);
 			if (word)
 				snprintf(server->notes[0].open, sizeof(server->notes[0].open), "%s", cmd);
+		}
+	} else if (!strcmp(line, "saver on") || !strcmp(line, "saver off") || !strcmp(line, "saver toggle")) {
+		/* from Settings' switch */
+		saver_set(server, line[6] == 't' ? !server->saver : !strcmp(line, "saver on"), false);
+	} else if (strncmp(line, "notifyr ", 8) == 0) {
+		/* notifyr NUMBER|APP|TITLE|TEXT: a text, from the modem's daemon,
+		 * answered from its banner or the action centre (note_reply). The
+		 * number is digits, perhaps after a +, as a phone number is. */
+		char *num = line + 8, *app = strchr(num, '|'), *title = app ? strchr(app + 1, '|') : NULL;
+		char *text = title ? strchr(title + 1, '|') : NULL;
+		if (text) {
+			*app++ = 0;
+			*title++ = 0;
+			*text++ = 0;
+			bool phone = num[0] && strlen(num) < sizeof(server->notes[0].reply) &&
+				strspn(num + (num[0] == '+'), "0123456789") == strlen(num + (num[0] == '+')) && num[num[0] == '+'];
+			note_add_from(server, "", app, title, text);
+			/* (the title as it was kept, cut to its place) */
+			if (phone && server->n_notes > 0 &&
+					!strncmp(server->notes[0].title, title, sizeof(server->notes[0].title) - 1)) {
+				snprintf(server->notes[0].reply, sizeof(server->notes[0].reply), "%s", num);
+				server->notes_dirty = true;
+				if (server->width) {
+					draw_toast(server);	/* (drawn already, without its REPLY) */
+					shade_notes_changed(server);
+					damage(server);
+				}
+			}
 		}
 	} else if (strncmp(line, "notifyclose ", 12) == 0) {
 		uint32_t nid = (uint32_t)strtoul(line + 12, NULL, 10);

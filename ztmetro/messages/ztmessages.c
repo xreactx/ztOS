@@ -1137,6 +1137,11 @@ static bool recip_add(const char *typed) {
 	return true;
 }
 
+/* --reply NUMBER: opened from a text's notification only to answer it (the
+ * shell's REPLY): that conversation, typing at once, and gone again once the
+ * answer is sent or back is pressed, to whatever was in front before. */
+static bool reply_mode, reply_typing;
+
 static void send_draft(void) {
 	char digits[256] = "";
 	int people = 0;
@@ -1225,6 +1230,13 @@ static void send_draft(void) {
 		message_save_record("out", time(NULL), digits, flat);
 	}
 	zmc_haptic("click");
+	if (reply_mode) {
+		/* answered: (its record is saved above; the modem's daemon says how
+		 * it went, and Messaging shows it when next opened) */
+		zmc_keyboard(false);
+		zmc_quit();
+		return;
+	}
 	draft[0] = 0;
 	attach[0] = 0;
 	n_recips = 0;
@@ -1452,6 +1464,10 @@ static void typed(const char *text) {
 }
 
 static bool back(void) {
+	if (reply_mode && zmc.page == P_THREAD && !more && menu_for < 0) {
+		zmc_keyboard(false);
+		return false;	/* (not to the list: it was only to answer one) */
+	}
 	if (more) { more = false; footer_revision++; zmc_redraw(); return true; }
 	if (menu_for >= 0) {
 		menu_for = -1;
@@ -1554,9 +1570,21 @@ static void resized(void) {
 	}
 }
 
+static void arrived(int page) {
+	if (reply_mode && page == P_THREAD && !reply_typing) {
+		reply_typing = true;	/* once: the box, with the keyboard up */
+		focus = 0;
+		note[0] = 0;
+		zmc_keyboard(true);
+		box_measure();
+		zmc_scroll_end();
+		zmc_redraw();
+	}
+}
+
 static const struct zmc_app messaging = {
 	.app_id = "ztmessages", .title = "Messaging", .caps = "MESSAGING",
-	.overlay = overlay, .touch = touch,
+	.overlay = overlay, .touch = touch, .arrived = arrived,
 	.render = render, .activate = activate, .back = back, .text = typed, .hold = hold,
 	.resized = resized,
 };
@@ -1620,7 +1648,11 @@ int main(int argc, char **argv) {
 	group();
 	files_moved();
 	int first = P_THREADS;
-	if (argc == 2 && argv[1][0] != '-') {
+	if (argc == 3 && !strcmp(argv[1], "--reply") && argv[2][0] && argv[2][0] != '-') {
+		open_thread(argv[2]);
+		reply_mode = true;
+		first = P_THREAD;
+	} else if (argc == 2 && argv[1][0] != '-') {
 		open_thread(argv[1]);
 		first = P_THREAD;
 	}

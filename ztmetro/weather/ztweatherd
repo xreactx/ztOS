@@ -39,6 +39,8 @@ PLACE = HOME / '.local/share/ztmetro/weather-place'
 CONFIG = HOME / '.config/ztmetro/weather'
 RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid())
 EVERY = 30 * 60
+SAVER_EVERY = 2 * 3600	# with battery saver on (ztMETRO's mark)
+SAVER = HOME / '.local/share/ztmetro/battery-saver'
 GPS_EVERY = 6 * 3600
 
 CODES = {0: 'Clear', 1: 'Mostly clear', 2: 'Partly cloudy', 3: 'Cloudy', 45: 'Fog', 48: 'Fog',
@@ -331,7 +333,8 @@ def main():
         ok = update()
         signal.signal(signal.SIGUSR1, wake)
         try:
-            time.sleep(EVERY if ok else 300)	# (no network: again in five minutes)
+            # (no network: again in five minutes; battery saver: every two hours)
+            time.sleep((SAVER_EVERY if SAVER.exists() else EVERY) if ok else 300)
         except Woken:
             pass
 

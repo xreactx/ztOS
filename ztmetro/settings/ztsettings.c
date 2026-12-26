@@ -1293,6 +1293,7 @@ static double draw_touch(cairo_t *cr) {
 	return y;
 }
 
+static bool saver_marked(void);
 static double draw_main(cairo_t *cr) {
 	double y = zmc_pivot_next(cr, "system", "applications", ACT_OPEN_PAGE, PAGE_APPS);
 	char detail[128], wifi[96];
@@ -1344,7 +1345,7 @@ static double draw_main(cairo_t *cr) {
 	read_sys_file(hw_file(hw_battery(), "capacity"), bat_buf, sizeof(bat_buf));
 	int bat = bat_buf[0] ? atoi(bat_buf) : 51;
 	snprintf(detail, sizeof(detail), "%d%%, %s", bat,
-		app.battery_saver ? "battery saver on" : "profiles, boost, sleep");
+		saver_marked() ? "battery saver on" : "profiles, boost, sleep");
 	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
 
 	const struct hw_info *hw = hw_info();
@@ -3133,6 +3134,13 @@ static double draw_audio(cairo_t *cr) {
 	return y + 66;
 }
 
+static bool saver_marked(void) {
+	const char *home = getenv("HOME");
+	char path[512];
+	snprintf(path, sizeof(path), "%s/.local/share/ztmetro/battery-saver", home ? home : "/tmp");
+	return access(path, F_OK) == 0;
+}
+
 static double draw_battery(cairo_t *cr) {
 	double y = zmc_header(cr, "battery saver");
 
@@ -3159,10 +3167,15 @@ static double draw_battery(cairo_t *cr) {
 	zmc_fg(cr);
 	zmc_text(cr, "Battery Saver mode", FONT_SEMILIGHT, 21, MARGIN, y, 0);
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	app.battery_saver = saver_marked();	/* (the shell's say, by tile or by itself) */
 	zmc_text(cr, app.battery_saver ? "Conserving power" : "Standard performance", FONT_REGULAR, 13, MARGIN, y + 26, 0);
 	zmc_toggle(cr, zmc.width - MARGIN - 54, y + 4, app.battery_saver);
 	zmc_add_hit(0, y - 4, zmc.width, 52, ACT_BATTERY_SAVER, 0);
-	y += 72;
+	y += 60;
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, "Dims the screen to 40% at most, uses the power saver profile, pauses apps in the "
+		"background harder and updates the weather less often. It turns on by itself at 20% and off "
+		"again when the phone is charging.", FONT_REGULAR, 13, MARGIN, y, zmc.width - 2 * MARGIN) + 20;
 
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Battery information", FONT_REGULAR, 13, MARGIN, y, 0);
@@ -3590,7 +3603,7 @@ static double draw_power(cairo_t *cr) {
 	char bat_buf[32];
 	read_sys_file(hw_file(hw_battery(), "capacity"), bat_buf, sizeof(bat_buf));
 	int bat = bat_buf[0] ? atoi(bat_buf) : 51;
-	snprintf(detail, sizeof(detail), "%d%%, %s", bat, app.battery_saver ? "battery saver on" : "discharging");
+	snprintf(detail, sizeof(detail), "%d%%, %s", bat, saver_marked() ? "battery saver on" : "discharging");
 	y = zmc_entry(cr, y, "Battery Saver", detail, ACT_OPEN_PAGE, PAGE_BATTERY);
 
 	/* the SoC-sleep helper: zrn-sleepd (s2idle ~190 mA, 90 s screen-off settle,
@@ -4316,9 +4329,13 @@ static void activate(int action, int arg) {
 		app.vibrate_silent = !app.vibrate_silent;
 		ring_preferences(true);
 		break;
-	case ACT_BATTERY_SAVER:
+	case ACT_BATTERY_SAVER: {
+		/* the shell's: the profile, the light, and its mark (saver_set) */
+		char ctl[300];
 		app.battery_saver = !app.battery_saver;
+		pipe_tell(runtime_file(ctl, sizeof(ctl), "ztmetro.ctl"), app.battery_saver ? "saver on\n" : "saver off\n");
 		break;
+	}
 	case ACT_CPU_GOVERNOR:
 		if (strcmp(app.cpu_gov, "schedutil") == 0) {
 			snprintf(app.cpu_gov, sizeof(app.cpu_gov), "performance");
