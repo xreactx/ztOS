@@ -301,6 +301,195 @@ static bool audio_name(const char *n) {
 	for (int i = 0; e && ext[i]; i++) if (!strcasecmp(e + 1, ext[i])) return true;
 	return false;
 }
+/* A song's cover: the picture inside the file (an MP3's ID3 APIC, FLAC's
+ * PICTURE block, an M4A's covr), copied once to ~/.cache/zroovmusic/art and
+ * found there after (a ".none" there says the file has none); else a
+ * cover.jpg, folder.jpg or front.jpg beside it. */
+static uint32_t be32(const unsigned char *b) { return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
+static uint32_t syncsafe(const unsigned char *b) { return (uint32_t)(b[0] & 0x7f) << 21 | (b[1] & 0x7f) << 14 | (b[2] & 0x7f) << 7 | (b[3] & 0x7f); }
+static size_t unsync(unsigned char *b, size_t n) {	/* FF 00 back to FF */
+	size_t o = 0;
+	for (size_t i = 0; i < n; i++) {
+		b[o++] = b[i];
+		if (b[i] == 0xff && i + 1 < n && b[i + 1] == 0) i++;
+	}
+	return o;
+}
+static bool put_file(const char *out, const unsigned char *b, size_t n) {
+	if (n < 64) return false;
+	char tmp[600];
+	snprintf(tmp, sizeof(tmp), "%s.t%d", out, getpid());
+	FILE *f = fopen(tmp, "wb");
+	if (!f) return false;
+	bool ok = fwrite(b, 1, n, f) == n;
+	if (fclose(f) || !ok) { unlink(tmp); return false; }
+	return rename(tmp, out) == 0;
+}
+/* past a text in encoding enc (0, 3: one 0 ends it; 1, 2: two, on an even place) */
+static size_t skip_text(const unsigned char *b, size_t at, size_t n, int enc) {
+	if (enc == 1 || enc == 2) {
+		while (at + 1 < n && (b[at] || b[at + 1])) at += 2;
+		return at + 2;
+	}
+	while (at < n && b[at]) at++;
+	return at + 1;
+}
+static bool id3_cover(FILE *f, const char *out) {
+	unsigned char h[10];
+	if (fread(h, 1, 10, f) != 10 || memcmp(h, "ID3", 3) || h[3] < 2 || h[3] > 4) return false;
+	int ver = h[3];
+	size_t size = syncsafe(h + 6);
+	if (size > 32u << 20) return false;
+	unsigned char *b = malloc(size ? size : 1);
+	if (!b || fread(b, 1, size, f) != size) { free(b); return false; }
+	if (h[5] & 0x80 && ver < 4) size = unsync(b, size);	/* (2.4 says so frame by frame) */
+	size_t at = 0;
+	if (h[5] & 0x40 && ver >= 3 && size >= 4)	/* an extended header */
+		at = ver == 3 ? 4 + be32(b) : syncsafe(b);
+	bool done = false;
+	const unsigned char *best = NULL;
+	size_t best_n = 0;
+	int hl = ver == 2 ? 6 : 10;
+	while (!done && at + hl <= size && b[at]) {
+		size_t n = ver == 2 ? (size_t)b[at + 3] << 16 | b[at + 4] << 8 | b[at + 5] :
+			ver == 4 ? syncsafe(b + at + 4) : be32(b + at + 4);
+		unsigned char *d = b + at + hl;
+		if (n > size - at - hl) break;
+		bool pic = ver == 2 ? !memcmp(b + at, "PIC", 3) : !memcmp(b + at, "APIC", 4);
+		if (pic && n > 4) {
+			size_t fn = n;
+			if (ver == 4 && b[at + 9] & 0x02) fn = unsync(d, n);	/* (in place: it only shrinks) */
+			if (ver == 4 && b[at + 9] & 0x01) { d += 4; fn -= 4; }	/* a data length first */
+			int enc = d[0];
+			size_t p = ver == 2 ? 4 : skip_text(d, 1, fn, 0);	/* the format / mime type */
+			if (p < fn) {
+				int type = d[p];
+				p = skip_text(d, p + 1, fn, enc);	/* the description */
+				if (p < fn && (!best || type == 3)) {
+					best = d + p;
+					best_n = fn - p;
+					done = type == 3;	/* the front cover: no need to look on */
+				}
+			}
+		}
+		at += hl + n;
+	}
+	bool ok = best && put_file(out, best, best_n);
+	free(b);
+	return ok;
+}
+static bool flac_cover(FILE *f, const char *out) {
+	unsigned char h[4];
+	if (fread(h, 1, 4, f) != 4 || memcmp(h, "fLaC", 4)) return false;
+	for (int k = 0; k < 64 && fread(h, 1, 4, f) == 4; k++) {
+		size_t n = (size_t)h[1] << 16 | h[2] << 8 | h[3];
+		if ((h[0] & 0x7f) == 6 && n > 32) {
+			unsigned char *b = malloc(n);
+			bool ok = false;
+			if (b && fread(b, 1, n, f) == n) {
+				size_t p = 4, m = be32(b + p);
+				p += 4 + m;
+				if (p + 4 <= n) { m = be32(b + p); p += 4 + m; }
+				p += 16;
+				if (p + 4 <= n) {
+					m = be32(b + p);
+					p += 4;
+					if (m <= n - p) ok = put_file(out, b + p, m);
+				}
+			}
+			free(b);
+			return ok;
+		}
+		if (h[0] & 0x80 || fseek(f, (long)n, SEEK_CUR)) break;
+	}
+	return false;
+}
+/* the box of that type inside [from, to), its content's place and length */
+static bool mp4_box(FILE *f, long from, long to, const char *type, long *at, long *len) {
+	unsigned char h[16];
+	while (from + 8 <= to) {
+		if (fseek(f, from, SEEK_SET) || fread(h, 1, 8, f) != 8) return false;
+		uint64_t n = be32(h);
+		long hl = 8;
+		if (n == 1) {
+			if (fread(h + 8, 1, 8, f) != 8) return false;
+			n = (uint64_t)be32(h + 8) << 32 | be32(h + 12);
+			hl = 16;
+		} else if (n == 0) {
+			n = (uint64_t)(to - from);
+		}
+		if (n < (uint64_t)hl || n > (uint64_t)(to - from)) return false;
+		if (!memcmp(h + 4, type, 4)) { *at = from + hl; *len = (long)n - hl; return true; }
+		from += (long)n;
+	}
+	return false;
+}
+static bool mp4_cover(FILE *f, const char *out) {
+	unsigned char h[8];
+	if (fread(h, 1, 8, f) != 8 || memcmp(h + 4, "ftyp", 4)) return false;
+	fseek(f, 0, SEEK_END);
+	long end = ftell(f), at, len;
+	if (!mp4_box(f, 0, end, "moov", &at, &len) || !mp4_box(f, at, at + len, "udta", &at, &len) ||
+		!mp4_box(f, at, at + len, "meta", &at, &len)) return false;
+	/* (meta is a full box: a version and flags first, in all but a few) */
+	if (fseek(f, at + 4, SEEK_SET) || fread(h, 1, 4, f) != 4) return false;
+	if (memcmp(h, "hdlr", 4)) { at += 4; len -= 4; }
+	if (!mp4_box(f, at, at + len, "ilst", &at, &len) || !mp4_box(f, at, at + len, "covr", &at, &len) ||
+		!mp4_box(f, at, at + len, "data", &at, &len) || len <= 8 || len > 32l << 20) return false;
+	unsigned char *b = malloc((size_t)len);
+	bool ok = b && !fseek(f, at, SEEK_SET) && fread(b, 1, (size_t)len, f) == (size_t)len &&
+		put_file(out, b + 8, (size_t)len - 8);	/* (a type and a locale first) */
+	free(b);
+	return ok;
+}
+static void cover_beside(const char *dir, char *out, size_t n) {
+	static char last_dir[1024], last[1024];
+	if (!strcmp(dir, last_dir)) { snprintf(out, n, "%s", last); return; }
+	snprintf(last_dir, sizeof(last_dir), "%s", dir);
+	last[0] = 0;
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	static const char *const names[] = { "cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "front.png", "albumart.jpg", NULL };
+	int rank = 99;
+	while (d && (e = readdir(d))) {
+		for (int i = 0; names[i] && i < rank; i++)
+			if (!strcasecmp(e->d_name, names[i])) {
+				snprintf(last, sizeof(last), "%s/%s", dir, e->d_name);
+				rank = i;
+			}
+	}
+	if (d) closedir(d);
+	snprintf(out, n, "%s", last);
+}
+static void cover_of(const char *path, const struct stat *sb, char *out, size_t n) {
+	out[0] = 0;
+	const char *h = getenv("HOME");
+	char dir[512], file[600], none[610];
+	snprintf(dir, sizeof(dir), "%s/.cache", h ? h : "/tmp");
+	mkdir(dir, 0700);
+	snprintf(dir, sizeof(dir), "%s/.cache/zroovmusic", h ? h : "/tmp");
+	mkdir(dir, 0755);
+	snprintf(dir, sizeof(dir), "%s/.cache/zroovmusic/art", h ? h : "/tmp");
+	mkdir(dir, 0755);
+	unsigned long k = 5381;
+	for (const char *p = path; *p; p++) k = k * 33 + (unsigned char)*p;
+	k = k * 33 + (unsigned long)sb->st_mtime;
+	k = k * 33 + (unsigned long)sb->st_size;
+	snprintf(file, sizeof(file), "%s/%016lx", dir, k);
+	snprintf(none, sizeof(none), "%s.none", file);
+	if (!access(file, F_OK)) { snprintf(out, n, "%s", file); return; }
+	if (access(none, F_OK)) {
+		FILE *f = fopen(path, "rb");
+		bool ok = f && (id3_cover(f, file) || (rewind(f), flac_cover(f, file)) || (rewind(f), mp4_cover(f, file)));
+		if (f) fclose(f);
+		if (ok) { snprintf(out, n, "%s", file); return; }
+		close(open(none, O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+	}
+	char folder[1024];
+	snprintf(folder, sizeof(folder), "%.*s", (int)(strrchr(path, '/') - path), path);
+	cover_beside(folder, out, n);
+}
+
 static void local_scan_dir(const char *dir, int depth) {
 	DIR *d = opendir(dir);
 	if (!d) return;
@@ -330,7 +519,10 @@ static void local_scan_dir(const char *dir, int depth) {
 			t.artist = "";
 			t.title = name;
 		}
-		t.album = t.art = "";
+		char cover[1024];
+		cover_of(path, &sb, cover, sizeof(cover));
+		t.album = "";
+		t.art = cover;
 		if (tracks_find(&local, path) < 0) tracks_add(&local, &t);
 	}
 	closedir(d);
