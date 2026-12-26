@@ -195,9 +195,12 @@ def unit():
 def fetch(lat, lon, u):
     url = ('https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f'
            '&current=temperature_2m,weather_code'
-           '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
+           '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,'
+           'sunrise,sunset,wind_speed_10m_max'
+           '&hourly=temperature_2m,weather_code,precipitation_probability'
            '&minutely_15=precipitation&forecast_minutely_15=4'
-           '&timezone=auto&forecast_days=7%s') % (lat, lon, '&temperature_unit=fahrenheit' if u == 'F' else '')
+           '&timezone=auto&forecast_days=7%s') % (
+               lat, lon, '&temperature_unit=fahrenheit&wind_speed_unit=mph' if u == 'F' else '')
     req = urllib.request.Request(url, headers={'User-Agent': 'ztOS weather'})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r)
@@ -308,11 +311,29 @@ def update():
             days.append((day, int(daily['weather_code'][i]), float(daily['temperature_2m_max'][i]),
                          float(daily['temperature_2m_min'][i]), -1 if rain is None else int(rain)))
         now, code = float(cur['temperature_2m']), int(cur['weather_code'])
+        # each day's sunrise and sunset ("HH:MM", local) and its strongest
+        # wind, after the five fields Weather has read from the start
+        extra = []
+        for i in range(len(days)):
+            def hhmm(key):
+                v = (daily.get(key) or [None] * 99)[i]
+                return v[11:16] if isinstance(v, str) and len(v) >= 16 else '-'
+            wind = (daily.get('wind_speed_10m_max') or [None] * 99)[i]
+            extra.append((hhmm('sunrise'), hhmm('sunset'), -1 if wind is None else int(round(wind))))
+        hourly = data.get('hourly') or {}
+        hours = []
+        for i, at in enumerate(hourly.get('time') or []):
+            t = (hourly.get('temperature_2m') or [None] * 999)[i]
+            c = (hourly.get('weather_code') or [None] * 999)[i]
+            r = (hourly.get('precipitation_probability') or [None] * 999)[i]
+            if t is not None and c is not None:
+                hours.append((at, int(c), float(t), -1 if r is None else int(r)))
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return False
     out = ['updated=%d' % time.time(), 'place=%s' % where[2], 'unit=%s' % u,
            'now=%.1f' % now, 'code=%d' % code]
-    out += ['day=%s\t%d\t%.1f\t%.1f\t%d' % d for d in days]
+    out += ['day=%s\t%d\t%.1f\t%.1f\t%d\t%s\t%s\t%d' % (d + e) for d, e in zip(days, extra)]
+    out += ['hour=%s\t%d\t%.1f\t%d' % h for h in hours]
     write(FORECAST, '\n'.join(out) + '\n')
     tile(now, code, days, u, where[2])
     alerts(data, where[0], where[1], u)
