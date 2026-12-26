@@ -176,7 +176,9 @@ case $1 in
     # chooser). Exit 3: Android is not up; 4: no Android app opens that type;
     # 5: Android refused, or the link app is missing.
     view)
-        share=
+        share= to=
+        # (with a package: straight to that app, which ztshare listed)
+        [[ $# == 5 && $4 == share && $5 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] && { to=$5; set -- "$1" "$2" "$3" share; }
         [[ $# == 4 && $4 == share ]] && { share=1; set -- "$1" "$2" "$3"; }
         [[ $# == 3 && $3 =~ ^[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ ]] || exit 2
         src=$(realpath -e -- "$2") || exit 2
@@ -234,12 +236,17 @@ case $1 in
                 apps=$(cmd package query-activities --brief -a android.intent.action.SEND -t "$2" |
                     grep / | grep -v "^ *org\.ztos\.links/" | sed "s/^ *//; s|/.*||" | sort -u)
                 [ -n "$apps" ] || exit 4
-                [ "$(echo "$apps" | wc -l)" = 1 ] && front=$apps || front=android
+                if [ -n "$4" ]; then
+                    echo "$apps" | grep -qx "$4" || exit 4
+                    front=$4
+                elif [ "$(echo "$apps" | wc -l)" = 1 ]; then front=$apps
+                else front=android
+                fi
                 cmd input keyevent KEYCODE_WAKEUP
                 setprop waydroid.active_apps "$front"
                 am start -n org.ztos.links/.View --es name "$1" --es type "$2" --es token "$3" \
-                    --es action send >/dev/null 2>&1 || exit 5
-                echo "$front"' _ "$name" "$3" "$token" 2>/dev/null
+                    --es action send ${4:+--es package "$4"} >/dev/null 2>&1 || exit 5
+                echo "$front"' _ "$name" "$3" "$token" "$to" 2>/dev/null
             exit
         fi
         android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
@@ -252,6 +259,29 @@ case $1 in
             setprop waydroid.active_apps "${c%%/*}"
             am start -n org.ztos.links/.View --es name "$1" --es type "$2" --es token "$3" >/dev/null 2>&1 || exit 5
             echo "${c%%/*}"' _ "$name" "$3" "$token" 2>/dev/null
+        ;;
+    # The Android apps that take a file of TYPE shared with them (ztshare's
+    # list), one package a line; never the link app itself. Only from an
+    # Android that is up: exit 3 otherwise (this never starts it).
+    targets)
+        # (asleep, it is woken for the question and put back to sleep after)
+        [[ $# == 2 && $2 =~ ^[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9*][a-zA-Z0-9.+_*-]*$ ]] || exit 2
+        refreeze=
+        case $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) in
+            RUNNING) ;;
+            FROZEN|FREEZING)
+                refreeze=1
+                lxc-unfreeze "${lxc_args[@]}" >/dev/null 2>&1 ||
+                    timeout 5 waydroid container unfreeze >/dev/null 2>&1 || true
+                ;;
+            *) exit 3 ;;
+        esac
+        status=0
+        android_sh '[ "$(getprop sys.boot_completed)" = 1 ] || exit 3
+            cmd package query-activities --brief -a android.intent.action.SEND -t "$1" |
+                grep / | grep -v "^ *org\.ztos\.links/" | sed "s/^ *//; s|/.*||" | sort -u' _ "$2" 2>/dev/null || status=$?
+        [[ -z $refreeze ]] || timeout 5 waydroid container freeze >/dev/null 2>&1 || true
+        exit "$status"
         ;;
     close)
         [[ $# == 2 && $2 =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$ ]] || exit 2

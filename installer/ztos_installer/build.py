@@ -71,6 +71,9 @@ class Settings:
 
 # the zrn-sdk an image carries; a change here is a change to what apps run on
 ZRN_SDK_COMMIT = "93341760775f0f4fea048b895e11402ae952e487"
+# the store's phone client (zrn, zrn-exec), from ztOS-apprepo: SDK v1's reads
+# only .zexec format 1, and the store now packs format 2
+APPREPO_COMMIT = "65c225174c9babc6b96049a2dea268e6cc238838"
 
 
 def say(*words):
@@ -287,6 +290,15 @@ step "installing zrn-sdk (what ztOS apps run on)"
 rm -rf "$R/usr/src/zrn-sdk"; mkdir -p "$R/usr/src/zrn-sdk"
 ch sh -c "cd /usr/src/zrn-sdk && git init -q && git fetch -q --depth 1 https://github.com/Zerone-Laboratories/zrn-sdk $ZRNSDK && git checkout -q --detach FETCH_HEAD && [ \"\$(git rev-parse HEAD)\" = $ZRNSDK ] && make install PREFIX=/usr"
 rm -rf "$R/usr/src/zrn-sdk"
+# over SDK v1's zrn and zrn-exec (the same paths): the store's own client,
+# which reads both formats; with the fix for an app's services all unpacking
+# it at once on its first start
+step "installing the store's client (zrn, zrn-exec)"
+rm -rf "$R/usr/src/ztos-apprepo"; mkdir -p "$R/usr/src/ztos-apprepo"
+ch sh -c "cd /usr/src/ztos-apprepo && git init -q && git fetch -q --depth 1 https://github.com/Zerone-Laboratories/ztOS-apprepo $APPREPO && git checkout -q --detach FETCH_HEAD && [ \"\$(git rev-parse HEAD)\" = $APPREPO ]"
+cpin "$SRC/installer/patches/ztos-apprepo-extract-race.patch" "$R/usr/src/ztos-apprepo/extract-race.patch"
+ch sh -c "cd /usr/src/ztos-apprepo && git apply extract-race.patch && make -C client install PREFIX=/usr"
+rm -rf "$R/usr/src/ztos-apprepo"
 
 step "building ztMETRO and its apps"
 rm -rf "$R/usr/src/ztmetro"; mkdir -p "$R/usr/src"
@@ -483,7 +495,7 @@ def run_stage(s: Settings, log: Path) -> None:
         "ROOTIMG": str(s.dir / "root.img"), "SIZE": str(s.size_gb), "MKE2FS": mke2fs,
         "LABEL": "ZR_ARCH" if s.target == "starlte" else "ztos-root",
         "PKGCACHE": str(PKGCACHE),
-        "DEVDIR": DEVICES.get(s.target, ""), "GSIVERSION": gsi_version(), "ZRNSDK": ZRN_SDK_COMMIT,
+        "DEVDIR": DEVICES.get(s.target, ""), "GSIVERSION": gsi_version(), "ZRNSDK": ZRN_SDK_COMMIT, "APPREPO": APPREPO_COMMIT,
         # the device layer: devices/<dir> here; after the repository split, a
         # checkout of the device's own repository (ZTOS_DEVICE=<path>)
         "DEVSRC": os.environ.get("ZTOS_DEVICE") or str(ROOT / "devices" / DEVICES.get(s.target, "none")),

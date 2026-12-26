@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -43,7 +44,8 @@
 #define GAP 4.0			/* points between squares */
 #define MARGIN 12.0
 #define MAX_ZOOM 6.0
-enum { ACT_ITEM = 1 };
+enum { ACT_ITEM = 1, ACT_MENU, ACT_MENU_CLOSE };
+static int menu_for = -1;	/* a picture held in the grid: its menu (share) */
 
 struct item {
 	char *path;
@@ -406,6 +408,7 @@ static void scan_all(void) {
 }
 
 static void forget_items(void) {
+	if (menu_for >= 0) { menu_for = -1; zmc_list_freeze(false); }	/* (its picture may be gone) */
 	pthread_mutex_lock(&q_lock);
 	while (q_head) {
 		struct job *j = q_head;
@@ -510,7 +513,14 @@ static double render(cairo_t *cr, int page) {
 	}
 	struct zmc_list list = { .count = (n_items + COLS - 1) / COLS, .row_h = cell() + GAP,
 		.revision = grid_rev, .draw_row = draw_row, .row_hit = row_hit };
-	return zmc_list(cr, y, &list) + 20;
+	double end = zmc_list(cr, y, &list);
+	if (menu_for >= 0 && menu_for < n_items) {
+		static const char *const menu_items[] = { "share" };
+		/* under the picture's row, where the list stands */
+		double at = end - list.count * list.row_h + (menu_for / COLS + 1) * list.row_h;
+		zmc_menu(cr, at, menu_items, 1, ACT_MENU, ACT_MENU_CLOSE);
+	}
+	return end + 20;
 }
 
 static void quad(cairo_surface_t *s, double x, double y, double w, double h) {
@@ -810,7 +820,44 @@ static void open_item(int i) {
 	zmc_go(1, 1);
 }
 
+static void menu_set(int i) {
+	menu_for = i;
+	zmc_list_freeze(i >= 0);	/* the menu lies over the grid where it stands */
+}
+
+/* ztshare's list for the picture: where it can go (Messaging, Android
+ * apps); forked twice, nobody here waits for it */
+static void share(const char *path) {
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (fork() == 0) {
+			setsid();
+			int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+			if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
+			execlp("ztshare", "ztshare", path, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+static bool hold(int action, int arg) {
+	if (zmc.page == 0 && !pick_file && action == ACT_ITEM && arg >= 0 && arg < n_items && menu_for < 0) {
+		menu_set(arg);
+		return true;
+	}
+	return false;
+}
+
 static void activate(int action, int arg) {
+	if (action == ACT_MENU) {
+		int i = menu_for;
+		menu_set(-1);
+		if (i >= 0 && i < n_items && arg == 0) share(items[i].path);
+		return;
+	}
+	if (action == ACT_MENU_CLOSE) { menu_set(-1); return; }
 	if (action == ACT_ITEM && arg >= 0 && arg < n_items) {
 		if (pick_file) pick_done(items[arg].path);
 		else open_item(arg);
@@ -828,6 +875,7 @@ static void arrived(int page) {
 
 static bool back(void) {
 	if (pick_file) { pick_done(NULL); return true; }
+	if (menu_for >= 0) { menu_set(-1); zmc_redraw(); return true; }
 	if (zmc.page == 1 && !from_file) {
 		zmc.page_solid = false;
 		gliding = false;
@@ -852,7 +900,7 @@ static void resized(void) {
 
 static const struct zmc_app photos = {
 	.app_id = "ztphotos", .title = "Photos", .caps = "PHOTOS",
-	.render = render, .activate = activate, .back = back, .arrived = arrived,
+	.render = render, .activate = activate, .back = back, .arrived = arrived, .hold = hold,
 	.overlay = overlay, .touch = touch, .multitouch = true, .resized = resized,
 };
 

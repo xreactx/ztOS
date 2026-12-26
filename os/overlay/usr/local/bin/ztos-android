@@ -614,17 +614,21 @@ def file_type(path):
     return kind if re.fullmatch(r'[a-z0-9][a-z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+_-]*', kind or '') else 'application/octet-stream'
 
 
-def view(path, share=False):
+def view(path, share=False, to=None):
     """A file opened in an Android app in Waydroid (Files' "open with
     Android app"): a copy goes to the link app, and Android opens it in the
     app for its type, or asks which. With share, Android's share sheet has it
-    (Files' "share with Android app")."""
+    (Files' "share with Android app"), or with to, that one app has it
+    (ztshare's list)."""
     path = path.expanduser().resolve(strict=True)
     if not path.is_file():
         raise ValueError('Not a file: '+str(path))
     kind = file_type(path)
     runtime_dir = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/'+str(os.getuid())))
-    result = subprocess.run(['ztos-waydroid-launch', '--share' if share else '--view', str(path), kind],
+    command = ['ztos-waydroid-launch', '--share' if share else '--view', str(path), kind]
+    if share and to:
+        command.append(to)
+    result = subprocess.run(command,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if result.returncode == 0:
         return
@@ -633,6 +637,38 @@ def view(path, share=False):
            5: 'Android would not share the file.' if share else 'Android would not open the file.'}.get(result.returncode, 'Android could not be started.')
     pipe_message(runtime_dir/'ztmetro.ctl', 'notify Files|'+path.name.replace('|', '/')[:80]+'|'+why)
     raise ValueError(why)
+
+
+def share_targets(path):
+    """The Android apps a file can be shared with, for ztshare's list: a line
+    each, PACKAGE<tab>NAME<tab>ICON (the name and icon of its entry in the app
+    list, else the package and nothing). Exit 3: Android is not up, and is not
+    started for this; 4: no Android app takes the type."""
+    path = path.expanduser().resolve(strict=True)
+    kind = file_type(path)
+    result = subprocess.run(['sudo', '-n', '/usr/local/libexec/ztos-waydroid-recover', 'targets', kind],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if result.returncode:
+        sys.exit(result.returncode if result.returncode in (3, 4) else 3)
+    applications = Path(os.environ.get('XDG_DATA_HOME', str(Path.home()/'.local/share')))/'applications'
+    out = []
+    for package in result.stdout.split():
+        if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+', package):
+            continue
+        name, icon = package, ''
+        try:
+            for line in (applications/('waydroid.'+package+'.desktop')).read_text(errors='replace').splitlines():
+                if line.startswith('Name=') and name == package:
+                    name = line[5:].strip() or package
+                elif line.startswith('Icon=') and not icon:
+                    icon = line[5:].strip()
+        except OSError:
+            pass
+        out.append((name.lower(), package, name.replace('\t', ' '), icon.replace('\t', ' ')))
+    if not out:
+        sys.exit(4)
+    for _, package, name, icon in sorted(out):
+        print(package+'\t'+name+'\t'+icon)
 
 
 def main():
@@ -650,7 +686,8 @@ def main():
     item = sub.add_parser('close'); item.add_argument('package')
     sub.add_parser('list'); sub.add_parser('doctor'); sub.add_parser('sync')
     item = sub.add_parser('view'); item.add_argument('file', type=Path)
-    item = sub.add_parser('share'); item.add_argument('file', type=Path)
+    item = sub.add_parser('targets'); item.add_argument('file', type=Path)
+    item = sub.add_parser('share'); item.add_argument('file', type=Path); item.add_argument('--to')
     args = parser.parse_args()
     if args.command == 'launch':
         if args.arguments[:1] == ['--runtime']:
@@ -711,8 +748,12 @@ def main():
             launch(Path(metadata['apk']), args.arguments)
     elif args.command == 'view':
         view(args.file)
+    elif args.command == 'targets':
+        share_targets(args.file)
     elif args.command == 'share':
-        view(args.file, share=True)
+        if args.to and not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+', args.to):
+            raise ValueError('Not an Android package: '+args.to)
+        view(args.file, share=True, to=args.to)
     elif args.command == 'sync':
         for change in sync_waydroid(): print(change)
         for metadata in installed().values():

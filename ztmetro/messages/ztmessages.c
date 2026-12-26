@@ -27,6 +27,7 @@
  *
  *	ztmessages			the conversations
  *	ztmessages NUMBER		that conversation, ready to type
+ *	ztmessages --attach PICTURE	a new message with that picture (sharing it)
  *	ztmessages --render PAGE FILE	draw a page into a PNG (threads, thread, draft, new)
  */
 #define _GNU_SOURCE
@@ -1066,6 +1067,19 @@ static double draw_new(cairo_t *cr) {
 		y += zmc_text(cr, n_recips + (to[0] != 0) > 1 ? "A group text: everyone gets it as one picture message."
 			: "Add more people to make it a group text.", FONT_REGULAR, 13, MARGIN, y + 4, zmc.width - 2 * MARGIN) + 8;
 	}
+	/* While the keyboard is up it covers the strip with the picture, so
+	 * one shared from another app shows here too, under the To box */
+	if (attach[0] && focus == 1) {
+		double pw = 0, ph = 0, side = PIC_STRIP - 12;
+		if (pic_size(attach, side * 1.6, side, &pw, &ph)) pic_draw(cr, attach, MARGIN, y + 4, pw, ph);
+		zmc_fg(cr);
+		double tx = MARGIN + (pw > 0 ? pw : side) + 12;
+		zmc_text(cr, "picture", FONT_REGULAR, 15, tx, y + 10, 0);
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		zmc_text(cr, "goes with the message", FONT_REGULAR, 12, tx, y + 32, 0);
+		cairo_new_path(cr);
+		y += side + 12;
+	}
 	/* people whose name or number holds what has been typed */
 	int offered = 0;
 	for (int i = 0; i < n_contacts && to[0] && offered < 4 && focus == 1; i++) {
@@ -1141,6 +1155,9 @@ static bool recip_add(const char *typed) {
  * shell's REPLY): that conversation, typing at once, and gone again once the
  * answer is sent or back is pressed, to whatever was in front before. */
 static bool reply_mode, reply_typing;
+/* --attach PICTURE: a picture shared from another app (ztshare): a new
+ * message with it, the keyboard up for who to send it to */
+static bool attach_typing;
 
 static void send_draft(void) {
 	char digits[256] = "";
@@ -1571,6 +1588,12 @@ static void resized(void) {
 }
 
 static void arrived(int page) {
+	if (page == P_NEW && attach[0] && !attach_typing) {
+		attach_typing = true;
+		focus = 1;
+		zmc_keyboard(true);
+		zmc_redraw();
+	}
 	if (reply_mode && page == P_THREAD && !reply_typing) {
 		reply_typing = true;	/* once: the box, with the keyboard up */
 		focus = 0;
@@ -1652,6 +1675,10 @@ int main(int argc, char **argv) {
 		open_thread(argv[2]);
 		reply_mode = true;
 		first = P_THREAD;
+	} else if (argc == 3 && !strcmp(argv[1], "--attach") && argv[2][0] == '/' && access(argv[2], R_OK) == 0) {
+		snprintf(attach, sizeof(attach), "%s", argv[2]);
+		focus = 1;
+		first = P_NEW;
 	} else if (argc == 2 && argv[1][0] != '-') {
 		open_thread(argv[1]);
 		first = P_THREAD;

@@ -1,0 +1,29 @@
+diff --git a/client/zrnlib/zexec.py b/client/zrnlib/zexec.py
+index 55fbed6..feb301c 100644
+--- a/client/zrnlib/zexec.py
++++ b/client/zrnlib/zexec.py
+@@ -305,9 +305,11 @@ def extract(path, dest):
+     """Unpack into dest (made fresh), keeping the executable bit."""
+     z = open_zexec(path)
+     with z:
+-        tmp = dest + ".part"
++        # (a folder of this process's own: an app's services and its window
++        # can all start at once, and each unpacks it the first time)
++        import shutil
++        tmp = f"{dest}.part.{os.getpid()}"
+         if os.path.exists(tmp):
+-            import shutil
+             shutil.rmtree(tmp)
+         os.makedirs(tmp)
+         for info in z.infolist():
+@@ -319,4 +321,9 @@ def extract(path, dest):
+                 out.write(src.read())
+             mode = (info.external_attr >> 16) & 0o777
+             os.chmod(target, 0o755 if mode & 0o111 else 0o644)
+-        os.replace(tmp, dest)
++        try:
++            os.replace(tmp, dest)
++        except OSError:
++            if not os.path.isdir(dest):
++                raise
++            shutil.rmtree(tmp, ignore_errors=True)  # another got there first

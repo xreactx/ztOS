@@ -9,11 +9,12 @@ import java.io.File;
 /**
  * A file from ztOS's Files app, opened in an Android app. The ztOS side has
  * put a copy in this app's files/view folder (see Files) and starts this with
- *     --es name NAME --es type MIME --es token TOKEN [--es action send]
+ *     --es name NAME --es type MIME --es token TOKEN [--es action send [--es package PACKAGE]]
  * the token being the one the link app shares with the ztOS side, so that no
  * other Android app can have files given out through it. Android's chooser
  * comes when more than one app opens the type. With action "send" it is
- * shared instead (Android's share sheet).
+ * shared instead (Android's share sheet), or with a package, straight to
+ * that app (ztOS's own share list, ztshare, chose it).
  */
 public final class View extends Activity {
     @Override protected void onCreate(Bundle saved) {
@@ -35,10 +36,18 @@ public final class View extends Activity {
                 send.putExtra(Intent.EXTRA_STREAM, uri);
                 send.setClipData(android.content.ClipData.newRawUri(name, uri));
                 send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                view = Intent.createChooser(send, null);
-                view.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-                    new android.content.ComponentName[] { new android.content.ComponentName(this, Share.class) });
-                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                String to = in.getStringExtra("package");
+                if (to != null && to.matches("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+")
+                        && !to.equals(getPackageName())) {
+                    view = send;
+                    view.setPackage(to);
+                    view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                } else {
+                    view = Intent.createChooser(send, null);
+                    view.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                        new android.content.ComponentName[] { new android.content.ComponentName(this, Share.class) });
+                    view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
             } else {
                 view = new Intent(Intent.ACTION_VIEW);
                 view.setDataAndType(uri, type);

@@ -44,7 +44,7 @@ static const char *const shortcut_titles[] = { "Downloads", "Documents", "Pictur
 static const char *const shortcut_details[] = { "folder", "folder", "folder", "folder", "folder", "what Android apps saved", "Android apps' storage" };
 #define N_SHORTCUTS 7
 static int android_item = -1;	/* "open with Android app", where it is in the menu */
-static int share_item = -1;	/* "share with Android app" */
+static int share_item = -1;	/* "share": ztshare's list (Messaging, Android apps) */
 static int menu_count;
 static enum menu_kind menu;
 static pid_t job = -1;
@@ -154,11 +154,10 @@ static void menu_open_file(const char *path) {
 		if (waydroid) {
 			menu_items[0] = "open with Android app";
 			android_item = 0;
-			menu_items[1] = "share with Android app";
-			share_item = 1;
-			menu_count = 2;
 			g_free(waydroid);
 		}
+		menu_items[menu_count] = "share";
+		share_item = menu_count++;
 	} else {
 		for (int i = 0; i < n_handlers; i++) {
 			const char *name = g_app_info_get_display_name(handlers[i]);
@@ -172,10 +171,10 @@ static void menu_open_file(const char *path) {
 		if (waydroid) {
 			menu_items[menu_count] = "open with Android app";
 			android_item = menu_count++;
-			menu_items[menu_count] = "share with Android app";
-			share_item = menu_count++;
 			g_free(waydroid);
 		}
+		menu_items[menu_count] = "share";
+		share_item = menu_count++;
 	}
 	menu = MENU_OPEN;
 	zmc_redraw();
@@ -284,9 +283,9 @@ static void child_start_inspect(const char *path) {
 	}
 }
 
-/* The file opened in an Android app, or shared with one: ztos-android view
- * (or share), which starts Android if it must and says so itself if no
- * Android app takes it. Left to run on its own (forked twice: nobody here
+/* The file opened in an Android app (ztos-android view, which starts Android
+ * if it must and says so itself if no Android app takes it), or shared:
+ * ztshare's list of where it can go. Left to run on its own (forked twice: nobody here
  * waits for it). */
 static void launch_android(bool share) {
 	pid_t pid = fork();
@@ -295,7 +294,8 @@ static void launch_android(bool share) {
 			setsid();
 			int null = open("/dev/null", O_RDWR | O_CLOEXEC);
 			if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
-			execlp("ztos-android", "ztos-android", share ? "share" : "view", selected, (char *)NULL);
+			if (share) execlp("ztshare", "ztshare", selected, (char *)NULL);
+			else execlp("ztos-android", "ztos-android", "view", selected, (char *)NULL);
 			_exit(127);
 		}
 		_exit(0);
