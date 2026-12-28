@@ -88,6 +88,8 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_data_control_v1.h>
+#include <wlr/types/wlr_ext_data_control_v1.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
 #include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
@@ -26316,6 +26318,11 @@ int main(int argc, char *argv[]) {
 	wlr_fractional_scale_manager_v1_create(server.wl_display, 1);
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
+	/* the clipboard for a helper with no window, as wl-copy: without it,
+	 * wl-copy opens a window of its own for a moment, and the shell went
+	 * home when it closed (2026-12-28) */
+	wlr_ext_data_control_manager_v1_create(server.wl_display, 1);
+	wlr_data_control_manager_v1_create(server.wl_display);
 	wlr_viewporter_create(server.wl_display);
 
 	server.output_layout = wlr_output_layout_create(server.wl_display);
