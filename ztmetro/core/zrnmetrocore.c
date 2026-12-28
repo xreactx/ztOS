@@ -3747,12 +3747,14 @@ void zmc_back(void) {
 
 double zmc_switch(cairo_t *cr, double y, const char *title, bool on, int action) {
 	zmc_fg(cr);
-	zmc_text(cr, title, FONT_SEMILIGHT, 21, MARGIN, y, zmc.width - 2 * MARGIN - 64);
+	double th = zmc_text(cr, title, FONT_SEMILIGHT, 21, MARGIN, y, zmc.width - 2 * MARGIN - 64);
+	/* a title that wraps pushes its On or Off down, not over its second line */
+	double more = th > 34 ? th - 28 : 0;
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, on ? "On" : "Off", FONT_REGULAR, 13, MARGIN, y + 26, 0);
+	zmc_text(cr, on ? "On" : "Off", FONT_REGULAR, 13, MARGIN, y + 26 + more, 0);
 	zmc_toggle(cr, zmc.width - MARGIN - 54, y + 4, on);
-	zmc_add_hit(0, y - 4, zmc.width, 52, action, 0);
-	return y + 66;
+	zmc_add_hit(0, y - 4, zmc.width, 52 + more, action, 0);
+	return y + 66 + more;
 }
 
 static bool osk_wanted;		/* (see zmc_keyboard) */

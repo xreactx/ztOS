@@ -1013,6 +1013,7 @@ struct zt_server {
 	struct wlr_idle_notifier_v1 *idle_notifier;	/* for hypridle and the like */
 	uint32_t wifi_read_ms;
 	bool wifi_suspend;
+	bool double_tap;	/* on the dark glass, the lock screen or the status bar */
 	bool wifi_suspended_by_sleep;
 	float lock_y;			/* 0 covering the screen, -height pushed off the top */
 	float lock_lift;		/* the Metro lock's clock block: 0 low, 1 raised with the notification row shown */
@@ -5063,6 +5064,8 @@ static void load_config(struct zt_server *server) {
 			server->lock_enabled = strcmp(value, "off") != 0;
 		} else if (strcmp(key, "wifi_suspend") == 0) {
 			server->wifi_suspend = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
+		} else if (strcmp(key, "double_tap") == 0) {
+			server->double_tap = strcmp(value, "off") != 0;
 		} else if (strcmp(key, "style") == 0) {
 			/* ztRetrofit's look: metro (Start), dotmatrix (ZrnDotMatrix).
 			 * The session runs in one; this is the one the next starts in */
@@ -17663,15 +17666,15 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		return;	/* at the ear, or just away from it: a cheek is not a finger */
 	}
 	if (!server->screen_on && !server->boot_logo_stage) {
-		if (dt_down(id, px, py, true)) {
+		if (dt_down(id, px, py, server->double_tap)) {
 			wlr_log(WLR_INFO, "double tap: screen on");
 			screen_set(server, true);
 			activity(server);
 		}
 		return;	/* asleep: the glass does nothing else */
 	}
-	bool off_zone = (server->locked && !server->auth_active) ||
-		(!server->shade_open && server->shade_h < 0.01f && py <= STATUS_H + 12);
+	bool off_zone = server->double_tap && ((server->locked && !server->auth_active) ||
+		(!server->shade_open && server->shade_h < 0.01f && py <= STATUS_H + 12));
 	if (dt_down(id, px, py, off_zone) && server->screen_on) {
 		wlr_log(WLR_INFO, "double tap: screen off");
 		screen_set(server, false);
@@ -20536,6 +20539,8 @@ static void ctl_command(struct zt_server *server, char *line) {
 			snprintf(a2, sizeof(a2), "%s", f[3]);
 		}
 		dialog_show(server, f[0], f[1], b1, a1, b2, a2);
+	} else if (strcmp(line, "double_tap on") == 0 || strcmp(line, "double_tap off") == 0) {
+		server->double_tap = line[12] == 'n';	/* (Settings' switch) */
 	} else if (strncmp(line, "wifi_suspend on", 15) == 0) {
 		server->wifi_suspend = true;
 	} else if (strncmp(line, "wifi_suspend off", 16) == 0) {
@@ -26236,6 +26241,7 @@ int main(int argc, char *argv[]) {
 	server.osk_box_bottom = -1;
 	server.app_alpha = 1.0f;
 	server.lock_enabled = true;
+	server.double_tap = true;
 	server.key_sound_fd = -1;
 	server.pc_fd = server.pc_status_fd = -1;
 	server.pc_pressed = -1;

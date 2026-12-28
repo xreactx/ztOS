@@ -121,6 +121,7 @@ enum action {
 	ACT_HAPTICS,
 	ACT_WIFI_RADIO,
 	ACT_WIFI_SUSPEND,
+	ACT_DOUBLE_TAP,
 	ACT_WIFI_CONNECT,
 	ACT_WIFI_RESCAN,
 	ACT_WIFI_PASSWORD,	/* the box */
@@ -249,6 +250,7 @@ static struct {
 
 	bool wifi_on, wifi_loading;
 	bool wifi_suspend;
+	bool double_tap;	/* double tap wakes the screen and turns it off */
 	struct network networks[MAX_NETWORKS];
 	int n_networks;
 	char wifi_status[96];
@@ -290,6 +292,7 @@ static struct {
 	.start_wall = "/usr/local/share/backgrounds/ztos/Lumia Cyan/Background_01.jpg",
 	.lock_wall = "/usr/local/share/backgrounds/ztos/Lumia Cyan lock screens/Wallpaper_01.jpg",
 	.haptic_strength = 80,
+	.double_tap = true,
 	.haptic_group = { 100, 100, 100, 100, 100, 100 },
 	.quick = { 0, 1, 2, 3, 4, 5, 7, 8 },
 	.accent = 5,
@@ -739,6 +742,8 @@ static void config_load(void) {
 			else app.timeout_idx = 4;
 		} else if (strcmp(key, "wifi_suspend") == 0) {
 			app.wifi_suspend = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
+		} else if (strcmp(key, "double_tap") == 0) {
+			app.double_tap = strcmp(val, "off") != 0;
 		}
 	}
 	if (f) fclose(f);
@@ -903,7 +908,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 25 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 26 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -944,6 +949,8 @@ static void config_save(void) {
 	snprintf(keys[23 + N_HAPTIC_GROUPS].value, 32, "%s", app.theme ? "light" : "dark");
 	keys[24 + N_HAPTIC_GROUPS].key = "frost";
 	snprintf(keys[24 + N_HAPTIC_GROUPS].value, 32, "%d", app.frost ? 1 : 0);
+	keys[25 + N_HAPTIC_GROUPS].key = "double_tap";
+	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", app.double_tap ? "on" : "off");
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
 	snprintf(keys[1].value, 32, "%d", app.columns);
 	snprintf(keys[2].value, 32, "%s", app.haptics ? "on" : "off");
@@ -2311,6 +2318,7 @@ static double draw_display(cairo_t *cr) {
 
 	static const char *const timeouts[] = { "30 seconds", "1 minute", "3 minutes", "5 minutes", "Never" };
 	y = picker(cr, y, "Screen times out after", timeouts, 5, app.timeout_idx, ACT_TIMEOUT_CYCLE);
+	y = zmc_switch(cr, y, "Double tap to wake and sleep", app.double_tap, ACT_DOUBLE_TAP);
 	/* the shell sizes itself to the panel (360 points across); this is a step either side */
 	static const char *const scales[] = { "Compact", "Standard", "Large" };
 	y = picker(cr, y, "Display scaling", scales, 3, app.scale_idx, ACT_SCALE_CYCLE);
@@ -4024,6 +4032,16 @@ static void activate(int action, int arg) {
 		}
 		app.wifi_on = !app.wifi_on;
 		wifi_refresh(app.wifi_on ? "sleep 3" : NULL);
+		break;
+	case ACT_DOUBLE_TAP:
+		app.double_tap = !app.double_tap;
+		config_save();
+		{
+			const char *runtime = getenv("XDG_RUNTIME_DIR");
+			char ctl_path[256];
+			snprintf(ctl_path, sizeof(ctl_path), "%s/ztmetro.ctl", runtime ? runtime : "/tmp");
+			pipe_tell(ctl_path, app.double_tap ? "double_tap on\n" : "double_tap off\n");
+		}
 		break;
 	case ACT_WIFI_SUSPEND:
 		app.wifi_suspend = !app.wifi_suspend;
