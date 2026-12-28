@@ -98,6 +98,7 @@ enum action {
 	ACT_PIVOT_PLUS,	/* the plus on speed dial: pick a number from the history */
 	ACT_MUTE, ACT_SPEAKER, ACT_CALL_KEYS, ACT_REPLY,
 	ACT_CANCEL,	/* the keypad's cancel: back to the history */
+	ACT_NUMBER,	/* the number typed so far: held, a paste */
 	ACT_LETTERS,	/* a letter's square on the contacts tab */
 	ACT_LETTER,	/* arg: a cell of the letters (zb_letter) */
 };
@@ -704,6 +705,9 @@ static double draw_keypad(cairo_t *cr) {
 	double size = strlen(digits) > 13 ? 26 : 34;
 	zmc_fg(cr);
 	zmc_text(cr, digits, FONT_LIGHT, size, MARGIN, y + (34 - size) / 2, zmc.width - 2 * MARGIN - 50);
+	/* (from under the title: a hold that starts on it is not given) */
+	double num_top = fmax(y - 4, zmc_header_h());
+	zmc_add_hit(0, num_top, zmc.width - MARGIN - 54, y + 52 - num_top, ACT_NUMBER, 0);
 	if (digits[0]) {
 		const char *name = emergency ? (emergency_number(digits) ? "emergency number" : "emergency numbers only") : name_of(digits);
 		/* backspace: an arrow-shaped key with a cross in it */
@@ -1276,6 +1280,8 @@ static void activate(int action, int arg) {
 		}
 		break;
 	}
+	case ACT_NUMBER:
+		break;	/* (held: a paste) */
 	case ACT_ERASE:
 		if (len) {
 			digits[len - 1] = 0;
@@ -1456,6 +1462,27 @@ static bool hold(int action, int arg) {
 			digits[len] = '+';
 			digits[len + 1] = 0;
 		}
+		return true;
+	}
+	if (zmc.page == P_KEYPAD && action == ACT_NUMBER && !on_call()) {
+		/* held, the number takes what is on the clipboard: the digits of
+		 * it, and + * #; the rest (spaces, dashes, brackets) goes */
+		char got[256] = "";
+		FILE *f = popen("wl-paste --no-newline --type text 2>/dev/null", "r");
+		if (f) {
+			size_t n = fread(got, 1, sizeof(got) - 1, f);
+			got[n] = 0;
+			pclose(f);
+		}
+		size_t len = strlen(digits), added = 0;
+		for (const char *c = got; *c && len + 1 < sizeof(digits) - 1; c++) {
+			if (isdigit((unsigned char)*c) || ((*c == '*' || *c == '#') ) || (*c == '+' && len == 0)) {
+				digits[len++] = *c;
+				added++;
+			}
+		}
+		digits[len] = 0;
+		if (added) zmc_haptic("click");
 		return true;
 	}
 	if (zmc.page == P_KEYPAD && action == ACT_ERASE) {
