@@ -49,7 +49,7 @@
 #define MARGIN ZMC_MARGIN
 #define MAX_TEXT 1800	/* UTF-8 bytes; the daemon splits long messages */
 
-enum page { P_THREADS, P_THREAD, P_NEW };
+enum page { P_THREADS, P_THREAD, P_NEW, P_SELECT };
 
 enum action {
 	ACT_OPEN = 1,	/* arg: which conversation */
@@ -65,6 +65,10 @@ enum action {
 	ACT_PICTURE,	/* choose a picture to go with it */
 	ACT_UNPICK,	/* the chosen picture out again */
 	ACT_UNRECIP,	/* arg: a person off the new message's list */
+	ACT_BUBBLE,	/* arg: a message; held, its menu */
+	ACT_MSG_MENU,	/* arg: copy, or select text */
+	ACT_WORD,	/* arg: a word of the message being selected from */
+	ACT_COPY_PART, ACT_SELECT_ALL,
 };
 
 enum state { M_IN, M_SENT, M_PENDING, M_FAILED };
@@ -97,6 +101,12 @@ static char recips[MAX_RECIPS][32];	/* who a new one goes to, besides what is in
 static int n_recips;
 static int focus = -1;		/* 0 the message, 1 the number */
 static int menu_for = -1;
+static int msg_menu = -1;	/* the message whose menu is open */
+/* "select text": a copy of the message, and its words as byte spans */
+#define MAX_WORDS 4096
+static char sel_text[8192];
+static int sel_words, sel_from = -1, sel_to = -1;
+static int word_at[MAX_WORDS], word_end[MAX_WORDS];
 static char note[80];
 static bool selecting, selected[100], more;
 static bool dry_run;
@@ -839,6 +849,7 @@ static void draw_compose(cairo_t *cr, double y, int page) {
 /* The page remains a GPU-scrolled cache; only this small fixed strip changes
  * with the draft. Its touches belong to the strip, never to a row behind it. */
 static int footer_height(int page) {
+	if (page == P_SELECT) return 0;	/* (its buttons are on the page) */
 	return page == P_THREADS ? 76 : (int)box_h + 94 + (more ? 44 : 0) + (attach[0] ? PIC_STRIP : 0);
 }
 
@@ -859,6 +870,7 @@ static void overlay(int page) {
 	static unsigned revision;
 	static int width, height;
 	int h = footer_height(page);
+	if (page == P_SELECT) return;
 	/* the rising bubble is under the strip, over the page */
 	if (rise_message >= 0 && rise_surface && rise_start) {
 		double t = fmin(1, (zmc_now_ms() - rise_start) / (double)RISE_MS);
@@ -972,6 +984,7 @@ static double draw_thread(cairo_t *cr) {
 	zmc_text_line(cr, name, FONT_SEMILIGHT, 28, MARGIN, zmc_landscape() ? 22 : 46, zmc.width - 2 * MARGIN);
 	cairo_new_path(cr);
 	time_t since = sample ? 0 : hidden_before(with);
+	double menu_at = -1;
 	/* A short conversation sits on the box, not under the title: with the
 	 * keyboard up the shell lifts the whole window, and the title goes
 	 * off the top. Longer ones reach it anyway, so are not measured twice. */
@@ -1018,10 +1031,13 @@ static double draw_thread(cairo_t *cr) {
 		} else {
 			bubble(cr, m, x, y, w, h, stamp, !in);
 		}
-		if (m->state == M_FAILED && !sample) {
-			zmc_add_hit(x, y + 8, w, h, ACT_RETRY, i);
-		}
+		if (!sample) zmc_add_hit(x, y + 8, w, h, m->state == M_FAILED ? ACT_RETRY : ACT_BUBBLE, i);
+		if (i == msg_menu) menu_at = y + 8 + h + 4;
 		y += h + (in ? 18 : 26);
+	}
+	if (msg_menu >= 0 && menu_at >= 0) {
+		static const char *const items[] = { "copy", "select text" };
+		zmc_menu(cr, menu_at, items, 2, ACT_MSG_MENU, ACT_MENU_CLOSE);
 	}
 	return y + footer_height(P_THREAD) + 12;
 }
@@ -1104,6 +1120,92 @@ static double draw_new(cairo_t *cr) {
 	return y + 150;
 }
 
+/* ---- copying ---------------------------------------------------------------- */
+
+/* the system clipboard, through wl-clipboard (as Superscan does) */
+static void clip_copy(const char *text, size_t len) {
+	if (sample || !len) return;
+	FILE *f = popen("wl-copy", "w");
+	if (f) {
+		fwrite(text, 1, len, f);
+		pclose(f);
+	}
+	zmc_haptic("click");
+	snprintf(note, sizeof(note), "Copied.");
+	footer_revision++;
+}
+
+/* The message to choose from, cut into words: their byte spans, so what is
+ * copied keeps its own spaces and lines. */
+static void select_begin(const char *text) {
+	snprintf(sel_text, sizeof(sel_text), "%s", text);
+	sel_words = 0;
+	for (int i = 0; sel_text[i] && sel_words < MAX_WORDS; ) {
+		while (sel_text[i] == ' ' || sel_text[i] == '\n' || sel_text[i] == '\t' || sel_text[i] == '\r') i++;
+		if (!sel_text[i]) break;
+		word_at[sel_words] = i;
+		while (sel_text[i] && sel_text[i] != ' ' && sel_text[i] != '\n' && sel_text[i] != '\t' && sel_text[i] != '\r') i++;
+		word_end[sel_words++] = i;
+	}
+	sel_from = sel_to = -1;
+}
+
+/* Each word is a tap: the first picks where it starts, the next where it
+ * ends (either way round); a third starts again. */
+static double draw_select(cairo_t *cr) {
+	double y = zmc_header(cr, "select text");
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, sel_from < 0 ? "Tap the first word, then the last."
+		: sel_from == sel_to ? "Now tap the last word." : "Copy it, or tap a word to start again.",
+		FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 18;
+	const double size = 20, line = 34, space = zmc_text_width(" ", FONT_REGULAR, size);
+	const double left = MARGIN, right = zmc.width - MARGIN;
+	int lo = sel_from < sel_to ? sel_from : sel_to, hi = sel_from < sel_to ? sel_to : sel_from;
+	double x = left;
+	for (int w = 0; w < sel_words; w++) {
+		char word[1024];
+		int len = word_end[w] - word_at[w];
+		if (len > (int)sizeof(word) - 1) len = sizeof(word) - 1;
+		memcpy(word, sel_text + word_at[w], (size_t)len);
+		word[len] = 0;
+		/* a line the message itself breaks */
+		if (w > 0) for (int c = word_end[w - 1]; c < word_at[w]; c++) if (sel_text[c] == '\n') { x = left; y += line; }
+		double ww = zmc_text_width(word, FONT_REGULAR, size), wh = line;
+		if (x > left && x + ww > right) { x = left; y += line; }
+		bool on = lo >= 0 && w >= lo && w <= hi;
+		if (ww > right - left) {	/* (a long address): wrapped on its own lines */
+			cairo_save(cr);
+			cairo_set_source_rgba(cr, 0, 0, 0, 0);
+			wh = fmax(line, zmc_text(cr, word, FONT_REGULAR, size, 0, -10000, right - left) + 6);
+			cairo_restore(cr);
+			ww = right - left;
+		}
+		if (on) {
+			zmc_accent(cr);
+			cairo_rectangle(cr, x - 3, y - 2, ww + 6, wh);
+			cairo_fill(cr);
+			cairo_set_source_rgb(cr, 1, 1, 1);
+		} else {
+			zmc_fg(cr);
+		}
+		zmc_text(cr, word, FONT_REGULAR, size, x, y, ww >= right - left ? right - left : 0);
+		cairo_new_path(cr);
+		zmc_add_hit(x - space / 2, y - 2, ww + space, wh, ACT_WORD, w);
+		if (wh > line) { y += wh - line; x = right; }
+		else x += ww + space;
+	}
+	y += line + 24;
+	double bw = (zmc.width - 2 * MARGIN - 12) / 2;
+	zmc_button(cr, MARGIN, y, bw, "copy", ACT_COPY_PART, 0);
+	zmc_button(cr, MARGIN + bw + 12, y, bw, "select all", ACT_SELECT_ALL, 0);
+	y += 60;
+	if (note[0]) {
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		y += zmc_text(cr, note, FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN);
+	}
+	return y + 40;
+}
+
 static double render(cairo_t *cr, int page) {
 	switch (page) {
 	case P_THREADS: {
@@ -1117,6 +1219,7 @@ static double render(cairo_t *cr, int page) {
 		return y;
 	}
 	case P_NEW: return draw_new(cr);
+	case P_SELECT: return draw_select(cr);
 	}
 	return 0;
 }
@@ -1411,7 +1514,44 @@ static void activate(int action, int arg) {
 	}
 	case ACT_MENU_CLOSE:
 		menu_for = -1;
+		msg_menu = -1;
 		break;
+	case ACT_MSG_MENU:
+		if (msg_menu >= 0 && msg_menu < n_messages) {
+			const char *text = messages[msg_menu].text;
+			if (arg == 0) {
+				clip_copy(text, strlen(text));
+			} else if (text[0]) {
+				select_begin(text);
+				note[0] = 0;
+				focus = -1;
+				zmc_keyboard(false);
+				zmc_go(P_SELECT, 1);
+			}
+		}
+		msg_menu = -1;
+		break;
+	case ACT_WORD:
+		if (arg < 0 || arg >= sel_words) break;
+		note[0] = 0;
+		if (sel_from < 0 || sel_from != sel_to) sel_from = sel_to = arg;
+		else sel_to = arg;
+		break;
+	case ACT_SELECT_ALL:
+		note[0] = 0;
+		if (sel_words) { sel_from = 0; sel_to = sel_words - 1; }
+		break;
+	case ACT_COPY_PART: {
+		if (sel_from < 0) { snprintf(note, sizeof(note), "Tap a word first."); break; }
+		int lo = sel_from < sel_to ? sel_from : sel_to, hi = sel_from < sel_to ? sel_to : sel_from;
+		size_t len = (size_t)(word_end[hi] - word_at[lo]);
+		/* one word, such as a code: without the stop or comma after it */
+		while (lo == hi && len > 1 && strchr(".,;:!?)\"'", sel_text[word_at[lo] + len - 1])) len--;
+		clip_copy(sel_text + word_at[lo], len);
+		break;
+	}
+	case ACT_BUBBLE:
+		break;	/* (held: its menu) */
 	}
 }
 
@@ -1420,7 +1560,7 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	static int finger;
 	double top = zmc.height - footer_height(zmc.page);
 	if (phase == 0) {
-		if (y < top) return false;
+		if (zmc.page == P_SELECT || y < top) return false;
 		down_x = last_x = x; down_y = last_y = y; finger = id;
 		return true;
 	}
@@ -1449,6 +1589,12 @@ static bool touch(int phase, int id, double x, double y, uint32_t time) {
 static bool hold(int action, int arg) {
 	if (zmc.page == P_THREADS && action == ACT_OPEN && menu_for < 0) {
 		menu_for = arg;
+		return true;
+	}
+	if (zmc.page == P_THREAD && (action == ACT_BUBBLE || action == ACT_RETRY) && msg_menu < 0 &&
+	    arg >= 0 && arg < n_messages && messages[arg].text[0]) {
+		msg_menu = arg;
+		zmc_haptic("click");
 		return true;
 	}
 	return false;
@@ -1493,9 +1639,16 @@ static bool back(void) {
 		return false;	/* (not to the list: it was only to answer one) */
 	}
 	if (more) { more = false; footer_revision++; zmc_redraw(); return true; }
-	if (menu_for >= 0) {
-		menu_for = -1;
+	if (menu_for >= 0 || msg_menu >= 0) {
+		menu_for = msg_menu = -1;
 		zmc_redraw();
+		return true;
+	}
+	if (zmc.page == P_SELECT) {
+		note[0] = 0;
+		footer_revision++;
+		zmc_go(P_THREAD, -1);
+		zmc_scroll_end();
 		return true;
 	}
 	if (selecting) { selecting = false; footer_revision++; zmc_redraw(); return true; }
@@ -1534,7 +1687,7 @@ static void tick(void) {
 	static int waiting;
 	static time_t newest;
 	static bool first = true;
-	if (selecting || menu_for >= 0) return;
+	if (selecting || menu_for >= 0 || msg_menu >= 0) return;
 	/* someone looking at it has read it; not if the app is only behind others */
 	if (zmc.page == P_THREAD && zmc.active) mark_read();
 	if (!files_moved() && !waiting) return;
@@ -1669,6 +1822,18 @@ int main(int argc, char **argv) {
 		if (!strcmp(argv[2], "new") && getenv("ZT_RECIPS")) {
 			n_recips = group_split(getenv("ZT_RECIPS"), recips);
 			focus = 1;
+		}
+		/* "select": choosing part of a message, some words of it chosen */
+		if (!strcmp(argv[2], "select")) {
+			select_begin("Your code is 482913. Meet at https://example.com/a/very/long/address/that/does/not/fit/on/one/line ok?\nSee you there");
+			sel_from = 3; sel_to = 4;
+			return zmc_render_png(&messaging, P_SELECT, 664, argv[3]);
+		}
+		if (!strcmp(argv[2], "menu")) {
+			for (int i = 0; i < n_messages; i++) if (in_thread(&messages[i], with) && messages[i].state == M_IN) msg_menu = i;
+			sample = false;
+			int r = zmc_render_png(&messaging, P_THREAD, 664, argv[3]);
+			return r;
 		}
 		int page = !strcmp(argv[2], "thread") || !strcmp(argv[2], "draft") || !strcmp(argv[2], "group") ? P_THREAD
 			: !strcmp(argv[2], "new") ? P_NEW : P_THREADS;
