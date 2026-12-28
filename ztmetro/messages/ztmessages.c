@@ -301,6 +301,8 @@ static void load(void) {
 	int sent = n_messages;
 	/* the modem daemon's log: what came in, and what became of each one sent */
 	const char *log = test_log ? test_log : SMS_LOG;
+	char in_dir[400];
+	data_path(in_dir, sizeof(in_dir), "mms-in/");
 	pass = count_dir(log, "in") - MAX_MSGS / 2;
 	f = fopen(log, "r");
 	while (f && fgets(line, sizeof(line), f)) {
@@ -312,7 +314,12 @@ static void load(void) {
 			if (pass-- > 0) continue;
 			struct message *m = &messages[n_messages++];
 			m->state = M_IN;
-			m->picture[0] = 0;
+			/* a picture message's picture: the modem daemon saved it in our mms-in */
+			char *picture = next_field(&cursor);
+			if (picture[0] == '/' && !strncmp(picture, in_dir, strlen(in_dir)) && !strstr(picture, "/../"))
+				snprintf(m->picture, sizeof(m->picture), "%s", picture);
+			else
+				m->picture[0] = 0;
 			m->delivered = 0;
 			m->at = at;
 			snprintf(m->number, sizeof(m->number), "%s", number);
