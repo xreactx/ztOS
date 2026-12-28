@@ -17618,10 +17618,64 @@ static void pc_touch_up(struct zt_server *server, struct touch_point *p, bool ca
 	draw_pc(server);
 }
 
+/* Double tap: on the dark glass it wakes the screen; on the lock screen or
+ * the status bar it turns it off, as the power key does (the owner,
+ * 2026-12-28). Two short touches, the second within 350 ms of the first
+ * lifting, close together on the glass; a third does not count again. */
+#define DT_TAP_MS	250
+#define DT_GAP_MS	350
+#define DT_NEAR		40	/* points apart on the glass, at most */
+static struct {
+	bool valid, down;
+	int32_t id;
+	uint32_t down_ms, up_ms;
+	double x, y;
+} g_dt;
+
+static bool dt_down(int32_t id, double px, double py, bool eligible) {
+	uint32_t now = now_ms();
+	if (g_dt.down && now - g_dt.down_ms > 2000) g_dt.down = false;	/* (a lift that never came) */
+	if (g_dt.down) {	/* a second finger: not a tap */
+		g_dt.valid = false;
+		return false;
+	}
+	bool twice = eligible && g_dt.valid && g_dt.up_ms - g_dt.down_ms < DT_TAP_MS &&
+		now - g_dt.up_ms < DT_GAP_MS && hypot(px - g_dt.x, py - g_dt.y) < DT_NEAR;
+	g_dt.valid = eligible && !twice;
+	g_dt.down = true;
+	g_dt.id = id;
+	g_dt.down_ms = now;
+	g_dt.x = px;
+	g_dt.y = py;
+	return twice;
+}
+
+static void dt_up(int32_t id) {
+	if (g_dt.down && g_dt.id == id) {
+		g_dt.down = false;
+		g_dt.up_ms = now_ms();
+	}
+}
+
 static void touch_begin(struct zt_server *server, int32_t id, double px, double py, uint32_t time) {
 	double x, y;
 	if (prox_touch_blocked(server)) {
 		return;	/* at the ear, or just away from it: a cheek is not a finger */
+	}
+	if (!server->screen_on && !server->boot_logo_stage) {
+		if (dt_down(id, px, py, true)) {
+			wlr_log(WLR_INFO, "double tap: screen on");
+			screen_set(server, true);
+			activity(server);
+		}
+		return;	/* asleep: the glass does nothing else */
+	}
+	bool off_zone = (server->locked && !server->auth_active) ||
+		(!server->shade_open && server->shade_h < 0.01f && py <= STATUS_H + 12);
+	if (dt_down(id, px, py, off_zone) && server->screen_on) {
+		wlr_log(WLR_INFO, "double tap: screen off");
+		screen_set(server, false);
+		return;
 	}
 	phys_to_view(server, px, py, &x, &y);
 	if (server->boot_logo_stage) {
@@ -18557,6 +18611,7 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 }
 
 static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool cancelled) {
+	dt_up(id);	/* (every lift: the glass's, and ztmetro.ctl's "up") */
 	struct touch_point *p = touch_find(server, id, false);
 	if (!p) {
 		return;
