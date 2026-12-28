@@ -163,8 +163,8 @@ messages/ztmessages: messages/ztmessages.c comm/comm.h $(CORE_DEPS)
 weather/ztweather: weather/ztweather.c $(CORE_DEPS)
 	$(APP_BUILD) -o $@ weather/ztweather.c $(CORE) $(APP_LIBS) -lm
 
-share/ztshare: share/ztshare.c $(CORE_DEPS)
-	$(APP_BUILD) -o $@ share/ztshare.c $(CORE) $(APP_LIBS)
+share/ztshare: share/ztshare.c store/json.c store/json.h $(CORE_DEPS)
+	$(APP_BUILD) -o $@ share/ztshare.c store/json.c $(CORE) $(APP_LIBS) -lz
 
 messages/ztmsgtiled: messages/ztmsgtiled.c comm/comm.h
 	$(CC) $(CFLAGS) $(WARN) -Icomm -o $@ messages/ztmsgtiled.c
