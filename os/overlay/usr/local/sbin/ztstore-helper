@@ -36,6 +36,27 @@ tell() {
 	[ -p "$ctl" ] && timeout 2 sh -c 'printf "%s\n" "$2" > "$1"' _ "$ctl" "notify App Store|$1|$2"
 }
 
+# "Installed": tapped, the new app opens (the shell's notifya, by the first
+# app the packages put in the app list); plain when none of them has one
+tell_installed() {
+	ctl=/run/user/$uid/ztmetro.ctl
+	what=$1
+	shift
+	entry=
+	for n in "$@"; do
+		for d in $(pacman -Qlq -- "$n" 2>/dev/null | grep '^/usr/share/applications/[A-Za-z0-9._-]*\.desktop$'); do
+			grep -qi '^NoDisplay=true' "$d" 2>/dev/null && continue
+			entry=${d##*/}
+			break 2
+		done
+	done
+	if [ -n "$entry" ]; then
+		[ -p "$ctl" ] && timeout 2 sh -c 'printf "%s\n" "$2" > "$1"' _ "$ctl" "notifya $entry|App Store|Installed|$what"
+	else
+		tell "Installed" "$what"
+	fi
+}
+
 # The request: a plain file the person owns, in their own runtime folder. Read
 # it only through checks: never follow a link someone left there.
 req=/run/user/$uid/ztstore/request
@@ -98,7 +119,7 @@ install/repo|install/deps)
 		pacman_run -S --needed --asdeps -- "$@"
 	else
 		pacman_run -S --needed -- "$@"
-		tell "Installed" "$*"
+		tell_installed "$*" "$@"
 	fi
 	;;
 admin/file)
@@ -110,7 +131,8 @@ admin/file)
 	esac
 	[ -f "$path" ] && [ "$(stat -c %u "$path")" = "$uid" ] || fail "not a package the App Store built"
 	pacman_run -U -- "$path"
-	tell "Installed" "$(basename "$path" | sed 's/-[^-]*-[^-]*-[^-]*$//')"
+	name=$(basename "$path" | sed 's/-[^-]*-[^-]*-[^-]*$//')
+	tell_installed "$name" "$name"
 	;;
 admin/remove)
 	[ $# -eq 1 ] && valid_name "$1" || fail "bad name"

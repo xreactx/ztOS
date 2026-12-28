@@ -283,7 +283,7 @@ static void dl_action(GDBusConnection *bus, const char *sender, const char *path
 	const char *signal, GVariant *params, gpointer data) {
 	(void)bus;(void)sender;(void)path;(void)iface;(void)signal;(void)data;
 	guint id; const char *action; g_variant_get(params,"(u&s)",&id,&action);
-	if (strcmp(action,"open")) return;
+	if (strcmp(action,"open") && strcmp(action,"default")) return;
 	for (int i=0;i<n_downloads;i++) if (downloads[i].notification==id) { webview_download_open(i); break; }
 }
 static void dl_notified(GObject *object, GAsyncResult *result, gpointer data) {
@@ -297,7 +297,29 @@ static void dl_notified(GObject *object, GAsyncResult *result, gpointer data) {
 	if (error) fprintf(stderr,"superscan: notification: %s\n",error->message);
 	g_clear_error(&error); g_free(path);
 }
+/* A finished download straight to the shell (notifyf): tapped, the file opens
+ * in its app, with Superscan closed by then or not. false: not told. */
+static bool dl_notify_shell(struct dl_item *d, const char *summary, const char *body) {
+	if (d->state != 1 || d->path[0] != '/' || strpbrk(d->path, "|\n")) return false;
+	const char *rt = getenv("XDG_RUNTIME_DIR");
+	if (!rt || !rt[0]) return false;
+	char ctl[512], line[2048], title[96], text[256];
+	snprintf(ctl, sizeof ctl, "%s/ztmetro.ctl", rt);
+	snprintf(title, sizeof title, "%s", summary);
+	snprintf(text, sizeof text, "%s", body);
+	for (char *c = title; *c; c++) if (*c == '|' || *c == '\n') *c = '/';
+	for (char *c = text; *c; c++) if (*c == '|' || *c == '\n') *c = '/';
+	int n = snprintf(line, sizeof line, "notifyf %s|Superscan|%s|%s\n", d->path, title, text);
+	if (n <= 0 || n >= (int)sizeof line) return false;
+	int fd = open(ctl, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) return false;
+	bool ok = write(fd, line, (size_t)n) == n;
+	close(fd);
+	return ok;
+}
+
 static void dl_notify(struct dl_item *d, const char *summary, const char *body) {
+	if (dl_notify_shell(d, summary, body)) return;
 	if (!dl_bus) dl_bus = g_bus_get_sync(G_BUS_TYPE_SESSION,NULL,NULL);
 	if (!dl_bus) return;
 	static bool subscribed;
@@ -307,6 +329,8 @@ static void dl_notify(struct dl_item *d, const char *summary, const char *body) 
 	}
 	GVariantBuilder actions; g_variant_builder_init(&actions,G_VARIANT_TYPE("as"));
 	if (d->state == 1) {
+		/* ("default": what a tap on it sends) */
+		g_variant_builder_add(&actions,"s","default"); g_variant_builder_add(&actions,"s","Open");
 		g_variant_builder_add(&actions,"s","open"); g_variant_builder_add(&actions,"s","Open");
 	}
 	GVariant *hints=g_variant_new_array(G_VARIANT_TYPE("{sv}"),NULL,0);

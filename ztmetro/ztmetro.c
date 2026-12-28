@@ -917,6 +917,8 @@ struct zt_server {
 		char who[96];		/* whose it is, as the sender said (note_key) */
 		uint32_t nid;		/* ztnotifyd's id, when a tap is to reach its sender */
 		char open[32];		/* or the app a tap opens (notifyo) */
+		char target[384];	/* or the file (notifyf) or desktop entry (notifya) a tap opens */
+		char target_kind;	/* 'f' a file, 'a' an app's desktop entry, 0 none */
 		char reply[32];		/* a text's number, to answer it from here (notifyr) */
 		time_t at;
 		bool expanded;		/* tapped in the action centre: all of its text */
@@ -8871,6 +8873,51 @@ static const char *note_key(struct zt_server *server, const char *app, const cha
 	return NULL;
 }
 
+/* The app list's row for a notification's app, as note_key finds its glyph
+ * (by the desktop entry or Android package the sender gave, else by the
+ * app's name), but any row, glyph or not; -1 when there is none. */
+static int note_item(struct zt_server *server, const char *app, const char *who) {
+	char id[96];
+	const char *base = strrchr(who, '/');
+	snprintf(id, sizeof(id), "%s", base ? base + 1 : who);
+	size_t len = strlen(id);
+	if (len > 8 && strcmp(id + len - 8, ".desktop") == 0) {
+		id[len - 8] = 0;
+	}
+	const char *package = strncmp(id, "waydroid.", 9) == 0 ? id + 9 : id;
+	if (package[0]) {
+		char launch[120], tail[120];
+		snprintf(launch, sizeof(launch), " launch %s ", package);
+		snprintf(tail, sizeof(tail), " launch %s", package);
+		size_t n = strlen(package), t = strlen(tail);
+		for (int i = 0; i < server->n_items; i++) {
+			const struct app_item *it = &server->items[i];
+			if (it->header) {
+				continue;
+			}
+			const char *file = strrchr(it->desktop_path, '/');
+			file = file ? file + 1 : it->desktop_path;
+			size_t c = strlen(it->command);
+			if (strstr(it->command, launch) || (c >= t && strcmp(it->command + c - t, tail) == 0) ||
+					(strncasecmp(file, package, n) == 0 && strcmp(file + n, ".desktop") == 0)) {
+				return i;
+			}
+		}
+	}
+	static const char SUFFIX[] = " (Waydroid)";
+	for (int pass = 0; pass < 2 && app[0]; pass++) {
+		for (int i = 0; i < server->n_items; i++) {
+			const struct app_item *it = &server->items[i];
+			size_t n = strlen(app);
+			if (!it->header && (pass == 0 ? strcasecmp(it->name, app) == 0 :
+					strncasecmp(it->name, app, n) == 0 && strcmp(it->name + n, SUFFIX) == 0)) {
+				return i;
+			}
+		}
+	}
+	return -1;
+}
+
 /* What the sender said of the newest notification of the app called `app`. */
 static const char *note_who(struct zt_server *server, const char *app) {
 	for (int i = 0; i < server->n_notes; i++) {
@@ -13415,6 +13462,62 @@ static void note_invoke(uint32_t nid) {
 	run_detached("ztnotifyd", "--invoke", id, NULL);
 }
 
+static int note_item(struct zt_server *server, const char *app, const char *who);
+
+/* A tap on notification i, from its banner or the action centre: the file it
+ * is about opens in its app (notifyf), or the app it names (notifya), or its
+ * sender hears of it, or the app it asked for opens (notifyo); otherwise the
+ * app it came from, when the app list has it. true: something opened, and the
+ * notification is gone. (Texts are note_reply's.) */
+static bool note_open(struct zt_server *server, int i) {
+	if (i < 0 || i >= server->n_notes) {
+		return false;
+	}
+	char target[sizeof(server->notes[0].target)], open[sizeof(server->notes[0].open)];
+	char kind = server->notes[i].target_kind;
+	uint32_t nid = server->notes[i].nid;
+	snprintf(target, sizeof(target), "%s", server->notes[i].target);
+	bool writing = false;	/* (a screenshot is NAME.part until it is written) */
+	if (kind == 'f' && access(target, F_OK) != 0) {
+		char part[sizeof(target) + 8];
+		snprintf(part, sizeof(part), "%s.part", target);
+		writing = access(part, F_OK) == 0;
+		if (!writing) {
+			kind = 0;	/* the file has gone (moved, deleted): its app instead */
+		}
+	}
+	snprintf(open, sizeof(open), "%s", server->notes[i].open);
+	int item = -1;
+	if (kind == 'a') {
+		item = note_item(server, "", target);
+	}
+	if (item < 0 && kind != 'f' && !nid && !open[0]) {
+		item = note_item(server, server->notes[i].app, server->notes[i].who);
+	}
+	char command[sizeof(server->items[0].command)];
+	if (item >= 0) {
+		snprintf(command, sizeof(command), "%s", server->items[item].command);
+	}
+	if (kind != 'f' && !nid && !open[0] && item < 0) {
+		return false;
+	}
+	note_remove(server, i);
+	if (kind == 'f' && writing) {
+		/* opened once it is there: a few seconds at most, off the shell's loop */
+		run_detached("sh", "-c", "i=0; while [ ! -e \"$0\" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; "
+			"exec ztfiles --open \"$0\"", target);
+	} else if (kind == 'f') {
+		run_detached("ztfiles", "--open", target, NULL);
+	} else if (item >= 0) {
+		launch_cmd(server, command);
+	} else if (nid) {
+		note_invoke(nid);
+	} else {
+		launch_cmd(server, open);
+	}
+	return true;
+}
+
 /* Battery saver, on or off: the power saver profile (which has its own,
  * harder, pause of apps in the background: zrnperfd's tickle "saver"), the
  * light at SAVER_LIGHT % at most, and a mark for Weather and Settings
@@ -13636,11 +13739,8 @@ static void shade_activate(struct zt_server *server, int index) {
 			break;
 		}
 		if (index >= 20 && index - 20 < server->n_notes) {
-			if (server->notes[index - 20].nid || server->notes[index - 20].open[0]) {
-				/* its sender opens it, or its app is opened */
-				if (server->notes[index - 20].nid) note_invoke(server->notes[index - 20].nid);
-				else launch_cmd(server, server->notes[index - 20].open);
-				note_remove(server, index - 20);
+			if (note_open(server, index - 20)) {
+				/* its file, its app, or its sender opens it */
 				draw_shade(server);
 				shade_set_open(server, false);
 				damage(server);
@@ -17699,14 +17799,8 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 && server->notes[0].reply[0]) {
 			/* a text: REPLY answers it, the rest opens its conversation */
 			note_reply(server, 0, x - area_x(server) >= area_w(server) - 12 - TOAST_REPLY_W - 8);
-		} else if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 &&
-				(server->notes[0].nid || server->notes[0].open[0])) {
-			char open[32];
-			uint32_t nid = server->notes[0].nid;
-			snprintf(open, sizeof(open), "%s", server->notes[0].open);
-			note_remove(server, 0);
-			if (nid) note_invoke(nid);
-			else launch_cmd(server, open);
+		} else if (!g_sys_toast[0] && !server->locked && server->n_notes > 0) {
+			note_open(server, 0);	/* (one that opens nothing just goes) */
 		}
 		wl_event_source_timer_update(server->toast_timer, 0);
 		toast_hide(server);
@@ -20173,6 +20267,27 @@ static void ctl_command(struct zt_server *server, char *line) {
 			note_add_from(server, word ? cmd : "", app, title, text);
 			if (word)
 				snprintf(server->notes[0].open, sizeof(server->notes[0].open), "%s", cmd);
+		}
+	} else if (strncmp(line, "notifyf ", 8) == 0 || strncmp(line, "notifya ", 8) == 0) {
+		/* notifyf PATH|APP|TITLE|TEXT: tapped, the file opens in its app (a
+		 * download, a file saved from Android); notifya DESKTOP-ID|APP|TITLE|TEXT:
+		 * tapped, that app opens (one just installed). A path is absolute; a
+		 * desktop entry's id a file name. Either, unusable, is left out. */
+		char kind = line[6] == 'f' ? 'f' : 'a';
+		char *target = line + 8, *app = strchr(target, '|'), *title = app ? strchr(app + 1, '|') : NULL;
+		char *text = title ? strchr(title + 1, '|') : NULL;
+		if (text) {
+			*app++ = 0;
+			*title++ = 0;
+			*text++ = 0;
+			bool usable = target[0] && strlen(target) < sizeof(server->notes[0].target) &&
+				(kind == 'f' ? target[0] == '/' : strchr(target, '/') == NULL);
+			note_add_from(server, kind == 'a' && usable ? target : "", app, title, text);
+			if (usable && server->n_notes > 0 &&
+					!strncmp(server->notes[0].title, title, sizeof(server->notes[0].title) - 1)) {
+				snprintf(server->notes[0].target, sizeof(server->notes[0].target), "%s", target);
+				server->notes[0].target_kind = kind;
+			}
 		}
 	} else if (!strcmp(line, "saver on") || !strcmp(line, "saver off") || !strcmp(line, "saver toggle")) {
 		/* from Settings' switch */
@@ -24139,6 +24254,13 @@ static void *shot_write(void *data) {
 static void shot_banner_idle(void *data) {
 	struct zt_server *server = data;
 	note_add(server, "photos", "Screenshot saved", server->shot_name);
+	/* tapped, the screenshot itself opens (see note_open) */
+	const char *home = getenv("HOME");
+	if (home && server->n_notes > 0 && !strcmp(server->notes[0].text, server->shot_name)) {
+		snprintf(server->notes[0].target, sizeof(server->notes[0].target), "%s/Pictures/Screenshots/%s",
+			home, server->shot_name);
+		server->notes[0].target_kind = 'f';
+	}
 }
 
 /* In render_frame, with the frame's picture bound and complete. */

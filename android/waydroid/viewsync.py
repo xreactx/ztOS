@@ -47,12 +47,19 @@ def write_map(entries):
     os.replace(tmp, MAP)
 
 
-def notify(uid, title, text):
+def notify(uid, title, text, opens=None):
+    """Files' notice; with `opens` (a file), tapping it opens that file in its
+    app (the shell's notifyf)"""
     path = '/run/user/%d/ztmetro.ctl' % uid
+    title = title.replace('|', '/').replace('\n', ' ')[:80]
+    if opens and opens.startswith('/') and not any(c in opens for c in '|\n'):
+        line = 'notifyf %s|Files|%s|%s\n' % (opens, title, text)
+    else:
+        line = 'notify Files|%s|%s\n' % (title, text)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            os.write(fd, ('notify Files|%s|%s\n' % (title.replace('|', '/')[:80], text)).encode())
+            os.write(fd, line.encode())
         finally:
             os.close(fd)
     except OSError:
@@ -154,7 +161,7 @@ def main():
                 entry[2] = st.st_mtime_ns
                 entry[3] = int(time.time())
                 notify(os.stat(os.path.dirname(target)).st_uid, os.path.basename(target),
-                       'Saved your changes from Android.')
+                       'Saved your changes from Android.', target)
             else:
                 notify(os.stat(os.path.dirname(orig)).st_uid, os.path.basename(orig),
                        'Your changes in Android could not be saved here.')

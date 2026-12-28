@@ -455,8 +455,56 @@ static const struct zmc_app app = {
 	.render = render, .activate = activate, .back = back, .arrived = arrived,
 };
 
+/* ztfiles --open PATH (a notification's tap): straight into the app that
+ * opens its kind, the one chosen with "always use" or the only one there is;
+ * false when there is a choice to make, or none. */
+static bool open_default(const char *path) {
+	char *content_type = g_content_type_guess(path, NULL, 0, NULL);
+	char *mime = content_type ? g_content_type_get_mime_type(content_type) : NULL;
+	GAppInfo *chosen = mime ? g_app_info_get_default_for_type(mime, FALSE) : NULL;
+	if (chosen && (!g_app_info_should_show(chosen) ||
+			!(g_app_info_supports_files(chosen) || g_app_info_supports_uris(chosen)))) {
+		g_clear_object(&chosen);
+	}
+	if (!chosen && mime) {
+		GList *apps = g_app_info_get_all_for_type(mime);
+		int usable = 0;
+		for (GList *it = apps; it; it = it->next) {
+			GAppInfo *a = it->data;
+			if (!g_app_info_should_show(a) || !(g_app_info_supports_files(a) || g_app_info_supports_uris(a))) continue;
+			if (usable++ == 0) chosen = g_object_ref(a);
+		}
+		if (usable != 1) g_clear_object(&chosen);
+		g_list_free_full(apps, g_object_unref);
+	}
+	g_free(mime);
+	g_free(content_type);
+	if (!chosen) return false;
+	GFile *file = g_file_new_for_path(path);
+	GList *files_to_open = g_list_append(NULL, file);
+	GError *error = NULL;
+	bool ok = g_app_info_launch(chosen, files_to_open, NULL, &error);
+	g_clear_error(&error);
+	g_list_free(files_to_open);
+	g_object_unref(file);
+	g_object_unref(chosen);
+	return ok;
+}
+
 int main(int argc, char **argv) {
 	const char *env_home = getenv("HOME");
+	if (argc == 3 && !strcmp(argv[1], "--open") && argv[2][0] == '/') {
+		struct stat st;
+		if (stat(argv[2], &st) == 0 && S_ISDIR(st.st_mode)) {
+			/* a folder: Files, there */
+			snprintf(location, sizeof(location), "%s", argv[2]);
+			scan_location();
+			return zmc_run(&app, 0);
+		}
+		if (!has_suffix(argv[2], ".apk") && open_default(argv[2])) return 0;
+		argv++;	/* a choice to make: the open-with list, as for "ztfiles PATH" */
+		argc--;
+	}
 	snprintf(home, sizeof(home), "%s", env_home && env_home[0] ? env_home : "/home/alarm");
 	snprintf(location, sizeof(location), "%s", home);
 	if (argc > 1 && argv[1][0] == '/') {

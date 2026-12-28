@@ -719,6 +719,12 @@ def main():
         else:
             metadata = install(args.apk, runtime)
         print('Installed '+metadata['name']+' ('+metadata['package']+') on '+runtime)
+        # tapped, the notification opens the new app (the shell's notifya)
+        entry = 'ztos-android-'+metadata['package']+'-'+runtime+'.desktop'
+        runtime_dir = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/'+str(os.getuid())))
+        pipe_message(runtime_dir/'ztmetro.ctl', 'apps')
+        pipe_message(runtime_dir/'ztmetro.ctl', 'notifya '+entry+'|Android apps|Installed|'+
+                     metadata['name'].replace('|', '/').replace('\n', ' ')[:80])
     elif args.command == 'open':
         metadata = install(args.apk); launch(Path(metadata['apk']), args.arguments)
     elif args.command == 'run':

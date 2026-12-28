@@ -44,13 +44,19 @@ def unique(folder, name):
     raise OSError("no free name")
 
 
-def notify(name, text):
-    """Files' notice (tapping it opens Files)"""
+def notify(name, text, path=None):
+    """Files' notice: tapping it opens the file in its app (the shell's
+    notifyf), or Files when there is no file to open"""
     ctl = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "ztmetro.ctl")
+    title = name.replace("|", "/").replace("\n", " ")
+    if path is not None and str(path).startswith("/") and not any(c in str(path) for c in "|\n"):
+        line = "notifyf %s|Files|%s|%s\n" % (path, title, text)
+    else:
+        line = "notifyo ztfiles|Files|%s|%s\n" % (title, text)
     try:
         fd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            os.write(fd, ("notifyo ztfiles|Files|%s|%s\n" % (name.replace("|", "/"), text)).encode())
+            os.write(fd, line.encode())
         finally:
             os.close(fd)
     except OSError:
@@ -161,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self.send_error(500)
             return
-        notify(final.name, "Saved to Downloads.")
+        notify(final.name, "Saved to Downloads.", final)
         self.send_response(204)
         self.end_headers()
 

@@ -820,6 +820,28 @@ static char pend_id[128];
 static bool zapp_confirm;
 static void zapps_start(bool refresh, const char *id, bool remove);
 
+/* An app from the ztOS store is on the phone: the app list told, and an
+ * "Installed" notification that opens it when tapped (the shell's notifya,
+ * by the desktop entry zrn wrote for it) */
+static void zapp_installed(const char *id) {
+	const char *name = id;
+	for (int i = 0; i < zapps.n; i++)
+		if (!strcmp(zapps.apps[i].id, id) && zapps.apps[i].name[0]) name = zapps.apps[i].name;
+	const char *home = getenv("HOME"), *data = getenv("XDG_DATA_HOME");
+	char entry[1024];
+	if (data && data[0]) snprintf(entry, sizeof(entry), "%s/applications/%s.desktop", data, id);
+	else snprintf(entry, sizeof(entry), "%s/.local/share/applications/%s.desktop", home ? home : "", id);
+	shell_ctl("apps");
+	char line[400], shown[160];
+	snprintf(shown, sizeof(shown), "%s", name);
+	for (char *c = shown; *c; c++) if (*c == '|' || *c == '\n') *c = '/';
+	if (access(entry, R_OK) == 0 && !strpbrk(id, "/|\n"))
+		snprintf(line, sizeof(line), "notifya %s.desktop|App Store|Installed|%s", id, shown);
+	else
+		snprintf(line, sizeof(line), "notify App Store|Installed|%s", shown);
+	shell_ctl(line);
+}
+
 static void zapps_done(void *arg) {
 	struct zjob *j = arg;
 	zapps_free(&zapps);
@@ -828,6 +850,7 @@ static void zapps_done(void *arg) {
 	zapps_loaded = true;
 	zmc_busy(false);
 	if (j->err && j->err[0]) snprintf(zapp_note, sizeof(zapp_note), "%s", j->err);
+	else if (j->id[0] && !j->remove) zapp_installed(j->id);
 	bool then_refresh = !j->refresh && !j->id[0] && !zapps_refreshed;
 	free(j);
 	zmc_redraw();
