@@ -31,6 +31,7 @@
  *	ztmessages --render PAGE FILE	draw a page into a PNG (threads, thread, draft, new)
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -42,6 +43,8 @@
 #include <pthread.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 
 #include "zrnmetrocore.h"
 #include "comm.h"
@@ -102,6 +105,7 @@ static int n_recips;
 static int focus = -1;		/* 0 the message, 1 the number */
 static int menu_for = -1;
 static int msg_menu = -1;	/* the message whose menu is open */
+static char menu_call[48], menu_dial[24];	/* a phone number in it: "call ..." and its digits */
 /* "select text": a copy of the message, and its words as byte spans */
 #define MAX_WORDS 4096
 static char sel_text[8192];
@@ -870,7 +874,8 @@ static void overlay(int page) {
 	static unsigned revision;
 	static int width, height;
 	int h = footer_height(page);
-	if (page == P_SELECT) return;
+	/* (a message's menu: the strip goes, so nothing covers the menu) */
+	if (page == P_SELECT || msg_menu >= 0) return;
 	/* the rising bubble is under the strip, over the page */
 	if (rise_message >= 0 && rise_surface && rise_start) {
 		double t = fmin(1, (zmc_now_ms() - rise_start) / (double)RISE_MS);
@@ -1032,12 +1037,18 @@ static double draw_thread(cairo_t *cr) {
 			bubble(cr, m, x, y, w, h, stamp, !in);
 		}
 		if (!sample) zmc_add_hit(x, y + 8, w, h, m->state == M_FAILED ? ACT_RETRY : ACT_BUBBLE, i);
-		if (i == msg_menu) menu_at = y + 8 + h + 4;
+		if (i == msg_menu) {
+			/* under it, or over it where the screen ends first (as tall as
+			 * zmc_menu draws it: 50 a row and 16) */
+			double menu_h = (menu_dial[0] ? 3 : 2) * 50 + 16;
+			menu_at = y + 8 + h + 4;
+			if (menu_at + menu_h > zmc.scroll + zmc.height - 8) menu_at = fmax(zmc.scroll + 8, y - menu_h - 4);
+		}
 		y += h + (in ? 18 : 26);
 	}
 	if (msg_menu >= 0 && menu_at >= 0) {
-		static const char *const items[] = { "copy", "select text" };
-		zmc_menu(cr, menu_at, items, 2, ACT_MSG_MENU, ACT_MENU_CLOSE);
+		const char *items[] = { "copy", "select text", menu_call };
+		zmc_menu(cr, menu_at, items, menu_dial[0] ? 3 : 2, ACT_MSG_MENU, ACT_MENU_CLOSE);
 	}
 	return y + footer_height(P_THREAD) + 12;
 }
@@ -1133,6 +1144,100 @@ static void clip_copy(const char *text, size_t len) {
 	zmc_haptic("click");
 	snprintf(note, sizeof(note), "Copied.");
 	footer_revision++;
+}
+
+/* What is on the clipboard, as text: lines kept, other control bytes gone. */
+static size_t clip_paste(char *out, size_t size) {
+	out[0] = 0;
+	if (sample) return 0;
+	FILE *f = popen("wl-paste --no-newline --type text 2>/dev/null", "r");
+	size_t n = 0;
+	if (f) {
+		n = fread(out, 1, size - 1, f);
+		pclose(f);
+	}
+	out[n] = 0;
+	size_t o = 0;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)out[i];
+		if (c == '\r') continue;
+		if (c < 0x20 && c != '\n') c = ' ';
+		out[o++] = (char)c;
+	}
+	out[o] = 0;
+	/* cut short: not in the middle of a letter */
+	if (n == size - 1) {
+		while (o && ((unsigned char)out[o - 1] & 0xc0) == 0x80) o--;
+		if (o && ((unsigned char)out[o - 1] & 0x80)) o--;
+		out[o] = 0;
+	}
+	return o;
+}
+
+/* Held, a box takes what is on the clipboard, on the end of what is in it. */
+static void paste_into(int which) {
+	char got[MAX_TEXT + 1];
+	if (!clip_paste(got, sizeof(got))) {
+		snprintf(note, sizeof(note), "Nothing to paste.");
+		footer_revision++;
+		return;
+	}
+	char *into = which == 0 ? draft : to;
+	size_t room = which == 0 ? MAX_TEXT : sizeof(to) - 1, len = strlen(into);
+	if (which == 1) {	/* a number: one line */
+		for (char *c = got; *c; c++) if (*c == '\n') *c = ' ';
+	}
+	size_t add = strlen(got);
+	if (len + add > room) {
+		add = len < room ? room - len : 0;
+		while (add && ((unsigned char)got[add] & 0xc0) == 0x80) add--;	/* (whole letters) */
+	}
+	memcpy(into + len, got, add);
+	into[len + add] = 0;
+	zmc_haptic("click");
+	focus = which;
+	note[0] = 0;
+	zmc_keyboard(true);
+	box_measure();
+	footer_revision++;
+	if (zmc.page == P_THREAD) zmc_scroll_end();
+	zmc_redraw();
+}
+
+/* The first phone number in a message: as written, and its digits (a + in
+ * front kept). Ten digits or more, or seven to nine written with a dash,
+ * space or bracket in them: a code such as 482913 is not a number to call. */
+static bool find_number(const char *text, char *shown, size_t shown_size, char *dial, size_t dial_size) {
+	for (const char *p = text; *p; p++) {
+		if (!(isdigit((unsigned char)*p) || ((*p == '+' || *p == '(') && isdigit((unsigned char)p[1]))))
+			continue;
+		if (p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '+')) continue;	/* (inside a word) */
+		const char *e = p;
+		int digits = 0;
+		bool marks = false;
+		while (*e && (isdigit((unsigned char)*e) || strchr("+()-. ", *e))) {
+			if (isdigit((unsigned char)*e)) digits++;
+			else if (*e != '+') marks = true;
+			if (*e == '+' && e != p) break;
+			e++;
+		}
+		while (e > p && !isdigit((unsigned char)e[-1])) e--;	/* (not the space or stop after it) */
+		digits = 0;
+		size_t o = 0;
+		for (const char *c = p; c < e; c++) {
+			if (isdigit((unsigned char)*c) || (*c == '+' && c == p)) {
+				if (o + 1 < dial_size) dial[o++] = *c;
+				digits += *c != '+';
+			}
+		}
+		dial[o] = 0;
+		if (digits <= 15 && (digits >= 10 || (digits >= 7 && marks)) && !isalnum((unsigned char)*e)) {
+			snprintf(shown, shown_size, "%.*s", (int)(e - p), p);
+			return true;
+		}
+		p = e > p ? e - 1 : p;
+	}
+	return false;
 }
 
 /* The message to choose from, cut into words: their byte spans, so what is
@@ -1521,6 +1626,13 @@ static void activate(int action, int arg) {
 			const char *text = messages[msg_menu].text;
 			if (arg == 0) {
 				clip_copy(text, strlen(text));
+			} else if (arg == 2) {
+				/* the digits only, and a + in front: nothing else reaches the command */
+				if (menu_dial[0] && strspn(menu_dial, "+0123456789") == strlen(menu_dial)) {
+					char command[64];
+					snprintf(command, sizeof(command), "ztphone --call '%s'", menu_dial);
+					run_app(command);
+				}
 			} else if (text[0]) {
 				select_begin(text);
 				note[0] = 0;
@@ -1555,18 +1667,47 @@ static void activate(int action, int arg) {
 	}
 }
 
+/* A finger held on the message box: after half a second, a paste. */
+static int hold_fd = -1;
+static bool box_held, box_pasted;
+
+static void hold_arm(bool on) {
+	if (hold_fd < 0) return;
+	struct itimerspec t = { .it_value = { .tv_sec = 0, .tv_nsec = on ? 500000000L : 0 } };
+	timerfd_settime(hold_fd, 0, &t, NULL);
+}
+
+static void hold_fired(int fd, void *data) {
+	(void)data;
+	uint64_t n;
+	while (read(fd, &n, sizeof(n)) > 0) {
+	}
+	if (!box_held || zmc.page == P_THREADS || zmc.page == P_SELECT) return;
+	box_pasted = true;
+	paste_into(0);
+}
+
 static bool touch(int phase, int id, double x, double y, uint32_t time) {
 	static double down_x, down_y, last_x, last_y;
 	static int finger;
 	double top = zmc.height - footer_height(zmc.page);
 	if (phase == 0) {
-		if (zmc.page == P_SELECT || y < top) return false;
+		if (zmc.page == P_SELECT || msg_menu >= 0 || y < top) return false;
 		down_x = last_x = x; down_y = last_y = y; finger = id;
+		double box_top = top + (attach[0] ? PIC_STRIP : 0);
+		box_held = zmc.page != P_THREADS && y >= box_top && y < box_top + box_h + 14;
+		box_pasted = false;
+		hold_arm(box_held);
 		return true;
 	}
 	if (id != finger) return true;
-	if (phase == 1) { last_x = x; last_y = y; }
+	if (phase == 1) {
+		last_x = x; last_y = y;
+		if (box_held && (fabs(x - down_x) >= 20 || fabs(y - down_y) >= 20)) { box_held = false; hold_arm(false); }
+	}
 	if (phase == 2) { x = last_x; y = last_y; }
+	if (phase >= 2) { box_held = false; hold_arm(false); }
+	if (phase == 2 && box_pasted) return true;	/* (the hold was the paste) */
 	if (phase == 2 && fabs(x - down_x) < 20 && fabs(y - down_y) < 20) {
 		if (zmc.page == P_THREADS) activate(x < zmc.width / 2 ?
 			(selecting ? ACT_DELETE : ACT_NEW) : ACT_SELECT, 0);
@@ -1591,10 +1732,19 @@ static bool hold(int action, int arg) {
 		menu_for = arg;
 		return true;
 	}
+	if (zmc.page == P_NEW && action == ACT_BOX && arg == 1) {
+		paste_into(1);
+		return true;
+	}
 	if (zmc.page == P_THREAD && (action == ACT_BUBBLE || action == ACT_RETRY) && msg_menu < 0 &&
 	    arg >= 0 && arg < n_messages && messages[arg].text[0]) {
 		msg_menu = arg;
+		char shown[40];
+		menu_call[0] = menu_dial[0] = 0;
+		if (find_number(messages[arg].text, shown, sizeof(shown), menu_dial, sizeof(menu_dial)))
+			snprintf(menu_call, sizeof(menu_call), "call %s", shown);
 		zmc_haptic("click");
+		if (focus >= 0) { focus = -1; zmc_keyboard(false); }	/* (the menu, not the keyboard) */
 		return true;
 	}
 	return false;
@@ -1830,7 +1980,7 @@ int main(int argc, char **argv) {
 			return zmc_render_png(&messaging, P_SELECT, 664, argv[3]);
 		}
 		if (!strcmp(argv[2], "menu")) {
-			for (int i = 0; i < n_messages; i++) if (in_thread(&messages[i], with) && messages[i].state == M_IN) msg_menu = i;
+			for (int i = 0; i < n_messages; i++) if (in_thread(&messages[i], with)) msg_menu = i;	/* (the newest: the menu over it) */
 			sample = false;
 			int r = zmc_render_png(&messaging, P_THREAD, 664, argv[3]);
 			return r;
@@ -1857,6 +2007,8 @@ int main(int argc, char **argv) {
 	}
 	watch_files();
 	watch_pick();
+	hold_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (hold_fd >= 0) zmc_watch_fd(hold_fd, hold_fired, NULL);
 	zmc_every(5000, tick);
 	return zmc_run(&messaging, first);
 }
