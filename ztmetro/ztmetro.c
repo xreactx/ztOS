@@ -189,10 +189,13 @@ static int nav_h = NAV_BAR_H;
  * screen to our 360 points): the column starts 80 points in, each square is
  * 45, one row to the next 55, the first square's top 17 below the status bar;
  * a letter is an outline of the accent colour with the letter in its corner. */
-#define LIST_ICON	45
-#define LIST_ROW_H	55
-#define LIST_LEFT	80
-#define LIST_TOP	17
+/* the app list's rows; the Windows 10 style's are smaller, with no column
+ * on the left (its search box is across the top instead of a round button) */
+static bool g_w10;	/* the session's style is W10 (set with server->style) */
+#define LIST_ICON	(g_w10 ? 34 : 45)
+#define LIST_ROW_H	(g_w10 ? 44 : 55)
+#define LIST_LEFT	(g_w10 ? 16 : 80)
+#define LIST_TOP	(g_w10 ? 12 + SEARCH_BOX_H + 14 : 17)
 #define ROUND		31	/* the round buttons: search on the list, the arrow on Start */
 #define SEARCH_X	51	/* the search button's middle, from the left */
 #define SEARCH_BOX_H	40	/* the box typed into while searching the list */
@@ -7084,12 +7087,17 @@ static int search_box_y(struct zt_server *server) {
 static void draw_item(struct zt_server *server, int i) {
 	struct app_item *it = &server->items[i];
 	double max = server->width - list_margin(server) - 8;
+	double name_size = g_w10 ? 16 : 22, name_gap = g_w10 ? 12 : 13;
 	double w = it->header ? LIST_ICON :
-		fmin(max, LIST_ICON + 13 + text_width(it->name, FONT_SEMILIGHT, 22) + 6);
+		fmin(max, LIST_ICON + name_gap + text_width(it->name, g_w10 ? FONT_REGULAR : FONT_SEMILIGHT, name_size) + 6);
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, w, LIST_ICON, &cr);
 	set_rgb(cr, server->accent);
-	if (it->header) {
+	if (it->header && g_w10) {
+		/* W10: the letter alone, in the theme's ink, where the squares stand */
+		set_rgb(cr, shell_fg_color(server));
+		draw_text(cr, it->name, FONT_SEMILIGHT, 20, 0, 0, LIST_ICON, LIST_ICON, true);
+	} else if (it->header) {
 		cairo_set_line_width(cr, 1.5);
 		cairo_rectangle(cr, 0.75, 0.75, LIST_ICON - 1.5, LIST_ICON - 1.5);
 		cairo_stroke(cr);
@@ -7100,7 +7108,7 @@ static void draw_item(struct zt_server *server, int i) {
 		cairo_set_source_rgb(cr, 1, 1, 1);
 		char icon[80];
 		snprintf(icon, sizeof(icon), "@%s", it->key);
-		draw_glyph(server, cr, icon, it->name, LIST_ICON / 2.0, LIST_ICON / 2.0, 25);
+		draw_glyph(server, cr, icon, it->name, LIST_ICON / 2.0, LIST_ICON / 2.0, g_w10 ? 20 : 25);
 		if (g_wd_badge && wd_command(it->command)) {
 			/* (the runtime's badge in the square's corner, in its ink) */
 			cairo_set_source_rgb(cr, 1, 1, 1);
@@ -7119,7 +7127,12 @@ static void draw_item(struct zt_server *server, int i) {
 			android_glyph(cr, LIST_ICON - 15, 3, 12);
 		}
 		set_rgb(cr, shell_fg_color(server));	/* the name: themed, dark on light */
-		draw_text(cr, it->name, FONT_SEMILIGHT, 22, LIST_ICON + 13, 7, w - LIST_ICON - 13, 0, false);
+		if (g_w10) {
+			draw_text(cr, it->name, FONT_REGULAR, name_size, LIST_ICON + name_gap, (LIST_ICON - name_size * 1.3) / 2,
+				w - LIST_ICON - name_gap, 0, false);
+		} else {
+			draw_text(cr, it->name, FONT_SEMILIGHT, 22, LIST_ICON + 13, 7, w - LIST_ICON - 13, 0, false);
+		}
 	}
 	zt_buffer_show(server, &it->layer, buffer, cr, w, LIST_ICON);
 }
@@ -7465,6 +7478,9 @@ static void load_apps(struct zt_server *server) {
 	server->list_h = y + 40;
 	if (server->searching) {
 		list_relayout(server);
+	}
+	if (g_w10 && !server->searching) {
+		draw_search(server);	/* W10: the box across the top, "search" in it */
 	}
 	wlr_log(WLR_INFO, "app list: %d rows", server->n_items);
 	/* tiles pinned from the list may have waited for their glyphs */
@@ -14508,6 +14524,9 @@ static void search_end(struct zt_server *server) {
 	server->searching = false;
 	server->search[0] = 0;
 	list_relayout(server);
+	if (g_w10) {
+		draw_search(server);	/* (the box stays, empty again) */
+	}
 	if (!server->shown) {
 		osk_show(server, false);
 	}
@@ -19198,8 +19217,10 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		}
 		if (p->on_list && !server->searching && header_at(server, x, y)) {
 			p->badge = 5;	/* a letter's square */
-		} else if (p->on_list && !server->searching &&
-				hypot(x - area_x(server) - SEARCH_X, y - (search_box_y(server) + ROUND / 2.0)) < ROUND) {
+		} else if (p->on_list && !server->searching && (g_w10 ?
+				x >= area_x(server) + 16 && x < area_x(server) + area_w(server) - 16 &&
+				y >= search_box_y(server) - 6 && y < search_box_y(server) + SEARCH_BOX_H + 6 :
+				hypot(x - area_x(server) - SEARCH_X, y - (search_box_y(server) + ROUND / 2.0)) < ROUND)) {
 			p->badge = 4;	/* the search button */
 		} else if (!p->on_list && !server->editing && server->n_items > 0 && (start_land(server) ?
 				/* landscape: after the last tile (render_frame) */
@@ -26250,8 +26271,9 @@ static void render_frame(struct zt_server *server) {
 			/* the app list: only the rows on the screen */
 			float lx = (float)list_margin(server) + (1.0f - server->page) * (float)view_w(server) +
 				(float)area_x(server);
-			if (server->searching) {
-				/* nothing of what was found shows over the box or above it */
+			if (server->searching || g_w10) {
+				/* nothing of what was found shows over the box or above it
+				 * (W10: the box is always there) */
 				int top = (int)((search_box_y(server) + SEARCH_BOX_H + 4) * server->scale);
 				glEnable(GL_SCISSOR_TEST);
 				scissor_view(server, 0, top, view_pw(server), view_ph(server) - top);
@@ -26265,8 +26287,10 @@ static void render_frame(struct zt_server *server) {
 			if (diffuse > 0.0f) {
 				float py, pm[16];
 				int pin = list_pinned(server, &py);
-				if (server->searching) {
+				if (server->searching || g_w10) {
 					rows_top = (float)(search_box_y(server) + SEARCH_BOX_H + 4);
+				}
+				if (server->searching) {
 				} else if (pin >= 0 && server->items[pin].layer.tex &&
 						turn_place(server, pm, lx, py, (float)server->items[pin].layer.w, LIST_ICON,
 							LIST_SPAN, item_turn(server, pin), turn_chance(server, pin, 2), false) >= 0.999f) {
@@ -26342,8 +26366,9 @@ static void render_frame(struct zt_server *server) {
 				float search_rows_up = (float)(area_h(server) / turn_pitch(server));
 				float turn = turn_at(server, search_rows_up, 0.5f, true, false, false, 0, 0);
 				float m[16];
-				struct zt_layer *l = server->searching ? &server->search_layer : &server->round_search;
-				float x = server->searching ? 16.0f + (1.0f - server->page) * (float)view_w(server) +
+				bool boxed = server->searching || (g_w10 && server->search_layer.tex);
+				struct zt_layer *l = boxed ? &server->search_layer : &server->round_search;
+				float x = boxed ? 16.0f + (1.0f - server->page) * (float)view_w(server) +
 					(float)area_x(server) : lx - (float)LIST_LEFT + SEARCH_X - ROUND / 2.0f;
 				float yy = (float)search_box_y(server);
 				if (l->tex && yy + l->h > area_y(server)) {
@@ -27466,6 +27491,7 @@ static int reload(int signal_number, void *data) {
 		}
 		/* Metro and W10: the look changes here, the tiles laid out again below */
 		server->style = server->style_config;
+		g_w10 = server->style == STYLE_W10;
 		setenv("ZTRF_SHELL_STYLE", style_word(server->style), 1);
 		wlr_log(WLR_INFO, "ztRetrofit: now the %s style", style_word(server->style));
 		memset(server->shade_tile_sig, 0, sizeof(server->shade_tile_sig));
@@ -27560,7 +27586,7 @@ static int reload(int signal_number, void *data) {
 		if (restyled) {
 			draw_shade(server);	/* (its quick actions are W10's or Metro's) */
 		}
-		if (accent != server->accent || theme != server->theme) {
+		if (accent != server->accent || theme != server->theme || restyled) {
 			load_apps(server);	/* the list's squares are the accent colour, its names the theme's */
 			memset(server->cf_band_of, 0, sizeof(server->cf_band_of));	/* (the cards' icons: the accent) */
 			memset(server->cf_icon_of, 0, sizeof(server->cf_icon_of));
@@ -27813,6 +27839,7 @@ int main(int argc, char *argv[]) {
 	 * The two styles never meet: changing it starts the session again. */
 	const char *style = getenv("ZTRF_SHELL_STYLE");
 	server.style = style ? style_of(style) : server.style_config;
+	g_w10 = server.style == STYLE_W10;
 	setenv("ZTRF_SHELL_STYLE", style_word(server.style), 1);
 	wlr_log(WLR_INFO, "ztRetrofit: the %s style", style_word(server.style));
 	const char *scale = getenv("ZTMETRO_SCALE");
