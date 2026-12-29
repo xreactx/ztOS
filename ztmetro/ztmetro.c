@@ -1354,6 +1354,12 @@ struct zt_server {
 	int key_height;
 	bool key_sound;
 	char key_prefix[32];
+	bool swipe_on;		/* config `swipe`: a finger drawn over the letters types a word */
+	bool swiping;		/* this finger is drawing one */
+	int swipe_n;		/* its points so far, keyboard points */
+	float swipe_pts[512][2];
+	uint32_t swipe_drawn_ms;	/* (its trail redrawn at most every 16 ms) */
+	int swipe_len;		/* what the last swipe typed (bytes); 0 once anything else is */
 	bool key_prefix_cap;	/* the word was begun with shift: what is picked starts with a capital */
 	bool autocorrect;	/* config `autocorrect` (on unless "off"): a slip mended as the word ends */
 	char ac_from[32], ac_to[48];	/* the last mend: undone by a backspace straight after it */
@@ -5061,6 +5067,7 @@ static void load_config(struct zt_server *server) {
 	server->key_height = DEFAULT_KEY_HEIGHT;
 	server->key_sound = true;
 	server->autocorrect = true;
+	server->swipe_on = true;
 	server->glance_on = false;
 	server->glance_from = server->glance_to = -1;	/* (no night) */
 	server->ring_volume = 21;
@@ -5128,6 +5135,8 @@ static void load_config(struct zt_server *server) {
             server->key_sound = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
         } else if (strcmp(key, "autocorrect") == 0) {
             server->autocorrect = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
+        } else if (strcmp(key, "swipe") == 0) {
+            server->swipe_on = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
         } else if (strcmp(key, "glance") == 0) {
             server->glance_on = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
         } else if (strcmp(key, "glance_night") == 0) {
@@ -11968,6 +11977,16 @@ static void draw_osk(struct zt_server *server) {
 		}
 	}
 
+    if (server->swiping && server->swipe_n > 1) {
+        /* the swipe's trail, in the accent */
+        set_rgb(cr, server->accent);
+        cairo_set_line_width(cr, 7);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_move_to(cr, server->swipe_pts[0][0], server->swipe_pts[0][1]);
+        for (int i = 1; i < server->swipe_n; i++) cairo_line_to(cr, server->swipe_pts[i][0], server->swipe_pts[i][1]);
+        cairo_stroke(cr);
+    }
     bool light = shell_light(server);
     if (server->osk_trackpad) {
         if (light) cairo_set_source_rgb(cr, 0.92, 0.92, 0.92);
@@ -15245,6 +15264,205 @@ static bool osk_learning(struct zt_server *server) {
 	return true;
 }
 
+/* Text typed into the focused box: committed to a text-input client, else
+ * key by key (letters, apostrophes and spaces) on the virtual keyboard */
+static uint32_t letter_keycode(char c);
+static void osk_type(struct zt_server *server, const char *text) {
+	struct zt_text_input *ti;
+	wl_list_for_each(ti, &server->text_inputs, link) {
+		if (ti->input->current_enabled && ti->input->focused_surface &&
+				ti->input->focused_surface == server->seat->keyboard_state.focused_surface) {
+			wlr_text_input_v3_send_commit_string(ti->input, text);
+			wlr_text_input_v3_send_done(ti->input);
+			return;
+		}
+	}
+	for (const char *c = text; *c; c++) {
+		if (*c == ' ') {
+			vkbd_send(server, KEY_SPACE, false);
+		} else if (letter_keycode(*c)) {
+			vkbd_send(server, letter_keycode(*c), isupper((unsigned char)*c) != 0);
+		}
+	}
+}
+
+/* ---- swipe typing -----------------------------------------------------------
+ * As Windows Phone's Word Flow: a finger drawn over the letters, lifted, types
+ * the word whose letters' path is likest it. Both paths are cut into SWIPE_N
+ * points evenly along their length; a word costs the mean squared distance
+ * between them (in key widths) times SWIPE_K, less the log of how common it
+ * is (and how often picked). Only words starting by where the finger went
+ * down and ending by where it lifted are tried. The next two are offered on
+ * the bar; a swipe after a swipe puts a space between; a backspace straight
+ * after takes the whole word back. Not in a password box. */
+#define SWIPE_N 40
+#define SWIPE_K 12.0
+#define SWIPE_ENDS 1.3	/* key widths: the first and last letters from the ends */
+
+static bool swipe_center(struct zt_server *server, char c, double *x, double *y) {
+	for (int i = 0; i < server->n_keys; i++) {
+		struct osk_key *key = &server->keys[i];
+		if (key->action == ACT_CHAR && key->label && key->label[0] == c && !key->label[1]) {
+			*x = key->x + key->w / 2;
+			*y = key->y + key->h / 2;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void swipe_resample(const double (*in)[2], int n, double (*out)[2]) {
+	double len = 0;
+	for (int i = 1; i < n; i++) len += hypot(in[i][0] - in[i - 1][0], in[i][1] - in[i - 1][1]);
+	if (n < 2 || len <= 0) {
+		for (int k = 0; k < SWIPE_N; k++) { out[k][0] = in[0][0]; out[k][1] = in[0][1]; }
+		return;
+	}
+	int j = 0;
+	double acc = 0;
+	for (int k = 0; k < SWIPE_N; k++) {
+		double t = len * k / (SWIPE_N - 1);
+		double seg = hypot(in[j + 1][0] - in[j][0], in[j + 1][1] - in[j][1]);
+		while (j < n - 2 && acc + seg < t) {
+			acc += seg;
+			j++;
+			seg = hypot(in[j + 1][0] - in[j][0], in[j + 1][1] - in[j][1]);
+		}
+		double f = seg > 0 ? fmin(1.0, (t - acc) / seg) : 0;
+		out[k][0] = in[j][0] + (in[j + 1][0] - in[j][0]) * f;
+		out[k][1] = in[j][1] + (in[j + 1][1] - in[j][1]) * f;
+	}
+}
+
+/* the three likeliest words for the path, best first; how many */
+static int swipe_decode(struct zt_server *server, int out[3]) {
+	sugg_load();
+	if (server->swipe_n < 2 || g_sugg_n == 0) return 0;
+	double cx[26], cy[26], kw = 0;
+	bool have[26];
+	for (int c = 0; c < 26; c++) {
+		have[c] = swipe_center(server, (char)('a' + c), &cx[c], &cy[c]);
+	}
+	for (int i = 0; i < server->n_keys; i++) {
+		struct osk_key *key = &server->keys[i];
+		if (key->action == ACT_CHAR && key->label && key->label[0] >= 'a' && key->label[0] <= 'z' && !key->label[1]) {
+			kw = key->w + KEY_GAP;
+			break;
+		}
+	}
+	if (kw <= 0) return 0;
+	static double path[512][2], P[SWIPE_N][2], T[SWIPE_N][2], tpl[32][2];
+	for (int i = 0; i < server->swipe_n; i++) {
+		path[i][0] = server->swipe_pts[i][0] / kw;
+		path[i][1] = server->swipe_pts[i][1] / kw;
+	}
+	swipe_resample(path, server->swipe_n, P);
+	double best_cost[3] = { 1e18, 1e18, 1e18 };
+	int n = 0;
+	out[0] = out[1] = out[2] = -1;
+	for (int w = 0; w < g_sugg_n; w++) {
+		const char *k = g_sugg[w].key;
+		size_t len = strlen(k);
+		if (len < 2) continue;
+		int a = k[0] - 'a', z = k[len - 1] - 'a';
+		if (a < 0 || a > 25 || z < 0 || z > 25 || !have[a] || !have[z]) continue;
+		if (hypot(cx[a] / kw - P[0][0], cy[a] / kw - P[0][1]) > SWIPE_ENDS ||
+				hypot(cx[z] / kw - P[SWIPE_N - 1][0], cy[z] / kw - P[SWIPE_N - 1][1]) > SWIPE_ENDS) continue;
+		int m = 0;
+		bool ok = true;
+		for (size_t i = 0; i < len && m < 32; i++) {
+			int c = k[i] - 'a';
+			if (c < 0 || c > 25 || !have[c]) { ok = false; break; }
+			double x = cx[c] / kw, y = cy[c] / kw;
+			if (m && tpl[m - 1][0] == x && tpl[m - 1][1] == y) continue;	/* (a double letter: one key) */
+			tpl[m][0] = x;
+			tpl[m][1] = y;
+			m++;
+		}
+		if (!ok || m < 2) continue;
+		swipe_resample(tpl, m, T);
+		double msd = 0;
+		for (int i = 0; i < SWIPE_N; i++) {
+			double dx = P[i][0] - T[i][0], dy = P[i][1] - T[i][1];
+			msd += dx * dx + dy * dy;
+		}
+		double cost = msd / SWIPE_N * SWIPE_K - log(sugg_score(&g_sugg[w]) + 1.0);
+		for (int r = 0; r < 3; r++) {
+			if (cost < best_cost[r]) {
+				for (int j = 2; j > r; j--) { best_cost[j] = best_cost[j - 1]; out[j] = out[j - 1]; }
+				best_cost[r] = cost;
+				out[r] = w;
+				if (n < 3) n++;
+				break;
+			}
+		}
+	}
+	return n;
+}
+
+/* whether a finger drawn from this key may be a swipe */
+static bool swipe_allowed(struct zt_server *server, int index) {
+	if (!server->swipe_on || !server->osk_visible || !osk_sugg_on(server) || server->osk_symbols ||
+			server->osk_emoji || server->osk_ctrl || server->osk_alt || server->auth_active ||
+			index < 0 || index >= server->n_keys) return false;
+	struct osk_key *key = &server->keys[index];
+	if (key->action != ACT_CHAR || !key->label || key->label[1] || key->label[0] < 'a' || key->label[0] > 'z') {
+		return false;
+	}
+	struct zt_text_input *ti;
+	wl_list_for_each(ti, &server->text_inputs, link) {
+		if (ti->input->current_enabled && ti->input->focused_surface &&
+				ti->input->focused_surface == server->seat->keyboard_state.focused_surface &&
+				(ti->input->current.content_type.purpose == TI_PURPOSE_PASSWORD ||
+				ti->input->current.content_type.purpose == TI_PURPOSE_PIN)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void osk_activate(struct zt_server *server, int index);
+/* The finger lifted from a swipe: its word typed, the next two on the bar */
+static void swipe_finish(struct zt_server *server) {
+	int best[3];
+	int n = swipe_decode(server, best);
+	wlr_log(WLR_INFO, "keyboard: swipe of %d points, %d words", server->swipe_n, n);
+	if (n == 0) return;
+	if (server->key_prefix[0] || server->swipe_len) {
+		/* a word just before it: a space between (as the space key, which
+		 * learns and guesses after it) */
+		for (int i = 0; i < server->n_keys; i++) {
+			if (server->keys[i].keycode == KEY_SPACE && server->keys[i].action == ACT_CHAR) {
+				osk_activate(server, i);
+				break;
+			}
+		}
+	}
+	bool cap = server->osk_shift || server->sent_start;
+	char word[48];
+	snprintf(word, sizeof(word), "%s", g_sugg[best[0]].word);
+	if (cap) word[0] = (char)toupper((unsigned char)word[0]);
+	osk_type(server, word);
+	server->swipe_len = (int)strlen(word);
+	sugg_key(word, server->key_prefix, sizeof(server->key_prefix));
+	server->key_prefix_cap = cap;
+	server->sent_start = false;
+	server->ac_to[0] = 0;
+	if (server->osk_shift) server->osk_base_dirty = true;
+	server->osk_shift = false;
+	/* the bar: the word itself in the middle, the next two either side */
+	memset(server->sugg, 0, sizeof(server->sugg));
+	static const int place[3] = { 1, 0, 2 };
+	for (int k = 0; k < n; k++) {
+		char *o = server->sugg[place[k]];
+		snprintf(o, sizeof(server->sugg[0]), "%s", g_sugg[best[k]].word);
+		if (cap) o[0] = (char)toupper((unsigned char)o[0]);
+	}
+	snprintf(server->sugg_for, sizeof(server->sugg_for), "%s|%s|%d", server->key_prefix, server->prev_word,
+		server->sent_start);
+	hap(server, HAP_KEY, HG_KEYS);
+}
+
 /* A suggestion tapped: the letters typed of the word go (backspaces), and
  * the word and a space are typed in their place. */
 static uint32_t letter_keycode(char c) {
@@ -15260,32 +15478,15 @@ static void sugg_pick(struct zt_server *server, int k) {
 	if (k < 0 || k > 2 || !server->sugg[k][0]) return;
 	char word[48];
 	snprintf(word, sizeof(word), "%s", server->sugg[k]);
-	size_t typed = strlen(server->key_prefix);
+	/* (after a swipe: the word it typed, apostrophe and all) */
+	size_t typed = server->swipe_len ? (size_t)server->swipe_len : strlen(server->key_prefix);
+	server->swipe_len = 0;
 	for (size_t i = 0; i < typed; i++) {
 		vkbd_send(server, KEY_BACKSPACE, false);
 	}
 	char text[52];
 	snprintf(text, sizeof(text), "%s ", word);
-	bool committed = false;
-	struct zt_text_input *ti;
-	wl_list_for_each(ti, &server->text_inputs, link) {
-		if (ti->input->current_enabled && ti->input->focused_surface &&
-				ti->input->focused_surface == server->seat->keyboard_state.focused_surface) {
-			wlr_text_input_v3_send_commit_string(ti->input, text);
-			wlr_text_input_v3_send_done(ti->input);
-			committed = true;
-			break;
-		}
-	}
-	if (!committed) {
-		for (const char *c = text; *c; c++) {
-			if (*c == ' ') {
-				vkbd_send(server, KEY_SPACE, false);
-			} else if (letter_keycode(*c)) {
-				vkbd_send(server, letter_keycode(*c), isupper((unsigned char)*c) != 0);
-			}
-		}
-	}
+	osk_type(server, text);
 	if (osk_learning(server)) sugg_learn(word);
 	sugg_key(word, server->prev_word, sizeof(server->prev_word));	/* what comes after it is guessed next */
 	server->sent_start = false;
@@ -15824,6 +16025,15 @@ static void osk_activate(struct zt_server *server, int index) {
 	}
 	if (index < 0 || index >= server->n_keys) return;
 	struct osk_key *key = &server->keys[index];
+	int after_swipe = server->swipe_len;	/* (the word a swipe typed, if it was the last thing) */
+	server->swipe_len = 0;
+	if (after_swipe && key->action == ACT_CHAR && key->keycode == KEY_BACKSPACE && !server->auth_active) {
+		/* straight after a swipe: the whole word goes */
+		for (int i = 0; i < after_swipe; i++) vkbd_send(server, KEY_BACKSPACE, false);
+		server->key_prefix[0] = 0;
+		server->key_prefix_cap = false;
+		return;
+	}
 	if (server->hyper && key->action == ACT_CHAR) {
 		hyper_key(server, key);
 		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
@@ -15893,7 +16103,7 @@ static void osk_activate(struct zt_server *server, int index) {
 			break;
 		}
 		server->ac_to[0] = 0;
-		if (server->autocorrect && server->key_prefix[0] && osk_learning(server) && osk_sugg_on(server) &&
+		if (server->autocorrect && !after_swipe && server->key_prefix[0] && osk_learning(server) && osk_sugg_on(server) &&
 				(key->keycode == KEY_SPACE || key->keycode == KEY_ENTER || (key->label && key->label[0] &&
 				!key->label[1] && strchr(".,!?;:", key->label[0])))) {
 			const char *to = ac_mend(server->key_prefix);
@@ -20327,6 +20537,13 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_KEY;
 		p->index = key_at(server, x, y);
 		server->osk_pressed = p->index;
+		server->swiping = false;
+		server->swipe_n = 0;
+		if (swipe_allowed(server, p->index)) {	/* (where a swipe would start) */
+			server->swipe_pts[0][0] = (float)(x - area_x(server));
+			server->swipe_pts[0][1] = (float)(y - osk_top(server));
+			server->swipe_n = 1;
+		}
 		if (p->index >= 0 && p->index < server->n_keys) keyboard_sound(server, &server->keys[p->index]);
 		server->repeated = false;
 		server->repeat_index = -1;
@@ -20899,6 +21116,38 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
         }
         break;
 	case ROLE_KEY: {
+		if (server->swipe_n > 0) {
+			float kx = (float)(x - area_x(server)), ky = (float)(y - osk_top(server));
+			float *last = server->swipe_pts[server->swipe_n - 1];
+			if (server->swipe_n < 512 && hypotf(kx - last[0], ky - last[1]) >= 2.0f) {
+				server->swipe_pts[server->swipe_n][0] = kx;
+				server->swipe_pts[server->swipe_n][1] = ky;
+				server->swipe_n++;
+			}
+			if (!server->swiping) {
+				/* more than half a key from where it went down: a swipe */
+				double lw = 0;
+				for (int i = 0; i < server->n_keys && lw <= 0; i++) {
+					if (server->keys[i].action == ACT_CHAR && server->keys[i].label &&
+							!server->keys[i].label[1]) lw = server->keys[i].w;
+				}
+				if (lw > 0 && hypot(kx - server->swipe_pts[0][0], ky - server->swipe_pts[0][1]) > lw * 0.75) {
+					server->swiping = true;
+					server->osk_pressed = -1;
+					p->index = -1;
+					wl_event_source_timer_update(server->key_repeat_timer, 0);
+					server->repeat_index = -1;
+				}
+			}
+			if (server->swiping) {
+				uint32_t now = now_ms();
+				if (now - server->swipe_drawn_ms >= 16) {
+					server->swipe_drawn_ms = now;
+					draw_osk(server);
+				}
+				break;
+			}
+		}
 		/* sliding to another key before lifting picks that key instead */
 		int index = key_at(server, x, y);
 		if (index != p->index) {
@@ -21365,9 +21614,14 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 	case ROLE_KEY:
 		wl_event_source_timer_update(server->key_repeat_timer, 0);
 		server->repeat_index = -1;
-		if (!cancelled && p->index >= 0 && !server->repeated) {
+		if (server->swiping) {
+			if (!cancelled) swipe_finish(server);
+			server->swiping = false;
+			server->swipe_n = 0;
+		} else if (!cancelled && p->index >= 0 && !server->repeated) {
 			osk_activate(server, p->index);
 		}
+		server->swipe_n = 0;
 		server->repeated = false;
 		server->osk_pressed = -1;
 		if (server->osk_visible) {
@@ -29028,6 +29282,62 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	snprintf(server->prev_word, sizeof(server->prev_word), "i");
 	draw_osk(server);
 	server->prev_word[0] = 0;
+	{
+		/* swipe typing: a finger's path made through each word's letters
+		 * (a little off each key, curving between), what it reads as;
+		 * ZT_SWIPE_TEST="word ..." prints each, the first is drawn */
+		const char *list = getenv("ZT_SWIPE_TEST") ? getenv("ZT_SWIPE_TEST") : "hello";
+		char words[512];
+		snprintf(words, sizeof(words), "%s", list);
+		unsigned seed = 7;
+		bool first = true;
+		for (char *save = NULL, *w = strtok_r(words, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+			server->swipe_n = 0;
+			double px = 0, py = 0;
+			bool have = false;
+			for (const char *c = w; *c; c++) {
+				double x, y;
+				if (!swipe_center(server, (char)tolower((unsigned char)*c), &x, &y)) continue;
+				seed = seed * 1103515245u + 12345u;
+				x += ((int)(seed >> 16) % 13 - 6);	/* (points off the key's middle) */
+				seed = seed * 1103515245u + 12345u;
+				y += ((int)(seed >> 16) % 13 - 6);
+				if (have) {
+					for (int k = 1; k <= 8 && server->swipe_n < 512; k++) {
+						double f = k / 8.0, bow = sin(f * M_PI) * 6.0;
+						server->swipe_pts[server->swipe_n][0] = (float)(px + (x - px) * f);
+						server->swipe_pts[server->swipe_n][1] = (float)(py + (y - py) * f - bow);
+						server->swipe_n++;
+					}
+				} else {
+					server->swipe_pts[0][0] = (float)x;
+					server->swipe_pts[0][1] = (float)y;
+					server->swipe_n = 1;
+				}
+				px = x; py = y; have = true;
+			}
+			int best[3], n = swipe_decode(server, best);
+			printf("swipe %s ->", w);
+			for (int k = 0; k < n; k++) printf(" %s", g_sugg[best[k]].word);
+			printf("\n");
+			if (first) {
+				first = false;
+				g_dump_name = "keyboard-swipe";
+				server->swiping = true;
+				memset(server->sugg, 0, sizeof(server->sugg));
+				static const int place[3] = { 1, 0, 2 };
+				for (int k = 0; k < n; k++) snprintf(server->sugg[place[k]], sizeof(server->sugg[0]), "%s", g_sugg[best[k]].word);
+				snprintf(server->sugg_for, sizeof(server->sugg_for), "%s|%s|%d", server->key_prefix, server->prev_word,
+					server->sent_start);
+				draw_osk(server);
+				server->swiping = false;
+				memset(server->sugg, 0, sizeof(server->sugg));
+				server->sugg_for[0] = 0;
+			}
+		}
+		fflush(stdout);
+		server->swipe_n = 0;
+	}
     g_dump_name = "keyboard-trackpad";
     server->osk_trackpad = true;
     draw_osk(server);
