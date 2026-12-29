@@ -6329,6 +6329,59 @@ static void weather_glyph(cairo_t *cr, const char *kind, double cx, double cy, d
 	cairo_restore(cr);
 }
 
+/* A small green Android robot in a box s across at (x, y): marks an
+ * Android app's tile (in its bottom right corner) */
+static void rounded_bar(cairo_t *cr, double x, double y, double w, double h) {
+	double r = fmin(w, h) / 2;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2, 0);
+	cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2);
+	cairo_arc(cr, x + r, y + h - r, r, M_PI / 2, M_PI);
+	cairo_arc(cr, x + r, y + r, r, M_PI, 3 * M_PI / 2);
+	cairo_close_path(cr);
+}
+static void android_robot(cairo_t *cr, double x, double y, double s) {
+	cairo_save(cr);
+	cairo_push_group(cr);
+	cairo_set_source_rgb(cr, 0x3d / 255.0, 0xdc / 255.0, 0x84 / 255.0);
+	double cx = x + s / 2;
+	/* the head: a half disc, its antennae */
+	cairo_new_path(cr);
+	cairo_arc(cr, cx, y + 0.40 * s, 0.27 * s, M_PI, 2 * M_PI);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_set_line_width(cr, 0.045 * s);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_move_to(cr, cx - 0.13 * s, y + 0.17 * s);
+	cairo_line_to(cr, cx - 0.19 * s, y + 0.06 * s);
+	cairo_move_to(cr, cx + 0.13 * s, y + 0.17 * s);
+	cairo_line_to(cr, cx + 0.19 * s, y + 0.06 * s);
+	cairo_stroke(cr);
+	/* the body, rounded below; arms and legs */
+	cairo_new_path(cr);
+	cairo_move_to(cr, cx - 0.27 * s, y + 0.44 * s);
+	cairo_line_to(cr, cx + 0.27 * s, y + 0.44 * s);
+	cairo_line_to(cr, cx + 0.27 * s, y + 0.76 * s);
+	cairo_arc(cr, cx + 0.21 * s, y + 0.76 * s, 0.06 * s, 0, M_PI / 2);
+	cairo_arc(cr, cx - 0.21 * s, y + 0.76 * s, 0.06 * s, M_PI / 2, M_PI);
+	cairo_close_path(cr);
+	rounded_bar(cr, cx - 0.42 * s, y + 0.45 * s, 0.11 * s, 0.30 * s);
+	rounded_bar(cr, cx + 0.31 * s, y + 0.45 * s, 0.11 * s, 0.30 * s);
+	rounded_bar(cr, cx - 0.17 * s, y + 0.70 * s, 0.11 * s, 0.26 * s);
+	rounded_bar(cr, cx + 0.06 * s, y + 0.70 * s, 0.11 * s, 0.26 * s);
+	cairo_fill(cr);
+	/* its eyes, cut out */
+	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx - 0.11 * s, y + 0.29 * s, 0.035 * s, 0, 2 * M_PI);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx + 0.11 * s, y + 0.29 * s, 0.035 * s, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_pop_group_to_source(cr);
+	cairo_paint(cr);
+	cairo_restore(cr);
+}
+
 /* A signal's badge on the front's top right corner: a small glyph for the
  * words play, pause and bolt (and the runtime's hourglass and warning),
  * else the text itself (a few characters). */
@@ -6412,6 +6465,11 @@ static void draw_tile(struct zt_server *server, int i) {
 		/* icon slightly above centre, label at the bottom left */
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h * 0.44, t->h * 0.46 * k);
 		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+	}
+	if (wd_command(t->command)) {
+		/* an Android app's: the green robot in the bottom right corner */
+		double rs = t->size == TILE_SMALL ? 14 : 20;
+		android_robot(cr, t->w - rs - 6, t->h - rs - 6, rs);
 	}
 	if (g_wd_badge && wd_command(t->command)) {
 		/* Waydroid not up yet, or failed: that, in the corner, over any count */
@@ -29435,6 +29493,7 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 		set_rgb(wcr, server->accent);
 		cairo_paint(wcr);
 		for (int k = 0; k < 10; k++) weather_glyph(wcr, kinds[k], 45 + k * 90, 45, 90 * 0.62 * 1.0);
+		android_robot(wcr, 900 - 26, 90 - 26, 20);	/* (an Android tile's mark, at its size) */
 		g_dump_name = "weather-glyphs";
 		zt_buffer_show(server, &server->glance_layer, wb, wcr, 10 * 90, 90);
 	}
