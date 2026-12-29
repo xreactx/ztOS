@@ -147,6 +147,7 @@ enum action {
 	ACT_NAV_ICON,
 	ACT_KEY_HEIGHT,
 	ACT_KEY_SOUND,
+	ACT_AUTOCORRECT,	/* the keyboard fixes a slip as a word ends */
 	ACT_MOBILE_DATA,
 	ACT_ROAMING,
 	ACT_NETWORK_MODE,
@@ -267,6 +268,7 @@ static struct {
 
 	int key_height;
 	bool key_sound;
+	bool autocorrect;	/* config `autocorrect`: the shell's keyboard mends typos */
 	int media_vol;
 	int ring_vol;
 	bool vibrate_ring;
@@ -325,6 +327,7 @@ static struct {
 	.network_mode = 0,
 	.key_height = 56,
 	.key_sound = true,
+	.autocorrect = true,
 	.media_vol = 80,
 	.ring_vol = 70,
 	.vibrate_ring = true,
@@ -698,6 +701,8 @@ static void config_load(void) {
             app.key_height = n < 42 ? 42 : n > 72 ? 72 : n;
         } else if (strcmp(key, "key_sound") == 0) {
             app.key_sound = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
+        } else if (strcmp(key, "autocorrect") == 0) {
+            app.autocorrect = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
         } else if (strcmp(key, "ring_volume") == 0) {
             app.ring_vol = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
         } else if (strcmp(key, "media_volume") == 0) {
@@ -1191,7 +1196,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 27 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 28 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1236,6 +1241,8 @@ static void config_save(void) {
 	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", app.double_tap ? "on" : "off");
 	keys[26 + N_HAPTIC_GROUPS].key = "tile_alpha";
 	snprintf(keys[26 + N_HAPTIC_GROUPS].value, 32, "%d", app.tile_alpha);
+	keys[27 + N_HAPTIC_GROUPS].key = "autocorrect";
+	snprintf(keys[27 + N_HAPTIC_GROUPS].value, 32, "%s", app.autocorrect ? "on" : "off");
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
 	snprintf(keys[1].value, 32, "%d", app.columns);
 	snprintf(keys[2].value, 32, "%s", app.haptics ? "on" : "off");
@@ -3634,6 +3641,7 @@ static double draw_keyboard(cairo_t *cr) {
         (app.key_height - 42) * 100 / 30, height, ACT_KEY_HEIGHT);
     y += 76;
     y = zmc_switch(cr, y, "Keyboard sounds", app.key_sound, ACT_KEY_SOUND);
+    y = zmc_switch(cr, y, "Correct misspelled words", app.autocorrect, ACT_AUTOCORRECT);
 	zmc_fg(cr);
 	zmc_text(cr, "Vibrate on touch and typing", FONT_SEMILIGHT, 21, MARGIN, y, 0);
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
@@ -4630,6 +4638,10 @@ static void activate(int action, int arg) {
 	case ACT_KEY_SOUND:
 		app.key_sound = !app.key_sound;
 		config_save();
+		break;
+	case ACT_AUTOCORRECT:
+		app.autocorrect = !app.autocorrect;
+		config_save();	/* (the shell takes it on its reload) */
 		break;
 	case ACT_NAV_SIZE_CYCLE:
 		app.nav_size_idx = arg;

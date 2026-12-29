@@ -1345,6 +1345,9 @@ struct zt_server {
 	bool key_sound;
 	char key_prefix[32];
 	bool key_prefix_cap;	/* the word was begun with shift: what is picked starts with a capital */
+	bool autocorrect;	/* config `autocorrect` (on unless "off"): a slip mended as the word ends */
+	char ac_from[32], ac_to[48];	/* the last mend: undone by a backspace straight after it */
+	char ac_end[8];		/* what ended that word (a space, a full stop...) */
 	char sugg[3][48];	/* the suggestion bar's words: left, middle (the best), right */
 	char sugg_for[80];	/* what they are for: key_prefix, prev_word, sent_start */
 	char prev_word[32];	/* the word just finished (lowercase, no apostrophes): what comes next is guessed */
@@ -5047,6 +5050,7 @@ static void load_config(struct zt_server *server) {
 	server->menu_speed = 75;
 	server->key_height = DEFAULT_KEY_HEIGHT;
 	server->key_sound = true;
+	server->autocorrect = true;
 	server->ring_volume = 21;
 	server->screen_timeout = SCREEN_TIMEOUT_S;
 	if (server->shade_brightness <= 0) {
@@ -5110,6 +5114,8 @@ static void load_config(struct zt_server *server) {
             server->key_height = n < 42 ? 42 : n > 72 ? 72 : n;
         } else if (strcmp(key, "key_sound") == 0) {
             server->key_sound = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
+        } else if (strcmp(key, "autocorrect") == 0) {
+            server->autocorrect = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
         } else if (strcmp(key, "ring_volume") == 0) {
             int n = atoi(value);
             server->ring_volume = (n < 0 ? 0 : n > 100 ? 100 : n) * VOLUME_MAX / 100;
@@ -11349,6 +11355,163 @@ static double sugg_score(const struct sugg_word *w) {
 	return (double)w->count + (double)w->learned * SUGG_LEARN;
 }
 
+/* ---- autocorrect ------------------------------------------------------------
+ * As a word ends (a space or a mark after it), one not in the list and never
+ * learned is mended to the likeliest word of the list one slip away: two
+ * letters swapped, one letter too many or too few, or one wrong (a key next
+ * to the right one counts most). Typed without its apostrophe, a word comes
+ * back with it ("dont" -> "don't"), and "i" alone as "I". A backspace
+ * straight after puts the word back as it was typed, and it is left alone
+ * from then on (~/.local/share/ztmetro/osk-keep: only such words). Never in
+ * a password box or an Android app (osk_learning). */
+#define AC_HASH		65536
+static int *g_ac_hash;		/* key -> index in g_sugg, open addressing */
+#define AC_KEEP_MAX	256
+static char g_ac_keep[AC_KEEP_MAX][32];	/* words put back with a backspace: left alone for good */
+static int g_ac_keep_n;
+static bool g_ac_keep_loaded;
+/* words of phones and texting the list lacks, never mended ("wifi" is not "wife") */
+static const char *const AC_OWN[] = { "wifi", "bluetooth", "app", "apps", "selfie", "selfies", "emoji",
+	"emojis", "online", "offline", "smartphone", "laptop", "texting", "texted", "lol", "lmao", "omg",
+	"btw", "idk", "tbh", "imo", "brb", "ttyl", "gif", "gifs", "ios", "android", "ztos", "linux", "github",
+	"youtube", "instagram", "whatsapp", "facebook", "tiktok", "google", "googled", "netflix", "spotify",
+	"wanna", "gonna", "gotta", "kinda", "sorta", "ya", "yall", "nvm", "pls", "plz", "thx", "ty", "np",
+	"bday", "fyi", "asap", "smh", "irl", "dm", "dms", "url", "usb", "pc", "tv", "ok", "okk", NULL };
+/* ~/.local/share/ztmetro/osk-keep: one a line (only words a backspace put back) */
+static void ac_keep_path(char *path, size_t size) {
+	const char *home = getenv("HOME");
+	snprintf(path, size, "%s/.local/share/ztmetro/osk-keep", home ? home : "/tmp");
+}
+static void ac_keep_load(void) {
+	if (g_ac_keep_loaded) return;
+	g_ac_keep_loaded = true;
+	char path[512], line[64];
+	ac_keep_path(path, sizeof(path));
+	FILE *f = fopen(path, "r");
+	while (f && g_ac_keep_n < AC_KEEP_MAX && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		if (line[0]) snprintf(g_ac_keep[g_ac_keep_n++], sizeof(g_ac_keep[0]), "%s", line);
+	}
+	if (f) fclose(f);
+}
+static void ac_keep_add(const char *word) {
+	ac_keep_load();
+	for (int k = 0; k < g_ac_keep_n; k++) if (!strcmp(g_ac_keep[k], word)) return;
+	if (g_ac_keep_n == AC_KEEP_MAX) {	/* (the oldest goes) */
+		memmove(g_ac_keep[0], g_ac_keep[1], sizeof(g_ac_keep[0]) * (AC_KEEP_MAX - 1));
+		g_ac_keep_n--;
+	}
+	snprintf(g_ac_keep[g_ac_keep_n++], sizeof(g_ac_keep[0]), "%s", word);
+	char path[512];
+	ac_keep_path(path, sizeof(path));
+	FILE *f = fopen(path, "a");
+	if (f) {
+		fprintf(f, "%s\n", word);
+		fclose(f);
+	}
+}
+
+static uint32_t ac_hash_of(const char *k) {
+	uint32_t h = 2166136261u;
+	for (; *k; k++) h = (h ^ (unsigned char)*k) * 16777619u;
+	return h;
+}
+static void ac_index(void) {
+	if (g_ac_hash || !g_sugg_n) return;
+	g_ac_hash = malloc(AC_HASH * sizeof(int));
+	if (!g_ac_hash) return;
+	for (int i = 0; i < AC_HASH; i++) g_ac_hash[i] = -1;
+	for (int i = 0; i < g_sugg_n; i++) {
+		uint32_t h = ac_hash_of(g_sugg[i].key) & (AC_HASH - 1);
+		while (g_ac_hash[h] >= 0) {
+			if (!strcmp(g_sugg[g_ac_hash[h]].key, g_sugg[i].key)) break;	/* (the likelier form stays) */
+			h = (h + 1) & (AC_HASH - 1);
+		}
+		if (g_ac_hash[h] < 0) g_ac_hash[h] = i;
+	}
+}
+static int ac_find(const char *key) {
+	if (!g_ac_hash) return -1;
+	uint32_t h = ac_hash_of(key) & (AC_HASH - 1);
+	while (g_ac_hash[h] >= 0) {
+		if (!strcmp(g_sugg[g_ac_hash[h]].key, key)) return g_ac_hash[h];
+		h = (h + 1) & (AC_HASH - 1);
+	}
+	return -1;
+}
+/* the keys next to each other on the letters' rows */
+static bool ac_near(char a, char b) {
+	static const char *const rows[] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
+	int ra = -1, ca = 0, rb = -1, cb = 0;
+	for (int r = 0; r < 3; r++) {
+		const char *p = strchr(rows[r], a), *q = strchr(rows[r], b);
+		if (p) { ra = r; ca = (int)(p - rows[r]); }
+		if (q) { rb = r; cb = (int)(q - rows[r]); }
+	}
+	if (ra < 0 || rb < 0) return false;
+	return abs(ra - rb) <= 1 && abs(ca - cb) <= 1;
+}
+static void ac_try(const char *cand, double weight, int *best, double *best_score) {
+	int i = ac_find(cand);
+	if (i < 0) return;
+	double sc = sugg_score(&g_sugg[i]) * weight;
+	if (sc > *best_score) { *best_score = sc; *best = i; }
+}
+/* What `typed` (a-z, as key_prefix) should be, or NULL to leave it */
+static const char *ac_mend(const char *typed) {
+	size_t n = strlen(typed);
+	if (n < 1 || n > 24) return NULL;
+	sugg_load();
+	ac_index();
+	ac_keep_load();
+	for (int k = 0; k < g_ac_keep_n; k++) if (!strcmp(g_ac_keep[k], typed)) return NULL;
+	for (int k = 0; AC_OWN[k]; k++) if (!strcmp(AC_OWN[k], typed)) return NULL;
+	int exact = ac_find(typed);
+	if (exact >= 0) {
+		/* a word already: only its apostrophe or capital put back */
+		if (strcmp(g_sugg[exact].word, typed) != 0) {
+			/* (unless the plain spelling is a word too: "ill", "lets", "id") */
+			for (int i = 0; i < g_sugg_n; i++) if (!strcmp(g_sugg[i].word, typed)) return NULL;
+			return g_sugg[exact].word;
+		}
+		return NULL;
+	}
+	if (n < 3) return NULL;	/* too short to tell a slip from a word */
+	char c[32];
+	int best = -1;
+	double best_score = 0;
+	for (size_t i = 0; i + 1 < n; i++) {	/* two letters swapped */
+		memcpy(c, typed, n + 1);
+		char t = c[i]; c[i] = c[i + 1]; c[i + 1] = t;
+		ac_try(c, 1.0, &best, &best_score);
+	}
+	for (size_t i = 0; i < n; i++) {	/* one too many */
+		memcpy(c, typed, i);
+		memcpy(c + i, typed + i + 1, n - i);
+		ac_try(c, 0.5, &best, &best_score);
+	}
+	for (size_t i = 0; i < n; i++) {	/* one wrong */
+		for (char l = 'a'; l <= 'z'; l++) {
+			if (l == typed[i]) continue;
+			memcpy(c, typed, n + 1);
+			c[i] = l;
+			ac_try(c, ac_near(l, typed[i]) ? 0.8 : 0.08, &best, &best_score);
+		}
+	}
+	for (size_t i = 0; i <= n && n + 1 < sizeof(c); i++) {	/* one too few */
+		for (char l = 'a'; l <= 'z'; l++) {
+			memcpy(c, typed, i);
+			c[i] = l;
+			memcpy(c + i + 1, typed + i, n - i + 1);
+			ac_try(c, 0.4, &best, &best_score);
+		}
+	}
+	/* only a word in common use: a rare one is likelier a name or a word the
+	 * list lacks, and is left as it was typed */
+	if (best < 0 || best_score < 2000) return NULL;
+	return g_sugg[best].word;
+}
+
 /* the three for the word begun: best in the middle */
 static void sugg_update(struct zt_server *server) {
 	char for_now[80];
@@ -15606,6 +15769,48 @@ static void osk_activate(struct zt_server *server, int index) {
             server->key_prefix[0] = 0;
             break;
         }
+		if (key->keycode == KEY_BACKSPACE && server->ac_to[0] && !server->key_prefix[0]) {
+			/* straight after a mend: the word back as it was typed */
+			size_t back = strlen(server->ac_end) + strlen(server->ac_to);
+			for (size_t i = 0; i < back; i++) vkbd_send(server, KEY_BACKSPACE, false);
+			for (const char *c = server->ac_from; *c; c++) {
+				if (letter_keycode(*c)) vkbd_send(server, letter_keycode(*c), isupper((unsigned char)*c) != 0);
+			}
+			{
+				char lower[32];
+				sugg_key(server->ac_from, lower, sizeof(lower));
+				ac_keep_add(lower);	/* left alone from now on */
+			}
+			sugg_key(server->ac_from, server->key_prefix, sizeof(server->key_prefix));
+			server->key_prefix_cap = isupper((unsigned char)server->ac_from[0]) != 0;
+			server->ac_to[0] = 0;
+			if (server->osk_shift) server->osk_base_dirty = true;
+			server->osk_shift = false;
+			break;
+		}
+		server->ac_to[0] = 0;
+		if (server->autocorrect && server->key_prefix[0] && osk_learning(server) && osk_sugg_on(server) &&
+				(key->keycode == KEY_SPACE || key->keycode == KEY_ENTER || (key->label && key->label[0] &&
+				!key->label[1] && strchr(".,!?;:", key->label[0])))) {
+			const char *to = ac_mend(server->key_prefix);
+			if (to) {
+				char word[48];
+				snprintf(word, sizeof(word), "%s", to);
+				if (server->key_prefix_cap) word[0] = (char)toupper((unsigned char)word[0]);
+				size_t typed = strlen(server->key_prefix);
+				for (size_t i = 0; i < typed; i++) vkbd_send(server, KEY_BACKSPACE, false);
+				for (const char *c = word; *c; c++) {
+					if (letter_keycode(*c)) vkbd_send(server, letter_keycode(*c), isupper((unsigned char)*c) != 0);
+				}
+				/* kept for the backspace that undoes it */
+				snprintf(server->ac_from, sizeof(server->ac_from), "%s", server->key_prefix);
+				if (server->key_prefix_cap) server->ac_from[0] = (char)toupper((unsigned char)server->ac_from[0]);
+				snprintf(server->ac_to, sizeof(server->ac_to), "%s", word);
+				snprintf(server->ac_end, sizeof(server->ac_end), "%s", key->keycode == KEY_ENTER ? "\n" : "x");
+				sugg_key(word, server->key_prefix, sizeof(server->key_prefix));	/* (learned and guessed after as the word it now is) */
+				wlr_log(WLR_DEBUG, "keyboard: a word mended");
+			}
+		}
 		if (!osk_commit_text(server, key->keycode, key->shift || server->osk_shift)) {
 			vkbd_send(server, key->keycode, key->shift || server->osk_shift);
 		}
