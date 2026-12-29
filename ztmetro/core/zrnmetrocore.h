@@ -41,6 +41,9 @@ enum { ZMC_THEME_DARK, ZMC_THEME_LIGHT };	/* Metro's light/dark; DotMatrix ignor
 #define ZMC_HEADER_H_LANDSCAPE	64	/* the same in landscape, with a smaller title; zmc_header_h() */
 #define ZMC_ACT_BACK	(-1)	/* the title: up a page */
 #define ZMC_ACT_PIVOT	(-2)	/* the next tab's title: slide to it (arg: its page) */
+#define ZMC_ACT_NAV	(-3)	/* the Windows 10 style's menu button: its pane open or shut */
+#define ZMC_ACT_NAV_ITEM	(-4)	/* a place in the pane (arg: which) */
+#define ZMC_ACT_NAV_CLOSE	(-5)	/* beside the pane: it shuts */
 #define ZMC_MAX_HITS	160
 #define ZMC_MAX_ROWS	32
 
@@ -98,6 +101,12 @@ struct zmc_app {
 	 * one. Whatever moved has stopped, the finger has been let go, a board and a
 	 * menu are closed; the page is drawn again afterwards. NULL: nothing to drop. */
 	void (*resized)(void);
+	/* The Windows 10 style's menu (the button at the top left, and the pane
+	 * it slides out): the app's places. Fill `labels` (up to `max`), return
+	 * how many, and set *current to the one shown now (-1: none of them).
+	 * NULL: no menu button, the title bar alone. */
+	int (*nav)(const char **labels, int max, int *current);
+	void (*nav_go)(int index);	/* one of them was tapped (the pane is shut) */
 };
 
 struct zmc_buffer {
@@ -138,6 +147,9 @@ struct zmc_state {
 	int style;
 	int theme;		/* ZMC_THEME_*: Metro light or dark (DotMatrix has its own palette) */
 	uint32_t dm_main, dm_accent;
+	bool w10;		/* the shell's Windows 10 style: its title bar and menu pane (Metro otherwise) */
+	bool nav_open;		/* that pane is out */
+	double nav_scroll;	/* where the page was scrolled to when it came out */
 
 	int page;
 	double scroll, content_h;

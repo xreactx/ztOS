@@ -4872,10 +4872,39 @@ static bool held(int action, int arg) {
 	return false;
 }
 
+/* The Windows 10 style's menu: the hub's places, each straight to its page
+ * (and back from it to the hub's tab it is under, as from the hub). */
+static const struct { const char *label; enum page page; } nav_places[] = {
+	{ "system", PAGE_MAIN }, { "applications", PAGE_APPS }, { "theme", PAGE_THEME },
+	{ "display", PAGE_DISPLAY }, { "Wi-Fi", PAGE_WIFI }, { "Bluetooth", PAGE_BLUETOOTH },
+	{ "cellular + SIM", PAGE_MOBILE }, { "ringtones + sounds", PAGE_AUDIO },
+	{ "notifications + actions", PAGE_QUICK }, { "power management", PAGE_POWER },
+	{ "date + region", PAGE_DATE }, { "about", PAGE_ABOUT },
+};
+#define N_NAV_PLACES (int)(sizeof(nav_places) / sizeof(nav_places[0]))
+
+static int settings_nav(const char **labels, int max, int *current) {
+	int n = N_NAV_PLACES < max ? N_NAV_PLACES : max;
+	*current = -1;
+	for (int i = 0; i < n; i++) {
+		labels[i] = nav_places[i].label;
+		if ((int)nav_places[i].page == zmc.page) *current = i;
+	}
+	return n;
+}
+
+static void settings_nav_go(int index) {
+	if (index < 0 || index >= N_NAV_PLACES || (int)nav_places[index].page == zmc.page) return;
+	enum page p = nav_places[index].page;
+	if (p != PAGE_MAIN && p != PAGE_APPS) hub_tab = PAGE_MAIN;	/* (back from it: the hub) */
+	activate(ACT_OPEN_PAGE, p);
+}
+
 static const struct zmc_app settings = {
 	.app_id = "ztsettings", .title = "Settings", .caps = "SETTINGS",
 	.render = render_page_content, .activate = activate, .slide = slide,
 	.back = back, .arrived = arrived, .text = typed, .hold = held, .overlay = settings_overlay,
+	.nav = settings_nav, .nav_go = settings_nav_go,
 };
 
 /* --render PAGE FILE: draw one page into a PNG and leave, touching no display.

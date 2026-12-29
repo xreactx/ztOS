@@ -256,6 +256,7 @@ void zmc_config_style(void) {
 	while (f && fgets(line, sizeof(line), f)) {
 		if (sscanf(line, " style = %31s", value) == 1) {
 			zmc.style = strcmp(value, "dotmatrix") == 0 ? ZMC_STYLE_DOTMATRIX : ZMC_STYLE_METRO;
+			zmc.w10 = strcmp(value, "w10") == 0;
 		} else if (sscanf(line, " dotmatrix_palette = %31s", value) == 1) {
 			palette = isdigit((unsigned char)value[0]) ? atoi(value) : dm_palette_index(value);
 		}
@@ -268,7 +269,10 @@ void zmc_config_style(void) {
 	 * keeps the style everything else around it has */
 	const char *session = getenv("ZTRF_SHELL_STYLE");
 	if (session) {
+		/* (the shell sets it anew when Metro and W10 change over, for the
+		 * apps it starts from then on) */
 		zmc.style = strcmp(session, "dotmatrix") == 0 ? ZMC_STYLE_DOTMATRIX : ZMC_STYLE_METRO;
+		zmc.w10 = strcmp(session, "w10") == 0;
 	}
 	if (palette < 0 || palette >= DM_PALETTES) palette = 0;
 	zmc.dm_main = dm_palettes[palette][0];
@@ -573,6 +577,114 @@ static int pivot_title_width(cairo_t *cr, const char *text) {
 	return w;
 }
 
+/* ---- the Windows 10 style's title bar and menu pane ------------------------
+ *
+ * The same header's height (the pages under it are not moved): a bar with
+ * the menu button (three lines) when the app has places to list, and the
+ * app's name beside it; the page's title under it, smaller than Metro's, a
+ * pivot's next tab after it in grey. The pane comes out over the page from
+ * the left: the app's places, the one shown marked in the accent; a tap
+ * beside it shuts it. The page is held at its top while it is out, so the
+ * pane is drawn on the page itself (the title's strip stays the page's). */
+#define W10_BAR_H	48
+#define W10_TITLE_PT	28
+#define W10_NAV_ROW	48
+#define W10_NAV_MAX	24
+
+static void w10_burger(cairo_t *cr, double x, double y) {
+	cairo_set_line_width(cr, 1.6);
+	for (int k = 0; k < 3; k++) {
+		cairo_move_to(cr, x, y + k * 6 + 0.8);
+		cairo_line_to(cr, x + 18, y + k * 6 + 0.8);
+	}
+	cairo_stroke(cr);
+}
+
+static double w10_header(cairo_t *cr, const char *title, const char *next, int action, int arg) {
+	double tx = MARGIN;
+	zmc_fg(cr);
+	if (zmc.app->nav) {
+		w10_burger(cr, MARGIN, W10_BAR_H / 2.0 - 6.8);
+		tx = MARGIN + 34;
+	}
+	zmc_text(cr, zmc.app->title ? zmc.app->title : zmc.app->caps, FONT_SEMIBOLD, 14, tx, W10_BAR_H / 2.0 - 10, 0);
+	double ty = W10_BAR_H + 6;
+	zmc_text(cr, title, FONT_SEMILIGHT, W10_TITLE_PT, MARGIN - 1, ty, 0);
+	if (next) {
+		PangoLayout *layout = steady_layout(cr);
+		PangoFontDescription *desc = pango_font_description_from_string(FONT_SEMILIGHT);
+		pango_font_description_set_absolute_size(desc, W10_TITLE_PT * PANGO_SCALE);
+		pango_layout_set_font_description(layout, desc);
+		pango_layout_set_text(layout, title, -1);
+		int w, h;
+		pango_layout_get_pixel_size(layout, &w, &h);
+		pango_font_description_free(desc);
+		g_object_unref(layout);
+		cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+		zmc_text(cr, next, FONT_SEMILIGHT, W10_TITLE_PT, MARGIN - 1 + w + 14, ty, 0);
+		if (action) {
+			zmc_add_hit(MARGIN + w + 6, W10_BAR_H, zmc.width - (MARGIN + w + 6), HEADER_H - W10_BAR_H - 8,
+				ZMC_ACT_PIVOT, arg);
+			zmc.pivot_set = true;
+			zmc.pivot_page = arg;
+			zmc.pivot_next_dx = w + 14;
+		}
+	}
+	if (zmc.app->nav) {
+		zmc_add_hit(0, 0, MARGIN + 30, W10_BAR_H, ZMC_ACT_NAV, 0);
+	}
+	zmc_add_hit(0, 0, zmc.width, HEADER_H - 14, ZMC_ACT_BACK, 0);
+	return HEADER_H + 4;
+}
+
+/* the pane, over everything drawn for the page (at its top: nav_open holds it there) */
+static void w10_nav_draw(cairo_t *cr) {
+	const char *labels[W10_NAV_MAX];
+	int current = -1;
+	int n = zmc.app->nav ? zmc.app->nav(labels, W10_NAV_MAX, &current) : 0;
+	double pw = fmin(zmc.width * 0.8, 300);
+	cairo_save(cr);
+	zmc_theme_rgba(cr, false, 0.6);	/* the page dims behind it */
+	cairo_paint(cr);
+	if (zmc.theme == ZMC_THEME_LIGHT) cairo_set_source_rgb(cr, 0.94, 0.94, 0.94);
+	else cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
+	cairo_rectangle(cr, 0, 0, pw, zmc.height);
+	cairo_fill(cr);
+	zmc.n_hits = 0;	/* (only the pane takes a tap now) */
+	zmc_fg(cr);
+	w10_burger(cr, MARGIN, W10_BAR_H / 2.0 - 6.8);
+	zmc_add_hit(0, 0, pw, W10_BAR_H, ZMC_ACT_NAV, 0);
+	for (int i = 0; i < n; i++) {
+		double y = W10_BAR_H + 8 + i * W10_NAV_ROW;
+		if (y + W10_NAV_ROW > zmc.height) break;
+		if (i == current) {
+			zmc_set_rgb(cr, zmc.accent);
+			cairo_rectangle(cr, 0, y + 8, 5, W10_NAV_ROW - 16);	/* the place shown: marked */
+			cairo_fill(cr);
+		}
+		zmc_fg(cr);
+		zmc_text(cr, labels[i], i == current ? FONT_SEMIBOLD : FONT_REGULAR, 16, MARGIN + 6,
+			y + (W10_NAV_ROW - 21) / 2, pw - MARGIN - 12);
+		zmc_add_hit(0, y, pw, W10_NAV_ROW, ZMC_ACT_NAV_ITEM, i);
+	}
+	zmc_add_hit(0, 0, zmc.width, 100000, ZMC_ACT_NAV_CLOSE, 0);
+	cairo_restore(cr);
+}
+
+static void w10_nav_set(bool open) {
+	if (open == zmc.nav_open) return;
+	zmc.nav_open = open;
+	if (open) {
+		zmc.nav_scroll = zmc.scroll;	/* (back to it when the pane goes) */
+		zmc.scroll = 0;
+		zmc.vel = 0;
+		zmc.fling = false;
+	} else {
+		zmc.scroll = zmc.nav_scroll;
+	}
+	zmc_redraw();
+}
+
 double zmc_pivot_next(cairo_t *cr, const char *title, const char *next, int action, int arg) {
 	/* (portrait: the measured numbers; landscape: the same, scaled to its header) */
 	double size = title_size(), tx = landscape ? MARGIN - 2 : MARGIN - 3, ty = landscape ? 14 : 24;
@@ -588,6 +700,9 @@ double zmc_pivot_next(cairo_t *cr, const char *title, const char *next, int acti
 		cairo_restore(cr);
 		zmc_add_hit(0, 0, zmc.width, hit_h, ZMC_ACT_BACK, 0);
 		return HEADER_H + 4;
+	}
+	if (zmc.w10 && !dotmatrix() && !landscape) {
+		return w10_header(cr, title, next, action, arg);
 	}
 	zmc_fg(cr);
 	zmc_text(cr, zmc.app->caps, FONT_SEMIBOLD, 11.5, MARGIN, landscape ? 6 : 14, 0);
@@ -1629,6 +1744,9 @@ static void cache_ensure(int scale) {
 		zmc.n_hits = 0;
 		zmc.pivot_set = false;
 		zmc.content_h = zmc.app->render(cr, zmc.page);
+		if (zmc.nav_open) {
+			w10_nav_draw(cr);	/* (the page at its top: see w10_nav_set) */
+		}
 		vl_skip = false;
 		if (vl.active) {
 			if (!vl_frozen && zmc.scroll > scroll_max() && !zmc.touching && !zmc.fling) {
@@ -3165,7 +3283,7 @@ static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32
 		pivot_go(target, vx);
 		return;
 	}
-	if (zmc.moved && zmc.app->fixed) {
+	if (zmc.moved && (zmc.app->fixed || zmc.nav_open)) {
 		return;		/* a fixed page: a drag was nothing */
 	}
 	if (zmc.moved) {
@@ -3272,7 +3390,7 @@ static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int3
 	if (zmc.swiping) {
 		zmc.swipe_dx = zmc.swipe_grab + dx;
 		present();
-	} else if (zmc.moved && zmc.axis == 2 && !zmc.app->fixed) {
+	} else if (zmc.moved && zmc.axis == 2 && !zmc.app->fixed && !zmc.nav_open) {
 		set_scroll(zmc.down_scroll - dy);
 	}
 }
@@ -3699,6 +3817,20 @@ static void zmc_activate(struct zmc_hit *hit) {
 		pivot_go(-zmc.width, 0);
 		return;
 	}
+	if (hit->action == ZMC_ACT_NAV) {
+		w10_nav_set(!zmc.nav_open);
+		return;
+	}
+	if (hit->action == ZMC_ACT_NAV_CLOSE) {
+		w10_nav_set(false);
+		return;
+	}
+	if (hit->action == ZMC_ACT_NAV_ITEM) {
+		w10_nav_set(false);
+		zmc.scroll = 0;
+		if (zmc.app->nav_go) zmc.app->nav_go(hit->arg);
+		return;
+	}
 	if (hit->action == ZMC_ACT_BACK) {
 		if (zmc.app->back) {
 			zmc.app->back();	/* the title goes up a page, never out */
@@ -3738,6 +3870,10 @@ void zmc_back(void) {
 	}
 	if (zmc_board_up()) {
 		zmc_board_close();
+		return;
+	}
+	if (zmc.nav_open) {
+		w10_nav_set(false);
 		return;
 	}
 	if (!zmc.app->back || !zmc.app->back()) {
@@ -5067,6 +5203,11 @@ int zmc_render_png(const struct zmc_app *app, int page, int height, const char *
 	{
 		cairo_t *cr = cairo_create(surface);
 		board_paint(cr);
+		if (getenv("ZMC_RENDER_NAV") && zmc.w10 && app->nav) {
+			/* (the Windows 10 style's menu pane out over it, to check its look) */
+			cairo_scale(cr, zmc.scale, zmc.scale);
+			w10_nav_draw(cr);
+		}
 		cairo_destroy(cr);
 	}
 	cairo_status_t status = cairo_surface_write_to_png(surface, path);
