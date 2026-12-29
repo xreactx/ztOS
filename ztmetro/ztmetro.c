@@ -1344,6 +1344,9 @@ struct zt_server {
 	int key_height;
 	bool key_sound;
 	char key_prefix[32];
+	bool key_prefix_cap;	/* the word was begun with shift: what is picked starts with a capital */
+	char sugg[3][48];	/* the suggestion bar's words: left, middle (the best), right */
+	char sugg_for[32];	/* the key_prefix they are for */
 	int ring_volume;
 	bool volume_is_media;
 	bool audio_active, audio_known;
@@ -11191,6 +11194,152 @@ static void osk_grid_row(struct zt_server *server, const struct osk_key *row,
         last->w = area_w(server) - KEY_GAP - last->x;
 }
 
+/* ---- word suggestions over the keyboard ------------------------------------
+ * The bar over the keys (SUGG_H) offers three words starting with what has
+ * been typed of the word so far (key_prefix): the likeliest in the middle,
+ * the next two either side, as Windows Phone's did. The words are
+ * osk/words-en.txt (most used first, with their counts); a word picked, or a
+ * word of the list typed out, counts for more from then on (learned, kept
+ * in ~/.local/share/ztmetro/osk-learned: the list's words only, never
+ * anything else typed, and nothing from a password box or an Android app).
+ * Tapped, the typed letters go and the word and a space take their place. */
+#define SUGG_H		40
+#define SUGG_LEARN	2500000u	/* one use: about as likely as the list's 150th word */
+struct sugg_word { char *word; char key[32]; uint32_t count, learned; };
+static struct sugg_word *g_sugg;
+static int g_sugg_n;
+static bool g_sugg_loaded, g_sugg_dirty;
+
+static void sugg_key(const char *word, char *key, size_t size) {
+	size_t n = 0;
+	for (const char *c = word; *c && n + 1 < size; c++) {
+		if (*c == '\'') continue;
+		key[n++] = (char)tolower((unsigned char)*c);
+	}
+	key[n] = 0;
+}
+
+static void sugg_learned_path(char *path, size_t size) {
+	const char *home = getenv("HOME");
+	snprintf(path, size, "%s/.local/share/ztmetro/osk-learned", home ? home : "/tmp");
+}
+
+static void sugg_load(void) {
+	if (g_sugg_loaded) return;
+	g_sugg_loaded = true;
+	const char *paths[] = { getenv("ZT_WORDS"), "/usr/local/share/ztmetro/words-en.txt", NULL };
+	FILE *f = NULL;
+	for (int i = 0; !f && i < 2; i++) {
+		if (paths[i]) f = fopen(paths[i], "r");
+	}
+	if (!f) {
+		wlr_log(WLR_INFO, "keyboard: no word list, no suggestions");
+		return;
+	}
+	int cap = 0;
+	char line[128];
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == '#') continue;
+		char *tab = strchr(line, '\t');
+		if (!tab) continue;
+		*tab = 0;
+		if (g_sugg_n == cap) {
+			cap = cap ? cap * 2 : 4096;
+			struct sugg_word *more = realloc(g_sugg, cap * sizeof(*g_sugg));
+			if (!more) break;
+			g_sugg = more;
+		}
+		struct sugg_word *w = &g_sugg[g_sugg_n++];
+		w->word = strdup(line);
+		sugg_key(line, w->key, sizeof(w->key));
+		w->count = (uint32_t)strtoul(tab + 1, NULL, 10);
+		w->learned = 0;
+	}
+	fclose(f);
+	char path[512];
+	sugg_learned_path(path, sizeof(path));
+	f = fopen(path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		char word[64];
+		unsigned n;
+		if (sscanf(line, "%63s %u", word, &n) != 2) continue;
+		for (int i = 0; i < g_sugg_n; i++) {
+			if (!strcmp(g_sugg[i].word, word)) { g_sugg[i].learned = n; break; }
+		}
+	}
+	if (f) fclose(f);
+	wlr_log(WLR_INFO, "keyboard: %d words for suggestions", g_sugg_n);
+}
+
+static void sugg_save(void) {
+	if (!g_sugg_dirty) return;
+	g_sugg_dirty = false;
+	char path[512], tmp[520];
+	sugg_learned_path(path, sizeof(path));
+	char *slash = strrchr(path, '/');
+	if (slash) { *slash = 0; mkdir(path, 0755); *slash = '/'; }
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	for (int i = 0; i < g_sugg_n; i++) {
+		if (g_sugg[i].learned) fprintf(f, "%s %u\n", g_sugg[i].word, g_sugg[i].learned);
+	}
+	fclose(f);
+	rename(tmp, path);
+}
+
+/* the word used once more (only one of the list: see above) */
+static void sugg_learn(const char *word) {
+	char key[32];
+	sugg_key(word, key, sizeof(key));
+	for (int i = 0; i < g_sugg_n; i++) {
+		if (!strcmp(g_sugg[i].key, key) && !strcasecmp(g_sugg[i].word, word)) {
+			if (g_sugg[i].learned < 1000) g_sugg[i].learned++;
+			g_sugg_dirty = true;
+			return;
+		}
+	}
+}
+
+static double sugg_score(const struct sugg_word *w) {
+	return (double)w->count + (double)w->learned * SUGG_LEARN;
+}
+
+/* the three for the word begun: best in the middle */
+static void sugg_update(struct zt_server *server) {
+	if (!strcmp(server->sugg_for, server->key_prefix) && server->sugg_for[0]) return;
+	snprintf(server->sugg_for, sizeof(server->sugg_for), "%s", server->key_prefix);
+	memset(server->sugg, 0, sizeof(server->sugg));
+	size_t n = strlen(server->key_prefix);
+	if (!n) return;
+	sugg_load();
+	int best[3] = { -1, -1, -1 };
+	for (int i = 0; i < g_sugg_n; i++) {
+		if (strncmp(g_sugg[i].key, server->key_prefix, n)) continue;
+		double sc = sugg_score(&g_sugg[i]);
+		for (int k = 0; k < 3; k++) {
+			if (best[k] < 0 || sc > sugg_score(&g_sugg[best[k]])) {
+				for (int j = 2; j > k; j--) best[j] = best[j - 1];
+				best[k] = i;
+				break;
+			}
+		}
+	}
+	static const int place[3] = { 1, 0, 2 };	/* best, second, third: middle, left, right */
+	for (int k = 0; k < 3; k++) {
+		if (best[k] < 0) continue;
+		char *out = server->sugg[place[k]];
+		snprintf(out, sizeof(server->sugg[0]), "%s", g_sugg[best[k]].word);
+		if (server->key_prefix_cap) out[0] = (char)toupper((unsigned char)out[0]);
+	}
+}
+
+/* whether the bar is over the keys: not for a terminal, a passcode, or the
+ * shell's own search boxes */
+static bool osk_sugg_on(struct zt_server *server) {
+	return !server->osk_terminal && !server->auth_active && !server->hyper && !server->searching;
+}
+
 static double osk_dot_x(struct zt_server *server) {
     double pitch = (area_w(server) - KEY_GAP) / 10.0;
     return 1.5 * pitch + KEY_GAP / 2.0;
@@ -11284,6 +11433,9 @@ static void osk_layout(struct zt_server *server) {
         { NULL, "enter", KEY_ENTER, false, ACT_CHAR, 1 } };
 	server->n_keys = 0;
 	double y = KEY_GAP;
+	if (osk_sugg_on(server)) {
+		y += SUGG_H;	/* the suggestion bar */
+	}
 	if (server->osk_terminal) {
 		osk_row(server, term, 8, y, TERM_ROW_H, 0);
 		y += TERM_ROW_H;
@@ -11441,6 +11593,31 @@ static void draw_osk(struct zt_server *server) {
 		}
 	}
 	cairo_surface_mark_dirty(buffer->surface);
+
+	if (osk_sugg_on(server) && !server->osk_emoji) {
+		/* the suggestion bar: three places, the middle one's word semibold */
+		sugg_update(server);
+		bool light_bar = shell_light(server);
+		double third = area_w(server) / 3.0, cy = KEY_GAP + SUGG_H / 2.0;
+		for (int k = 0; k < 3; k++) {
+			if (server->osk_pressed == 1000 + k && server->sugg[k][0]) {
+				set_rgb(cr, server->accent);
+				cairo_rectangle(cr, k * third, KEY_GAP, third, SUGG_H - KEY_GAP);
+				cairo_fill(cr);
+			}
+			if (k > 0) {
+				double g = light_bar ? 0.70 : 0.30;
+				cairo_set_source_rgb(cr, g, g, g);
+				cairo_rectangle(cr, k * third, cy - 9, 1, 18);
+				cairo_fill(cr);
+			}
+			if (!server->sugg[k][0]) continue;
+			if (light_bar && server->osk_pressed != 1000 + k) set_rgb(cr, shell_fg_color(server));
+			else cairo_set_source_rgb(cr, 1, 1, 1);
+			draw_text(cr, server->sugg[k], k == 1 ? FONT_SEMIBOLD : FONT_REGULAR, 16,
+				k * third + 6, KEY_GAP, third - 12, SUGG_H - KEY_GAP, true);
+		}
+	}
 
 	if (server->osk_pressed >= 0 && server->osk_pressed < server->n_keys) {
 		struct osk_key *key = &server->keys[server->osk_pressed];
@@ -11657,6 +11834,8 @@ static void osk_show(struct zt_server *server, bool visible) {
 		server->osk_symbols = false;
 		server->osk_emoji = false;
 		server->key_prefix[0] = 0;
+		server->key_prefix_cap = false;
+		sugg_save();	/* (what was learned while it was up) */
 		osk_publish(server);
 	}
 	animate(server, &server->osk_slide, visible ? 1.0f : 0.0f, OSK_MS, 0, false);
@@ -14716,6 +14895,74 @@ static bool osk_commit_text(struct zt_server *server, uint32_t keycode, bool shi
 	return false;
 }
 
+/* Whether what is typed may count towards the suggestions: not in a
+ * password box, nor in an Android app (whose boxes the shell cannot see) */
+#define TI_PURPOSE_PASSWORD	8	/* text-input-v3's content_purpose: password, pin */
+#define TI_PURPOSE_PIN		9
+static bool osk_learning(struct zt_server *server) {
+	const char *app_id = server->shown ? server->shown->xdg_toplevel->app_id : NULL;
+	if (!app_id || !strncmp(app_id, "waydroid.", 9) || !strcmp(app_id, "Waydroid")) return false;
+	struct zt_text_input *ti;
+	wl_list_for_each(ti, &server->text_inputs, link) {
+		if (ti->input->current_enabled && ti->input->focused_surface &&
+				ti->input->focused_surface == server->seat->keyboard_state.focused_surface &&
+				(ti->input->current.content_type.purpose == TI_PURPOSE_PASSWORD ||
+				ti->input->current.content_type.purpose == TI_PURPOSE_PIN)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* A suggestion tapped: the letters typed of the word go (backspaces), and
+ * the word and a space are typed in their place. */
+static uint32_t letter_keycode(char c) {
+	static const uint32_t az[26] = { KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I,
+		KEY_J, KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T, KEY_U,
+		KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z };
+	c = (char)tolower((unsigned char)c);
+	if (c >= 'a' && c <= 'z') return az[c - 'a'];
+	if (c == '\'') return KEY_APOSTROPHE;
+	return 0;
+}
+static void sugg_pick(struct zt_server *server, int k) {
+	if (k < 0 || k > 2 || !server->sugg[k][0]) return;
+	char word[48];
+	snprintf(word, sizeof(word), "%s", server->sugg[k]);
+	size_t typed = strlen(server->key_prefix);
+	for (size_t i = 0; i < typed; i++) {
+		vkbd_send(server, KEY_BACKSPACE, false);
+	}
+	char text[52];
+	snprintf(text, sizeof(text), "%s ", word);
+	bool committed = false;
+	struct zt_text_input *ti;
+	wl_list_for_each(ti, &server->text_inputs, link) {
+		if (ti->input->current_enabled && ti->input->focused_surface &&
+				ti->input->focused_surface == server->seat->keyboard_state.focused_surface) {
+			wlr_text_input_v3_send_commit_string(ti->input, text);
+			wlr_text_input_v3_send_done(ti->input);
+			committed = true;
+			break;
+		}
+	}
+	if (!committed) {
+		for (const char *c = text; *c; c++) {
+			if (*c == ' ') {
+				vkbd_send(server, KEY_SPACE, false);
+			} else if (letter_keycode(*c)) {
+				vkbd_send(server, letter_keycode(*c), isupper((unsigned char)*c) != 0);
+			}
+		}
+	}
+	if (osk_learning(server)) sugg_learn(word);
+	server->key_prefix[0] = 0;
+	server->key_prefix_cap = false;
+	if (server->osk_shift) server->osk_base_dirty = true;
+	server->osk_shift = false;
+	hap(server, HAP_KEY, HG_KEYS);
+}
+
 /* ---- searching the app list ---------------------------------------------- */
 
 static void search_begin(struct zt_server *server) {
@@ -15235,7 +15482,13 @@ static void keyboard_sound(struct zt_server *server, const struct osk_key *key) 
         UIS_FUNCTION : UIS_KEY);
 }
 
+static void sugg_pick(struct zt_server *server, int k);
+static bool osk_learning(struct zt_server *server);
 static void osk_activate(struct zt_server *server, int index) {
+	if (index >= 1000 && index < 1003) {
+		sugg_pick(server, index - 1000);
+		return;
+	}
 	if (index < 0 || index >= server->n_keys) return;
 	struct osk_key *key = &server->keys[index];
 	if (server->hyper && key->action == ACT_CHAR) {
@@ -15293,11 +15546,18 @@ static void osk_activate(struct zt_server *server, int index) {
 		size_t n = strlen(server->key_prefix);
         if (key->keycode == KEY_BACKSPACE) {
             if (n) server->key_prefix[n - 1] = 0;
+            if (n <= 1) server->key_prefix_cap = false;
         } else if (key->label && key->label[0] >= 'a' && key->label[0] <= 'z' && !key->label[1]) {
+            if (n == 0) server->key_prefix_cap = key->shift || server->osk_shift;
             if (n + 1 < sizeof(server->key_prefix)) {
                 server->key_prefix[n] = key->label[0]; server->key_prefix[n + 1] = 0;
             }
-        } else server->key_prefix[0] = 0;
+        } else {
+            /* the word ended: a word of the list typed out counts for more */
+            if (n && osk_learning(server)) sugg_learn(server->key_prefix);
+            server->key_prefix[0] = 0;
+            server->key_prefix_cap = false;
+        }
 		/* shift, ctrl and alt apply to one key, then let go */
 		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
 		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
@@ -15897,6 +16157,11 @@ static int key_at(struct zt_server *server, double x, double y) {
     x -= area_x(server);
     y -= osk_top(server);
     if (x < 0 || x >= area_w(server) || y < 0 || y >= server->osk_h) return -1;
+    if (osk_sugg_on(server) && !server->osk_emoji && y < KEY_GAP + SUGG_H - 2) {
+        int k = (int)(x / (area_w(server) / 3.0));
+        if (k > 2) k = 2;
+        return server->sugg[k][0] ? 1000 + k : -1;	/* the suggestion bar */
+    }
     int nearest = -1;
     double best = 1e9;
     for (int i = 0; i < server->n_keys; i++) {
@@ -19426,10 +19691,10 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_KEY;
 		p->index = key_at(server, x, y);
 		server->osk_pressed = p->index;
-		if (p->index >= 0) keyboard_sound(server, &server->keys[p->index]);
+		if (p->index >= 0 && p->index < server->n_keys) keyboard_sound(server, &server->keys[p->index]);
 		server->repeated = false;
 		server->repeat_index = -1;
-		if (p->index >= 0 && server->keys[p->index].keycode == KEY_BACKSPACE) {
+		if (p->index >= 0 && p->index < server->n_keys && server->keys[p->index].keycode == KEY_BACKSPACE) {
 			server->repeat_index = p->index;
 			wl_event_source_timer_update(server->key_repeat_timer, KEY_REPEAT_DELAY_MS);
 		}
@@ -20003,7 +20268,7 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 		if (index != p->index) {
 			p->index = index;
 			server->osk_pressed = index;
-			if (index >= 0) {
+			if (index >= 0 && index < server->n_keys) {
 				keyboard_sound(server, &server->keys[index]);
 				hap(server, HAP_KEY, HG_KEYS);
 			}
@@ -28104,6 +28369,10 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	server->osk_terminal = false;
 	osk_layout(server);
 	draw_osk(server);
+	g_dump_name = "keyboard-words";	/* the suggestion bar, "th" typed */
+	snprintf(server->key_prefix, sizeof(server->key_prefix), "th");
+	draw_osk(server);
+	server->key_prefix[0] = 0;
     g_dump_name = "keyboard-trackpad";
     server->osk_trackpad = true;
     draw_osk(server);

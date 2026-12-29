@@ -1,0 +1,10 @@
+osk/words-en.txt, the keyboard's word suggestions, is made from the English
+50k list of FrequencyWords by Hermit Dave
+(https://github.com/hermitdave/FrequencyWords, content/2018/en/en_50k.txt),
+word counts from the OpenSubtitles 2018 corpus.
+
+FrequencyWords' content is licensed CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/); so is this list made from
+it. Changes: only words of the letters a-z kept, single letters but "a" and
+"I" left out, a few slurs left out, common contractions written with their
+apostrophe ("dont" -> "don't", "im" -> "I'm"), the first 30000.

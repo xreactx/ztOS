@@ -271,6 +271,7 @@ install: check-arch
 	install -Dm755 auth/ztos-polkit-agent /usr/local/bin/ztos-polkit-agent
 	install -Dm755 sounds/ztos-sounds /usr/local/bin/ztos-sounds
 	install -Dm755 ztmetro /usr/local/bin/ztmetro
+	install -Dm644 osk/words-en.txt /usr/local/share/ztmetro/words-en.txt	# (the keyboard's suggestions)
 	install -Dm755 ztmetro-session /usr/local/bin/ztmetro-session
 	install -Dm755 splash/ztos-splash /usr/local/bin/ztos-splash
 	install -Dm755 apps/ztapps /usr/local/bin/ztapps
