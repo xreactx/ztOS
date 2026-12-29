@@ -28,6 +28,9 @@
  *	unwatch NAME
  *	call on | off		a call is up (from the shell): proximity streams
  *				and "proximity near|far" goes to the shell
+ *	glance on | off		the glance screen shows (the screen otherwise
+ *				off): proximity streams, slowly, and "pocket
+ *				near|far" goes to the shell
  *	proxtest near | far | off	test only: a fake proximity reading in place
  *				of the hub's, until "proxtest off"
  *
@@ -113,6 +116,7 @@ static int dev = -1;
 static volatile sig_atomic_t stopping;
 static bool screen_on = true, auto_on = true;
 static bool call_on;	/* a call is up: proximity streams (only then, for power) */
+static bool glance_on;	/* the glance screen shows: proximity streams every 500 ms, for a pocket */
 #define PROX_ID 7
 
 /* --- rotation: the decision -------------------------------------------- */
@@ -753,6 +757,11 @@ static void sensors_apply(void) {
 			ms = rot_conf.period_ms;
 		}
 		bool call = call_on && s->id == PROX_ID;
+		bool glance = glance_on && s->id == PROX_ID && !(screen_on && call);
+		if (glance) {	/* (the screen is "off" for everything else) */
+			sensor_set(s, true, ms > 500 ? 500 : ms);
+			continue;
+		}
 		sensor_set(s, screen_on && (s->wanted || s->rot || call), call && ms > 200 ? 200 : ms);
 	}
 }
@@ -946,6 +955,40 @@ static void prox_decide(void) {
 	}
 }
 
+/* --- proximity under the glance screen --------------------------------- *
+ * Covered for POCKET_NEAR_NS (a pocket, a bag, face down) the shell darkens
+ * the glance screen; uncovered for POCKET_FAR_NS, it comes back. */
+#define POCKET_NEAR_NS	1500000000ULL
+#define POCKET_FAR_NS	300000000ULL
+static int pocket_sent = -1;
+static uint64_t pocket_at;
+static void pocket_decide(void) {
+	if (!glance_on) {
+		return;
+	}
+	int raw = prox_test >= 0 ? prox_test : prox_raw;
+	if (raw < 0) {
+		return;
+	}
+	int want = raw == 1;
+	if (want == pocket_sent) {
+		pocket_at = 0;
+		return;
+	}
+	if (!pocket_at) {
+		pocket_at = now_ns() + (want ? POCKET_NEAR_NS : POCKET_FAR_NS);
+		return;
+	}
+	if (now_ns() < pocket_at) {
+		return;
+	}
+	pocket_at = 0;
+	if (shell(want ? "pocket near\n" : "pocket far\n")) {
+		pocket_sent = want;
+		fprintf(stderr, "ztoscsf-sensord: pocket %s\n", want ? "near" : "far");
+	}
+}
+
 static void prox_reset(void) {
 	if (prox_sent == 1) {
 		shell("proximity far\n");
@@ -1088,6 +1131,7 @@ static void record(struct sensor *s, const uint8_t *d) {
 		if (s->id == PROX_ID) {
 			prox_raw = d[0] != 0;
 			prox_decide();
+			pocket_decide();
 		}
 		snprintf(text, sizeof(text), "%d %d\n", d[0], d[1]);
 	}
@@ -1306,9 +1350,21 @@ static void command(char *line, bool persist) {
 			prox_reset();
 		}
 		call_on = on;
+	} else if (strcmp(what, "glance") == 0) {
+		bool on = strcmp(value, "on") == 0;
+		if (on != glance_on) {
+			fprintf(stderr, "ztoscsf-sensord: glance %s\n", value);
+		}
+		glance_on = on;
+		pocket_sent = -1;	/* (the shell starts it uncovered) */
+		pocket_at = 0;
+		if (!call_on) {
+			prox_raw = -1;	/* a new stream: no stale reading */
+		}
 	} else if (strcmp(what, "proxtest") == 0) {
 		prox_test = strcmp(value, "near") == 0 ? 1 : strcmp(value, "far") == 0 ? 0 : -1;
 		prox_decide();
+		pocket_decide();
 	} else if (strcmp(what, "watch") == 0 || strcmp(what, "unwatch") == 0) {
 		for (int i = 1; i < N_SENSORS; i++) {
 			if (strcmp(value, sensors[i].name) == 0) {
@@ -1493,6 +1549,13 @@ int main(int argc, char **argv) {
 				timeout = left;
 			}
 		}
+		if (pocket_at) {	/* a pocket's change being timed */
+			uint64_t n = now_ns();
+			int left = pocket_at > n ? (int)((pocket_at - n) / 1000000) + 1 : 0;
+			if (timeout < 0 || left < timeout) {
+				timeout = left;
+			}
+		}
 		if (poll(fds, 3, timeout) < 0) {
 			if (errno == EINTR) {
 				continue;
@@ -1521,6 +1584,9 @@ int main(int argc, char **argv) {
 		}
 		if (prox_far_at) {
 			prox_decide();
+		}
+		if (pocket_at) {
+			pocket_decide();
 		}
 	}
 	if (stopping) {	/* leave the hub quiet: the REMOVEs one by one, 1 s at most */

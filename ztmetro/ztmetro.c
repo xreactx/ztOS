@@ -865,6 +865,7 @@ struct zt_server {
 	struct zt_layer glance_layer;	/* the glance screen: the time, the date, the notifications */
 	bool glance_on;		/* config `glance`: the glance screen while the screen is off */
 	bool glance;		/* showing it now (the screen is off for everything else) */
+	bool glance_pocket;	/* covered (a pocket, face down): the panel off under it */
 	double glance_goal;	/* the brightness it took the place of (BL_TABLE's goal) */
 	struct wl_event_source *glance_timer;	/* the next minute */
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
@@ -1941,7 +1942,7 @@ static __attribute__((unused)) void scissor_view(struct zt_server *server, int x
 
 static void damage(struct zt_server *server) {
 	server->dirty = true;
-	if (server->output && (server->screen_on || server->glance)) {
+	if (server->output && (server->screen_on || (server->glance && !server->glance_pocket))) {
 		wlr_output_schedule_frame(server->output->wlr_output);
 	}
 }
@@ -18281,8 +18282,10 @@ static void glance_draw(struct zt_server *server) {
 static int glance_tick(void *data) {
 	struct zt_server *server = data;
 	if (!server->glance) return 0;
-	glance_draw(server);
-	damage(server);
+	if (!server->glance_pocket) {	/* (covered: drawn as it comes out) */
+		glance_draw(server);
+		damage(server);
+	}
 	time_t now = time(NULL);
 	wl_event_source_timer_update(server->glance_timer, (int)(60 - now % 60) * 1000 + 50);
 	return 0;
@@ -18355,6 +18358,32 @@ static void glance_render(struct zt_server *server) {
 	server->dirty = false;
 }
 
+/* covered: the panel off altogether (as the screen off without the glance
+ * screen); uncovered, back on with it */
+static void glance_pocket_set(struct zt_server *server, bool covered) {
+	if (!server->glance || covered == server->glance_pocket || !server->output) return;
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	wlr_output_state_set_enabled(&state, !covered);
+	bool ok = wlr_output_commit_state(server->output->wlr_output, &state);
+	wlr_output_state_finish(&state);
+	if (!ok) {
+		wlr_log(WLR_ERROR, "glance: could not switch the display %s", covered ? "off" : "on");
+		return;
+	}
+	server->glance_pocket = covered;
+	wlr_log(WLR_INFO, "glance: %s", covered ? "covered, dark" : "uncovered");
+	if (!covered) {
+		if (bl.mode == BL_TABLE) {
+			ramp_snap(GLANCE_LIGHT);
+		} else {
+			backlight_set((int)GLANCE_LIGHT);
+		}
+		glance_draw(server);
+		damage(server);
+	}
+}
+
 static void glance_start(struct zt_server *server) {
 	server->glance = true;
 	server->glance_goal = ramp.goal;
@@ -18366,7 +18395,9 @@ static void glance_start(struct zt_server *server) {
 	if (!server->glance_timer) {
 		server->glance_timer = wl_event_loop_add_timer(server->loop, glance_tick, server);
 	}
+	server->glance_pocket = false;
 	glance_tick(server);	/* drawn now, and at the next minute */
+	pipe_tell("/run/ztoscsf-sensord.ctl", "glance on\n");	/* proximity: a pocket darkens it */
 	wlr_log(WLR_INFO, "glance: on");
 }
 
@@ -18374,6 +18405,8 @@ static void glance_start(struct zt_server *server) {
 static void glance_stop(struct zt_server *server) {
 	if (!server->glance) return;
 	server->glance = false;
+	server->glance_pocket = false;
+	pipe_tell("/run/ztoscsf-sensord.ctl", "glance off\n");
 	if (server->glance_timer) wl_event_source_timer_update(server->glance_timer, 0);
 	if (bl.mode == BL_TABLE && server->glance_goal > 0.0) {
 		ramp.goal = server->glance_goal;	/* (screen_set snaps to it) */
@@ -22690,6 +22723,9 @@ static void ctl_command(struct zt_server *server, char *line) {
 		/* a new display size: greetd starts the session again at it */
 		wlr_log(WLR_INFO, "restart asked for");
 		wl_display_terminate(server->wl_display);
+	} else if (strncmp(line, "pocket ", 7) == 0) {
+		/* ztoscsf-sensord, only while the glance screen shows */
+		glance_pocket_set(server, strncmp(line + 7, "near", 4) == 0);
 	} else if (strncmp(line, "proximity ", 10) == 0) {
 		/* ztoscsf-sensord, only while a call is up */
 		prox_blank_set(server, call_active(server) && strncmp(line + 10, "near", 4) == 0);
