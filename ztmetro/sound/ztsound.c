@@ -954,10 +954,14 @@ static void arrived(int page) {
 	zmc_every(500, tick);
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "equalizer", P_EQ, ZMC_ACT_PIVOT }, { "effects", P_FX, ZMC_ACT_PIVOT }, { "output", P_OUT, ZMC_ACT_PIVOT } };
+
 static const struct zmc_app app = {
 	.app_id = "ztsound", .title = "Sound", .caps = "SOUND",
 	.render = render, .activate = activate, .slide = slide, .back = back,
 	.arrived = arrived, .text = typed, .overlay = overlay, .touch = touch,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 static const struct { const char *name; int page; } PAGES[] = {

@@ -1389,9 +1389,13 @@ static void arrived(int page) {
 	tick_set();
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "alarms", P_ALARMS, ZMC_ACT_PIVOT }, { "world clock", P_WORLD, ZMC_ACT_PIVOT }, { "timer", P_TIMER, ZMC_ACT_PIVOT }, { "stopwatch", P_STOPWATCH, ZMC_ACT_PIVOT } };
+
 static const struct zmc_app app = {
 	.app_id = "ztalarms", .title = "Alarms", .caps = "ALARMS",
 	.render = render, .activate = activate, .back = back, .hold = hold, .text = typed, .arrived = arrived,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

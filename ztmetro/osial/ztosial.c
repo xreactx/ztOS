@@ -526,9 +526,13 @@ static bool back(void) {
 	return true;
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "interfaces", PAGE_INTERFACES, ACT_OPEN }, { "device", PAGE_DEVICE, ACT_OPEN } };
+
 static const struct zmc_app app = {
 	.app_id = "ztosial", .title = "OSIAL Management", .caps = "OSIAL MANAGEMENT",
 	.render = render, .activate = activate, .back = back, .arrived = arrived,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

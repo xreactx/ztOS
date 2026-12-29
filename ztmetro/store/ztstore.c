@@ -1721,9 +1721,13 @@ static void typed(const char *t) {
 	debounce();
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "ztOS apps", P_ZAPPS, ZMC_ACT_PIVOT }, { "top", P_TOP, ZMC_ACT_PIVOT }, { "categories", P_CATS, ZMC_ACT_PIVOT }, { "installed", P_INSTALLED, ZMC_ACT_PIVOT } };
+
 static struct zmc_app app = {
 	.app_id = "ztstore", .title = "App Store", .caps = "APP STORE",
 	.render = render, .activate = activate, .back = back, .arrived = arrived, .text = typed,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

@@ -728,9 +728,13 @@ static void tick(void) {
 	last_d = d;
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "agenda", P_AGENDA, ZMC_ACT_PIVOT }, { "month", P_MONTH, ZMC_ACT_PIVOT } };
+
 static const struct zmc_app app = {
 	.app_id = "ztcalendar", .title = "Calendar", .caps = "CALENDAR",
 	.render = render, .activate = activate, .back = back, .text = typed, .arrived = arrived,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

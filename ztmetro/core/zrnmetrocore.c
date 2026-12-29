@@ -591,6 +591,42 @@ static int pivot_title_width(cairo_t *cr, const char *text) {
 #define W10_NAV_ROW	48
 #define W10_NAV_MAX	24
 
+static bool w10_has_nav(void) {
+	return zmc.app->nav || zmc.app->n_tabs > 0;
+}
+
+/* the pane's places: the app's own, or its tabs */
+static int w10_nav_list(const char **labels, int max, int *current) {
+	if (zmc.app->nav) {
+		return zmc.app->nav(labels, max, current);
+	}
+	int n = zmc.app->n_tabs < max ? zmc.app->n_tabs : max;
+	*current = -1;
+	for (int i = 0; i < n; i++) {
+		labels[i] = zmc.app->tabs[i].label;
+		if (zmc.app->tabs[i].page == zmc.page) *current = i;
+	}
+	return n;
+}
+
+static void pivot_go(double target, double v);
+
+static void w10_nav_goto(int index) {
+	if (zmc.app->nav_go) {
+		zmc.app->nav_go(index);
+		return;
+	}
+	if (index < 0 || index >= zmc.app->n_tabs || zmc.app->tabs[index].page == zmc.page) return;
+	const struct zmc_tab *t = &zmc.app->tabs[index];
+	if (t->action == ZMC_ACT_PIVOT) {
+		zmc.pivot_page = t->page;	/* (slid in as the next tab's title does) */
+		zmc.swipe_dx = 0;
+		pivot_go(-zmc.width, 0);
+	} else if (zmc.app->activate) {
+		zmc.app->activate(t->action, t->page);
+	}
+}
+
 static void w10_burger(cairo_t *cr, double x, double y) {
 	cairo_set_line_width(cr, 1.6);
 	for (int k = 0; k < 3; k++) {
@@ -603,7 +639,7 @@ static void w10_burger(cairo_t *cr, double x, double y) {
 static double w10_header(cairo_t *cr, const char *title, const char *next, int action, int arg) {
 	double tx = MARGIN;
 	zmc_fg(cr);
-	if (zmc.app->nav) {
+	if (w10_has_nav()) {
 		w10_burger(cr, MARGIN, W10_BAR_H / 2.0 - 6.8);
 		tx = MARGIN + 34;
 	}
@@ -630,7 +666,7 @@ static double w10_header(cairo_t *cr, const char *title, const char *next, int a
 			zmc.pivot_next_dx = w + 14;
 		}
 	}
-	if (zmc.app->nav) {
+	if (w10_has_nav()) {
 		zmc_add_hit(0, 0, MARGIN + 30, W10_BAR_H, ZMC_ACT_NAV, 0);
 	}
 	zmc_add_hit(0, 0, zmc.width, HEADER_H - 14, ZMC_ACT_BACK, 0);
@@ -641,7 +677,7 @@ static double w10_header(cairo_t *cr, const char *title, const char *next, int a
 static void w10_nav_draw(cairo_t *cr) {
 	const char *labels[W10_NAV_MAX];
 	int current = -1;
-	int n = zmc.app->nav ? zmc.app->nav(labels, W10_NAV_MAX, &current) : 0;
+	int n = w10_nav_list(labels, W10_NAV_MAX, &current);
 	double pw = fmin(zmc.width * 0.8, 300);
 	cairo_save(cr);
 	zmc_theme_rgba(cr, false, 0.6);	/* the page dims behind it */
@@ -3828,7 +3864,7 @@ static void zmc_activate(struct zmc_hit *hit) {
 	if (hit->action == ZMC_ACT_NAV_ITEM) {
 		w10_nav_set(false);
 		zmc.scroll = 0;
-		if (zmc.app->nav_go) zmc.app->nav_go(hit->arg);
+		w10_nav_goto(hit->arg);
 		return;
 	}
 	if (hit->action == ZMC_ACT_BACK) {
@@ -5203,7 +5239,7 @@ int zmc_render_png(const struct zmc_app *app, int page, int height, const char *
 	{
 		cairo_t *cr = cairo_create(surface);
 		board_paint(cr);
-		if (getenv("ZMC_RENDER_NAV") && zmc.w10 && app->nav) {
+		if (getenv("ZMC_RENDER_NAV") && zmc.w10 && (app->nav || app->n_tabs)) {
 			/* (the Windows 10 style's menu pane out over it, to check its look) */
 			cairo_scale(cr, zmc.scale, zmc.scale);
 			w10_nav_draw(cr);

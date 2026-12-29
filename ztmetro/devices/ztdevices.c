@@ -998,9 +998,13 @@ static bool back(void) {
 	return true;
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "services", PAGE_SERVICES, ACT_OPEN }, { "devices", PAGE_DEVICES, ACT_OPEN } };
+
 static const struct zmc_app app = {
 	.app_id = "ztdevices", .title = "Devices and Services", .caps = "DEVICES AND SERVICES",
 	.render = render, .activate = activate, .back = back, .arrived = arrived,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

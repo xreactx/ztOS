@@ -1637,10 +1637,14 @@ static void tab_arrived(int page) {
 	zmc_pivot_changed();
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "history", P_HISTORY, ZMC_ACT_PIVOT }, { "speed dial", P_SPEED, ZMC_ACT_PIVOT }, { "keypad", P_KEYPAD, ZMC_ACT_PIVOT }, { "contacts", P_CONTACTS, ZMC_ACT_PIVOT } };
+
 static const struct zmc_app phone = {
 	.app_id = "ztphone", .title = "Phone", .caps = "PHONE",
 	.render = render, .activate = activate, .back = back, .text = typed, .hold = hold, .arrived = tab_arrived,
 	.overlay = call_flip_overlay,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {

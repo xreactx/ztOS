@@ -60,6 +60,12 @@ struct zmc_hit {
 	bool button;	/* a zmc_button: pressing it fills it, it does not tilt */
 };
 
+struct zmc_tab {
+	const char *label;
+	int page;
+	int action;
+};
+
 struct zmc_app {
 	const char *app_id, *title;
 	const char *caps;	/* the small line over every page's title */
@@ -107,6 +113,11 @@ struct zmc_app {
 	 * NULL: no menu button, the title bar alone. */
 	int (*nav)(const char **labels, int max, int *current);
 	void (*nav_go)(int index);	/* one of them was tapped (the pane is shut) */
+	/* or, simpler, an app of tabs: its tabs, listed in that pane as they are;
+	 * one tapped is gone to as the next tab's title is (its action: ZMC_ACT_PIVOT
+	 * slides to it, any other is the app's own, given the page) */
+	const struct zmc_tab *tabs;
+	int n_tabs;
 };
 
 struct zmc_buffer {

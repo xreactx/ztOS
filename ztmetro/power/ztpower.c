@@ -921,6 +921,9 @@ static void tick(void) {
 		zmc_redraw();
 }
 
+/* the Windows 10 style's menu: the tabs */
+static const struct zmc_tab nav_tabs[] = { { "sleep", PAGE_SLEEP, ACT_TAB }, { "drain", PAGE_DRAIN, ACT_TAB }, { "history", PAGE_HISTORY, ACT_TAB } };
+
 static const struct zmc_app app = {
 	.app_id = "ztpower",
 	.title = "Power Management",
@@ -928,6 +931,7 @@ static const struct zmc_app app = {
 	.render = render,
 	.activate = activate,
 	.back = back,
+	.tabs = nav_tabs, .n_tabs = (int)(sizeof(nav_tabs) / sizeof(nav_tabs[0])),
 };
 
 int main(int argc, char **argv) {
