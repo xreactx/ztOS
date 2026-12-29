@@ -1346,7 +1346,9 @@ struct zt_server {
 	char key_prefix[32];
 	bool key_prefix_cap;	/* the word was begun with shift: what is picked starts with a capital */
 	char sugg[3][48];	/* the suggestion bar's words: left, middle (the best), right */
-	char sugg_for[32];	/* the key_prefix they are for */
+	char sugg_for[80];	/* what they are for: key_prefix, prev_word, sent_start */
+	char prev_word[32];	/* the word just finished (lowercase, no apostrophes): what comes next is guessed */
+	bool sent_start;	/* a sentence is to start: the next word is guessed with a capital */
 	int ring_volume;
 	bool volume_is_media;
 	bool audio_active, audio_known;
@@ -11224,6 +11226,7 @@ static void sugg_learned_path(char *path, size_t size) {
 	snprintf(path, size, "%s/.local/share/ztmetro/osk-learned", home ? home : "/tmp");
 }
 
+static void next_load(void);
 static void sugg_load(void) {
 	if (g_sugg_loaded) return;
 	g_sugg_loaded = true;
@@ -11256,6 +11259,7 @@ static void sugg_load(void) {
 		w->learned = 0;
 	}
 	fclose(f);
+	next_load();
 	char path[512];
 	sugg_learned_path(path, sizeof(path));
 	f = fopen(path, "r");
@@ -11301,17 +11305,73 @@ static void sugg_learn(const char *word) {
 	}
 }
 
+/* what usually comes next (osk/next-en.txt): a word's key and three words */
+struct next_entry { char key[32]; char next[3][32]; };
+static struct next_entry *g_next;
+static int g_next_n;
+static void next_load(void) {
+	const char *env = getenv("ZT_NEXT_WORDS");
+	FILE *f = fopen(env ? env : "/usr/local/share/ztmetro/next-en.txt", "r");
+	if (!f) return;
+	int cap = 0;
+	char line[256];
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == '#') continue;
+		line[strcspn(line, "\n")] = 0;
+		char *tab = strchr(line, '\t');
+		if (!tab) continue;
+		*tab = 0;
+		if (g_next_n == cap) {
+			cap = cap ? cap * 2 : 4096;
+			struct next_entry *more = realloc(g_next, cap * sizeof(*g_next));
+			if (!more) break;
+			g_next = more;
+		}
+		struct next_entry *e = &g_next[g_next_n++];
+		memset(e, 0, sizeof(*e));
+		snprintf(e->key, sizeof(e->key), "%s", line);
+		char *save = NULL, *w = strtok_r(tab + 1, " ", &save);
+		for (int k = 0; w && k < 3; k++, w = strtok_r(NULL, " ", &save)) {
+			snprintf(e->next[k], sizeof(e->next[k]), "%s", w);
+		}
+	}
+	fclose(f);
+	wlr_log(WLR_INFO, "keyboard: next words for %d", g_next_n);
+}
+static const struct next_entry *next_find(const char *key) {
+	for (int i = 0; i < g_next_n; i++) {
+		if (!strcmp(g_next[i].key, key)) return &g_next[i];
+	}
+	return NULL;
+}
+
 static double sugg_score(const struct sugg_word *w) {
 	return (double)w->count + (double)w->learned * SUGG_LEARN;
 }
 
 /* the three for the word begun: best in the middle */
 static void sugg_update(struct zt_server *server) {
-	if (!strcmp(server->sugg_for, server->key_prefix) && server->sugg_for[0]) return;
-	snprintf(server->sugg_for, sizeof(server->sugg_for), "%s", server->key_prefix);
+	char for_now[80];
+	snprintf(for_now, sizeof(for_now), "%s|%s|%d", server->key_prefix, server->prev_word, server->sent_start);
+	if (!strcmp(server->sugg_for, for_now)) return;
+	snprintf(server->sugg_for, sizeof(server->sugg_for), "%s", for_now);
 	memset(server->sugg, 0, sizeof(server->sugg));
 	size_t n = strlen(server->key_prefix);
-	if (!n) return;
+	if (!n) {
+		/* nothing of a word yet: what usually comes after the last one, or
+		 * starts a sentence (predictive text), middle, left, right */
+		if (!server->prev_word[0] && !server->sent_start) return;
+		sugg_load();
+		const struct next_entry *e = next_find(server->prev_word[0] ? server->prev_word : "<s>");
+		static const int at[3] = { 1, 0, 2 };
+		for (int k = 0; e && k < 3; k++) {
+			if (!e->next[k][0]) continue;
+			char *out = server->sugg[at[k]];
+			snprintf(out, sizeof(server->sugg[0]), "%s", e->next[k]);
+			if (server->sent_start && !server->prev_word[0]) out[0] = (char)toupper((unsigned char)out[0]);
+		}
+		return;
+	}
 	sugg_load();
 	int best[3] = { -1, -1, -1 };
 	for (int i = 0; i < g_sugg_n; i++) {
@@ -11835,6 +11895,8 @@ static void osk_show(struct zt_server *server, bool visible) {
 		server->osk_emoji = false;
 		server->key_prefix[0] = 0;
 		server->key_prefix_cap = false;
+		server->prev_word[0] = 0;
+		server->sent_start = true;	/* (the next time it comes up) */
 		sugg_save();	/* (what was learned while it was up) */
 		osk_publish(server);
 	}
@@ -11865,6 +11927,8 @@ static bool is_terminal(struct zt_toplevel *toplevel) {
 
 static void text_inputs_focus(struct zt_server *server, struct wlr_surface *surface) {
 	server->key_prefix[0] = 0;
+	server->prev_word[0] = 0;
+	server->sent_start = true;	/* another box: guessed as a sentence's start */
 	struct zt_text_input *ti;
 	wl_list_for_each(ti, &server->text_inputs, link) {
 		if (ti->input->focused_surface && ti->input->focused_surface != surface) {
@@ -14956,6 +15020,8 @@ static void sugg_pick(struct zt_server *server, int k) {
 		}
 	}
 	if (osk_learning(server)) sugg_learn(word);
+	sugg_key(word, server->prev_word, sizeof(server->prev_word));	/* what comes after it is guessed next */
+	server->sent_start = false;
 	server->key_prefix[0] = 0;
 	server->key_prefix_cap = false;
 	if (server->osk_shift) server->osk_base_dirty = true;
@@ -15547,6 +15613,10 @@ static void osk_activate(struct zt_server *server, int index) {
         if (key->keycode == KEY_BACKSPACE) {
             if (n) server->key_prefix[n - 1] = 0;
             if (n <= 1) server->key_prefix_cap = false;
+            if (!n) {	/* back into what came before: where it stands is not known */
+                server->prev_word[0] = 0;
+                server->sent_start = false;
+            }
         } else if (key->label && key->label[0] >= 'a' && key->label[0] <= 'z' && !key->label[1]) {
             if (n == 0) server->key_prefix_cap = key->shift || server->osk_shift;
             if (n + 1 < sizeof(server->key_prefix)) {
@@ -15555,6 +15625,19 @@ static void osk_activate(struct zt_server *server, int index) {
         } else {
             /* the word ended: a word of the list typed out counts for more */
             if (n && osk_learning(server)) sugg_learn(server->key_prefix);
+            if (key->keycode == KEY_SPACE) {
+                if (n) {	/* (a second space keeps what was guessed) */
+                    snprintf(server->prev_word, sizeof(server->prev_word), "%s", server->key_prefix);
+                    server->sent_start = false;
+                }
+            } else if (key->keycode == KEY_ENTER ||
+                    (key->label && (!strcmp(key->label, ".") || !strcmp(key->label, "!") || !strcmp(key->label, "?")))) {
+                server->prev_word[0] = 0;	/* a new sentence */
+                server->sent_start = true;
+            } else {
+                server->prev_word[0] = 0;	/* a comma, a backspace past the word...: no guess */
+                server->sent_start = false;
+            }
             server->key_prefix[0] = 0;
             server->key_prefix_cap = false;
         }
@@ -28373,6 +28456,10 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	snprintf(server->key_prefix, sizeof(server->key_prefix), "th");
 	draw_osk(server);
 	server->key_prefix[0] = 0;
+	g_dump_name = "keyboard-next";	/* predictive text: "i " typed */
+	snprintf(server->prev_word, sizeof(server->prev_word), "i");
+	draw_osk(server);
+	server->prev_word[0] = 0;
     g_dump_name = "keyboard-trackpad";
     server->osk_trackpad = true;
     draw_osk(server);

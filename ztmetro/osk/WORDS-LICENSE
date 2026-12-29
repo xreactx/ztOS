@@ -8,3 +8,12 @@ FrequencyWords' content is licensed CC BY-SA 4.0
 it. Changes: only words of the letters a-z kept, single letters but "a" and
 "I" left out, a few slurs left out, common contractions written with their
 apostrophe ("dont" -> "don't", "im" -> "I'm"), the first 30000.
+
+osk/next-en.txt, the keyboard's next-word guesses (predictive text), is
+counted from the English sentences of Tatoeba (https://tatoeba.org,
+downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2),
+licensed CC BY 2.0 FR (https://creativecommons.org/licenses/by/2.0/fr/).
+For each word of words-en.txt, the three words of that list most often
+following it within a sentence (at least three times), and the three most
+often starting one ("<s>"); "Tom" and "Mary", the names Tatoeba's examples
+use throughout, are never guessed.
