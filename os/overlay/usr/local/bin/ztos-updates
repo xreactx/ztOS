@@ -1,0 +1,5 @@
+#!/bin/sh
+# Settings, at its phone update page: what the "Updates available"
+# notification opens (ztos-update tells the shell with notifyo, whose
+# command is one word).
+exec ztsettings update

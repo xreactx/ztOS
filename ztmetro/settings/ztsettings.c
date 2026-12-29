@@ -89,9 +89,11 @@ enum page {
 	PAGE_TOUCH,	/* touch screen: show touches, the touch map, its dead spots */
 	PAGE_WALLGET,	/* background photos from open collections: wallget.h */
 	PAGE_DROIDLOOM,	/* Droidloom Android runtime on/off, status and restart */
+	PAGE_UPDATE,	/* phone update: ztos-update's state, check and install */
 };
 
 enum action {
+	ACT_UPDATE_CHECK = 950, ACT_UPDATE_INSTALL,
 	ACT_DROIDLOOM_TOGGLE = 900, ACT_DROIDLOOM_RESTART,
 	ACT_PC_TOGGLE = 800, ACT_PC_CHANGE, ACT_PC_KEY, ACT_PC_BOX, ACT_PC_SUBMIT, ACT_PC_KIND, ACT_PC_ARCHIVE,
 	ACT_PC_KEY_DONE, ACT_PC_KEY_SAVE,
@@ -965,6 +967,142 @@ static void droidloom_tick(void) {
 	zmc_redraw();
 }
 
+/* ---- phone update ----------------------------------------------------------
+ * ztos-update (os/overlay/usr/local/sbin) does the work as root, started
+ * through systemd (polkit lets the person at the phone start its two
+ * services). Its state is one line in /run/ztos-update/status, and what can
+ * be updated is /var/lib/ztos/updates ("name old -> new", one a line). The
+ * "Updates available" notification opens this page (ztos-updates). */
+#define UPDATE_STATUS	"/run/ztos-update/status"
+#define UPDATE_LIST	"/var/lib/ztos/updates"
+#define UPDATE_ROWS	60
+static struct {
+	char status[160];
+	char rows[UPDATE_ROWS][96];
+	int n_rows, n_total;
+	time_t checked;		/* when the list was last made (0: never) */
+	bool confirm;		/* install tapped once: the button asks again */
+	uint32_t asked_ms;	/* a service was just started: "starting" until it says */
+} upd;
+
+static void update_load(void) {
+	upd.status[0] = 0;
+	FILE *f = fopen(UPDATE_STATUS, "r");
+	if (f) {
+		if (fgets(upd.status, sizeof(upd.status), f)) upd.status[strcspn(upd.status, "\n")] = 0;
+		fclose(f);
+	}
+	upd.n_rows = upd.n_total = 0;
+	upd.checked = 0;
+	struct stat st;
+	if (stat(UPDATE_LIST, &st) == 0) upd.checked = st.st_mtime;
+	f = fopen(UPDATE_LIST, "r");
+	char line[256];
+	while (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\n")] = 0;
+		if (!line[0]) continue;
+		if (upd.n_rows < UPDATE_ROWS) {
+			/* "name old -> new": the name, and the version it goes to */
+			char name[96] = "", old[64] = "", to[64] = "";
+			if (sscanf(line, "%95s %63s -> %63s", name, old, to) == 3) {
+				snprintf(upd.rows[upd.n_rows], sizeof(upd.rows[0]), "%s  %s", name, to);
+			} else {
+				snprintf(upd.rows[upd.n_rows], sizeof(upd.rows[0]), "%s", line);
+			}
+			upd.n_rows++;
+		}
+		upd.n_total++;
+	}
+	if (f) fclose(f);
+}
+
+static bool update_busy(void) {
+	return !strcmp(upd.status, "checking") || !strcmp(upd.status, "downloading") ||
+		!strncmp(upd.status, "installing", 10) ||
+		(upd.asked_ms && zmc_now_ms() - upd.asked_ms < 8000);
+}
+
+static void update_tick(void) {
+	char before[160];
+	int n = upd.n_total;
+	snprintf(before, sizeof(before), "%s", upd.status);
+	update_load();
+	if (strcmp(before, upd.status) != 0) upd.asked_ms = 0;	/* it has said */
+	if (strcmp(before, upd.status) != 0 || n != upd.n_total) zmc_redraw();
+}
+
+/* the line on the main list */
+static void update_summary(char *out, size_t size) {
+	update_load();
+	if (update_busy()) snprintf(out, size, "updating...");
+	else if (upd.n_total == 1) snprintf(out, size, "1 update ready to install");
+	else if (upd.n_total > 1) snprintf(out, size, "%d updates ready to install", upd.n_total);
+	else snprintf(out, size, "your phone is up to date");
+}
+
+static double draw_update(cairo_t *cr) {
+	double y = zmc_header(cr, "phone update");
+	char line[200];
+	const char *s = upd.status;
+	int k = 0, n = 0;
+	char name[96] = "";
+	if (upd.asked_ms && zmc_now_ms() - upd.asked_ms < 8000 && (!s[0] || !strncmp(s, "available", 9) ||
+			!strcmp(s, "uptodate") || !strncmp(s, "done", 4) || !strncmp(s, "failed", 6) || !strcmp(s, "idle"))) {
+		snprintf(line, sizeof(line), "Starting...");
+	} else if (!strcmp(s, "checking")) {
+		snprintf(line, sizeof(line), "Checking for updates...");
+	} else if (!strcmp(s, "downloading")) {
+		snprintf(line, sizeof(line), "Downloading updates...");
+	} else if (sscanf(s, "installing %d %d %95s", &k, &n, name) >= 2) {
+		snprintf(line, sizeof(line), "Installing %d of %d%s%s", k, n, name[0] ? ": " : "", name);
+	} else if (sscanf(s, "done %d", &n) == 1) {
+		snprintf(line, sizeof(line), "%d update%s installed. Restart the phone to finish.", n, n == 1 ? " was" : "s were");
+	} else if (!strncmp(s, "failed", 6)) {
+		snprintf(line, sizeof(line), "The %s did not work. What happened is in /var/log/ztos-update.log.",
+			strstr(s, "install") ? "install" : "check");
+	} else if (upd.n_total > 0) {
+		snprintf(line, sizeof(line), "%d update%s ready to install.", upd.n_total, upd.n_total == 1 ? " is" : "s are");
+	} else {
+		snprintf(line, sizeof(line), "Your phone is up to date.");
+	}
+	zmc_fg(cr);
+	y += zmc_text(cr, line, FONT_SEMILIGHT, 20, MARGIN, y, zmc.width - 2 * MARGIN) + 6;
+	if (upd.checked) {
+		struct tm tm;
+		localtime_r(&upd.checked, &tm);
+		char when[64];
+		strftime(when, sizeof(when), "Last checked %B %-d, %H:%M", &tm);
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		y += zmc_text(cr, when, FONT_REGULAR, 13, MARGIN, y, zmc.width - 2 * MARGIN) + 14;
+	} else {
+		y += 10;
+	}
+	if (!update_busy()) {
+		if (upd.n_total > 0) {
+			y = zmc_button(cr, MARGIN, y, zmc.width - 2 * MARGIN,
+				upd.confirm ? "tap again to install" : "install", ACT_UPDATE_INSTALL, 0) + 4;
+			cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+			y += zmc_text(cr, "Everything listed is installed at once. Keep the phone charged; it is "
+				"usable while it goes.", FONT_REGULAR, 13, MARGIN, y, zmc.width - 2 * MARGIN) + 14;
+		}
+		y = zmc_button(cr, MARGIN, y, zmc.width - 2 * MARGIN, "check for updates", ACT_UPDATE_CHECK, 0) + 10;
+	}
+	if (upd.n_total > 0) {
+		cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+		y += zmc_text(cr, "What will be updated", FONT_REGULAR, 13, MARGIN, y + 6, 0) + 14;
+		zmc_fg(cr);
+		for (int i = 0; i < upd.n_rows; i++) {
+			y += zmc_text(cr, upd.rows[i], FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 4;
+		}
+		if (upd.n_total > upd.n_rows) {
+			snprintf(line, sizeof(line), "and %d more", upd.n_total - upd.n_rows);
+			cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+			y += zmc_text(cr, line, FONT_REGULAR, 14, MARGIN, y, 0) + 4;
+		}
+	}
+	return y + 20;
+}
+
 static double draw_droidloom(cairo_t *cr) {
 	double y = zmc_header(cr, "droidloom");
 	y = zmc_switch(cr, y, "Android runtime", app.dl_on, ACT_DROIDLOOM_TOGGLE);
@@ -1513,6 +1651,9 @@ static double draw_main(cairo_t *cr) {
 	y = zmc_entry(cr, y, "graphics", detail, ACT_OPEN_PAGE, PAGE_GPU);
 
 	y = zmc_entry(cr, y, "date + region", "date, time zone and regional formats", ACT_OPEN_PAGE, PAGE_DATE);
+
+	update_summary(detail, sizeof(detail));
+	y = zmc_entry(cr, y, "phone update", detail, ACT_OPEN_PAGE, PAGE_UPDATE);
 
 	about_summary(detail, sizeof(detail));
 	y = zmc_entry(cr, y, "about", detail, ACT_OPEN_PAGE, PAGE_ABOUT);
@@ -3851,6 +3992,7 @@ static double render_page_content(cairo_t *cr, int p) {
 	case PAGE_INSTALLED_APPS: return draw_installed_apps(cr);
 	case PAGE_APP_DETAIL: return draw_app_detail(cr);
 	case PAGE_DROIDLOOM: return draw_droidloom(cr);
+	case PAGE_UPDATE: return draw_update(cr);
 	case PAGE_THEME: return draw_theme(cr);
 	case PAGE_ACCENTS: return draw_accents(cr);
 	case PAGE_WALLS: return draw_wallpapers(cr);
@@ -4373,6 +4515,21 @@ static void activate(int action, int arg) {
 		zmc_redraw();
 		break;
 	}
+	case ACT_UPDATE_CHECK:
+	case ACT_UPDATE_INSTALL:
+		if (update_busy()) break;
+		if (action == ACT_UPDATE_INSTALL && !upd.confirm) {
+			upd.confirm = true;	/* a whole-system upgrade: asked twice */
+			zmc_redraw();
+			break;
+		}
+		upd.confirm = false;
+		upd.asked_ms = zmc_now_ms();
+		if (system(action == ACT_UPDATE_CHECK ?
+				"systemctl start --no-block ztos-update-check.service >/dev/null 2>&1 &" :
+				"systemctl start --no-block ztos-update-apply.service >/dev/null 2>&1 &") != 0) {}
+		zmc_redraw();
+		break;
 	case ACT_DROIDLOOM_RESTART:
 		if (app.dl_on && !app.dl_busy) {
 			app.dl_busy = true;
@@ -4841,6 +4998,11 @@ static void arrived(int page) {
 		droidloom_load();
 		zmc_every(1500, droidloom_tick);
 	}
+	if (page == PAGE_UPDATE) {
+		update_load();
+		upd.confirm = false;
+		zmc_every(2000, update_tick);	/* how a check or an install goes, live */
+	}
 	if (page == PAGE_MOBILE) {
 		cell_load();
 		zmc_every(3000, cell_tick);	/* "connecting" becomes "connected" by itself */
@@ -4897,7 +5059,7 @@ static const struct { const char *label; enum page page; } nav_places[] = {
 	{ "display", PAGE_DISPLAY }, { "Wi-Fi", PAGE_WIFI }, { "Bluetooth", PAGE_BLUETOOTH },
 	{ "cellular + SIM", PAGE_MOBILE }, { "ringtones + sounds", PAGE_AUDIO },
 	{ "notifications + actions", PAGE_QUICK }, { "power management", PAGE_POWER },
-	{ "date + region", PAGE_DATE }, { "about", PAGE_ABOUT },
+	{ "date + region", PAGE_DATE }, { "phone update", PAGE_UPDATE }, { "about", PAGE_ABOUT },
 };
 #define N_NAV_PLACES (int)(sizeof(nav_places) / sizeof(nav_places[0]))
 
@@ -4935,7 +5097,7 @@ static const struct { const char *name; enum page page; } pages[] = {
 	{ "gpu", PAGE_GPU }, { "keyboard", PAGE_KEYBOARD }, { "about", PAGE_ABOUT },
 	{ "perf", PAGE_PERF }, { "power", PAGE_POWER }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET },
 	{ "passcode", PAGE_PASSCODE }, { "passcode-entry", PAGE_PASSCODE_ENTRY }, { "passcode-key", PAGE_PASSCODE_KEY }, { "touch", PAGE_TOUCH },
-	{ "droidloom", PAGE_DROIDLOOM },
+	{ "droidloom", PAGE_DROIDLOOM }, { "update", PAGE_UPDATE },
 };
 
 static int page_named(const char *name) {
@@ -4955,6 +5117,7 @@ static int render_to_file(const char *name, const char *path) {
 			if (pages[i].page == PAGE_BOOST) ib_render_prepare();
 			if (pages[i].page == PAGE_POWER) sleep_load();
 			if (pages[i].page == PAGE_DROIDLOOM) droidloom_load();
+			if (pages[i].page == PAGE_UPDATE) update_load();
 			if (pages[i].page == PAGE_WALLGET) wg_render_prepare();
 			if (pages[i].page >= PAGE_PASSCODE && pages[i].page <= PAGE_PASSCODE_KEY) pc_render_prepare(pages[i].page);
 			/* 664 points: the app area on the phone; ZT_RENDER_HEIGHT for a whole long page */
@@ -4986,6 +5149,7 @@ int main(int argc, char **argv) {
 		if (page == PAGE_WIFI) wifi_load();
 		if (page == PAGE_INSTALLED_APPS) installed_load();
 		if (page == PAGE_DROIDLOOM) droidloom_load();
+		if (page == PAGE_UPDATE) { update_load(); zmc_every(2000, update_tick); }
 		if (page == PAGE_WALLGET) wg_start();
 		return zmc_run(&settings, page);
 	}

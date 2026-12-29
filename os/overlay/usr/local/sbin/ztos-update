@@ -17,10 +17,11 @@ LOG=/var/log/ztos-update.log
 mkdir -p "$STATE" /var/lib/ztos
 status() { printf '%s\n' "$*" > "$STATE/status.new" && mv "$STATE/status.new" "$STATE/status"; }
 
-# a word to everyone's shell (a notification), if they are logged in
+# a word to everyone's shell (a notification), if they are logged in; tapped,
+# it opens Settings' phone update page (ztos-updates)
 tell() {
 	for ctl in /run/user/*/ztmetro.ctl; do
-		[ -p "$ctl" ] && timeout 2 sh -c 'printf "%s\n" "$2" > "$1"' _ "$ctl" "notify Updates|$1|$2"
+		[ -p "$ctl" ] && timeout 2 sh -c 'printf "%s\n" "$2" > "$1"' _ "$ctl" "notifyo ztos-updates|Updates|$1|$2"
 	done
 }
 
@@ -40,7 +41,7 @@ check)
 	n=$(grep -c . "$LIST")
 	if [ "$n" -gt 0 ]; then
 		status "available $n"
-		[ "${2:-}" = "--quiet" ] || tell "Updates available" "$n updates for ztOS. Open Updates to install them."
+		[ "${2:-}" = "--quiet" ] || tell "Updates available" "$n updates for ztOS. Tap to see them."
 	else
 		status uptodate
 	fi
