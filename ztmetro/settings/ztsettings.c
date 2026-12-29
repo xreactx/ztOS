@@ -124,6 +124,7 @@ enum action {
 	ACT_WIFI_RADIO,
 	ACT_WIFI_SUSPEND,
 	ACT_DOUBLE_TAP,
+	ACT_TILE_CLEAR,		/* the Windows 10 style's tile transparency (a slider) */
 	ACT_WIFI_CONNECT,
 	ACT_WIFI_RESCAN,
 	ACT_WIFI_PASSWORD,	/* the box */
@@ -253,6 +254,7 @@ static struct {
 	bool wifi_on, wifi_loading;
 	bool wifi_suspend;
 	bool double_tap;	/* double tap wakes the screen and turns it off */
+	int tile_alpha;		/* W10: how solid Start's tiles are over its photo, percent */
 	struct network networks[MAX_NETWORKS];
 	int n_networks;
 	char wifi_status[96];
@@ -304,6 +306,7 @@ static struct {
 	.lock_wall = "/usr/local/share/backgrounds/ztos/Lumia Cyan lock screens/Wallpaper_01.jpg",
 	.haptic_strength = 80,
 	.double_tap = true,
+	.tile_alpha = 78,
 	.haptic_group = { 100, 100, 100, 100, 100, 100 },
 	.quick = { 0, 1, 2, 3, 4, 5, 7, 8 },
 	.accent = 5,
@@ -758,6 +761,9 @@ static void config_load(void) {
 			app.wifi_suspend = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
 		} else if (strcmp(key, "double_tap") == 0) {
 			app.double_tap = strcmp(val, "off") != 0;
+		} else if (strcmp(key, "tile_alpha") == 0) {
+			app.tile_alpha = atoi(val);
+			if (app.tile_alpha < 20 || app.tile_alpha > 100) app.tile_alpha = 78;
 		}
 	}
 	if (f) fclose(f);
@@ -1047,7 +1053,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 26 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 27 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1090,6 +1096,8 @@ static void config_save(void) {
 	snprintf(keys[24 + N_HAPTIC_GROUPS].value, 32, "%d", app.frost ? 1 : 0);
 	keys[25 + N_HAPTIC_GROUPS].key = "double_tap";
 	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", app.double_tap ? "on" : "off");
+	keys[26 + N_HAPTIC_GROUPS].key = "tile_alpha";
+	snprintf(keys[26 + N_HAPTIC_GROUPS].value, 32, "%d", app.tile_alpha);
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
 	snprintf(keys[1].value, 32, "%d", app.columns);
 	snprintf(keys[2].value, 32, "%s", app.haptics ? "on" : "off");
@@ -2399,6 +2407,12 @@ static double draw_theme(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "DotMatrix restarts the shell and closes open apps", FONT_REGULAR, 12, MARGIN, y + 42, zmc.width - 2 * MARGIN);
 	y += 20;
+	if (app.style == 2) {
+		/* how much of Start's photo shows through its tiles (0: solid) */
+		y += 62;
+		zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, 100 - app.tile_alpha, "Tile transparency", ACT_TILE_CLEAR);
+		y += 4;
+	}
 	return draw_wall_row(cr, y + 60);	/* under the style row (36 high, 24 below) */
 }
 
@@ -4605,6 +4619,10 @@ static void slide(int action, int value, bool done) {
 		return;
 	}
 	switch (action) {
+	case ACT_TILE_CLEAR:
+		app.tile_alpha = 100 - (value > 80 ? 80 : value);	/* (never quite clear: the names must read) */
+		if (done) config_save();	/* the shell lays Start out again on it */
+		break;
 	case ACT_BRIGHTNESS_STEP:
 		app.brightness = value < 2 ? 2 : value;
 		if (app.autobrightness) {

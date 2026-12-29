@@ -841,6 +841,7 @@ struct zt_server {
 	int style_config;		/* the config file's: another one restarts the session */
 	int theme;			/* THEME_*: Metro light/dark; re-read live on SIGHUP (DotMatrix ignores it) */
 	bool frost_off;		/* config `frost = 0`: the bars plain, nothing blurred; re-read live on SIGHUP */
+	float tile_alpha;	/* config `tile_alpha` (percent): W10's tiles over Start's photo */
 	struct dm_launcher *dm;
 	struct dm_renderer dm_gl;
 	bool dm_gl_ok;
@@ -1133,6 +1134,9 @@ struct zt_server {
 	int bar_held_w[2], bar_held_h[2];
 	bool status_clear, nav_clear;	/* their layers were drawn without a background */
 	struct zt_layer shade_tile_layer[8];	/* the quick actions, one texture each */
+	struct zt_layer shade_bright_layer;	/* W10: the brightness slider under them */
+	uint64_t shade_bright_sig;
+	bool shade_collapsed;	/* W10: the quick actions down to their first row (config shade_collapsed) */
 	uint64_t shade_tile_sig[8];	/* what each was drawn from (shade_tile_sig) */
 	struct zt_layer shade_vhandle;		/* turned: the sheet's bar, down its moving side */
 	float shade_tilt_x[8], shade_tilt_y[8], shade_press[8];
@@ -5046,6 +5050,7 @@ static void load_config(struct zt_server *server) {
 	memcpy(server->quick, QUICK_DEFAULT, sizeof(server->quick));
 	server->style_config = STYLE_METRO;
 	server->frost_off = false;	/* `frost = 0`: plain bars, no blur work */
+	server->tile_alpha = W10_TILE_ALPHA;
 	g_style = &server->style;
 	g_palette = &server->dm_palette;
 	server->quad_reveal = 1.0f;
@@ -5084,6 +5089,9 @@ static void load_config(struct zt_server *server) {
 			server->nav_center_icon = n < 0 ? 0 : n > 4 ? 4 : n;
 		} else if (strcmp(key, "accent") == 0) {
 			server->accent = parse_color(server, value);
+		} else if (strcmp(key, "tile_alpha") == 0) {
+			int a = atoi(value);
+			server->tile_alpha = a >= 20 && a <= 100 ? a / 100.0f : W10_TILE_ALPHA;
 		} else if (strcmp(key, "frost") == 0) {
 			/* the frosted diffusion of the bars, system-wide; live on SIGHUP */
 			server->frost_off = strcmp(value, "0") == 0 || strcmp(value, "off") == 0;
@@ -5161,6 +5169,8 @@ static void load_config(struct zt_server *server) {
 			server->units_cfg = server->units;
 		} else if (strcmp(key, "brightness") == 0) {
 			server->shade_brightness = atoi(value);
+		} else if (strcmp(key, "shade_collapsed") == 0) {
+			server->shade_collapsed = atoi(value) != 0;
 		} else if (strcmp(key, "saver") == 0) {
 			server->saver = g_saver = atoi(value) != 0;
 		} else if (strcmp(key, "saver-auto") == 0) {
@@ -6172,7 +6182,7 @@ static void draw_tile(struct zt_server *server, int i) {
 	if (w10_on(server) && server->wall_h > 0) {
 		/* W10: the tile's colour, the photo behind showing through it */
 		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
-			(t->color & 0xff) / 255.0, W10_TILE_ALPHA);
+			(t->color & 0xff) / 255.0, server->tile_alpha);
 	} else if (server->wall_h > 0) {
 		/* a window onto Start's photo (wall_under), darkened a little */
 		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
@@ -6307,7 +6317,7 @@ static void draw_tile_back(struct zt_server *server, int i) {
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
 	if (w10_on(server) && server->wall_h > 0) {
 		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
-			(t->color & 0xff) / 255.0, W10_TILE_ALPHA);
+			(t->color & 0xff) / 255.0, server->tile_alpha);
 	} else if (server->wall_h > 0) {
 		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
 	} else {
@@ -9193,6 +9203,14 @@ static void draw_lock_clock(struct zt_server *server) {
 	char line[64];
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	strftime(line, sizeof(line), "%H:%M", &tm);
+	if (w10_on(server)) {
+		/* Windows 10's: the time lower, the date in one line under it */
+		draw_text(cr, line, FONT_LIGHT, 92, 16, H - 232, 0, 0, false);
+		strftime(line, sizeof(line), "%A, %B %-d", &tm);
+		draw_text(cr, line, FONT_SEMILIGHT, 24, 21, H - 116, view_w(server) - 40, 0, false);
+		zt_buffer_show(server, &server->lock_clock_layer, buffer, cr, view_w(server), LOCK_CLOCK_H);
+		return;
+	}
 	draw_text(cr, line, FONT_LIGHT, 92, 16, H - 268, 0, 0, false);
 	strftime(line, sizeof(line), "%A", &tm);
 	draw_text(cr, line, FONT_SEMILIGHT, 30, 20, H - 156, 0, 0, false);
@@ -9427,11 +9445,15 @@ static void draw_lock(struct zt_server *server) {
 	/* the status row is a layer of its own over the photo: a signal bar
 	 * stepping or an icon coming in redraws that strip, not the whole
 	 * screen (a full lock redraw every 320 ms stuttered the boot drop) */
+	if (g_dump_dir) g_dump_name = "lock-status";
 	draw_lock_status(server);
 	/* the clock block and the notification row are layers of their own, so
 	 * that a notification arriving moves them without redrawing the photo */
+	if (g_dump_dir) g_dump_name = "lock-clock";
 	draw_lock_clock(server);
+	if (g_dump_dir) g_dump_name = "lock-notes";
 	draw_lock_notes(server);
+	if (g_dump_dir) g_dump_name = "lock-other";
 	draw_lock_weather(server);	/* (first: what is playing keeps left of it) */
 	draw_lock_media(server);
 	lock_lift_sync(server, false);
@@ -9635,6 +9657,7 @@ static int clock_tick(void *data) {
 #define NOTE_FIRST_Y	16	/* where the list's first line sits in its window */
 #define NOTE_REPLY_H	30	/* a text's REPLY under it */
 
+static void shade_bright_bake(struct zt_server *server);
 static void shade_tile_rect(struct zt_server *server, int index, double *x, double *y,
 		double *w, double *h) {
 	*w = (server->width - 2 * SHADE_SIDE - 3 * SHADE_GAP) / 4.0;
@@ -9651,10 +9674,34 @@ static void shade_tile_rect(struct zt_server *server, int index, double *x, doub
 static bool shade_media_shown(struct zt_server *server) {
 	return server->media && server->desk_shade_entry < 0;
 }
-static double shade_media_y(struct zt_server *server) {
+/* Windows 10's Action Center: the quick actions shown (its first row alone,
+ * collapsed), then Expand or Collapse and the brightness slider under them */
+#define W10_EXPAND_H	28
+#define W10_BRIGHT_H	44
+static int shade_n_tiles(struct zt_server *server) {
+	return w10_on(server) && server->shade_collapsed ? 4 : 8;
+}
+static double shade_tiles_end(struct zt_server *server) {
 	double x, y, w, h;
-	shade_tile_rect(server, 4, &x, &y, &w, &h);
-	return y + h + 6;
+	shade_tile_rect(server, shade_n_tiles(server) - 1, &x, &y, &w, &h);
+	return y + h;
+}
+static double shade_expand_y(struct zt_server *server) {
+	return shade_tiles_end(server) + 4;
+}
+static double shade_bright_y(struct zt_server *server) {
+	return shade_expand_y(server) + W10_EXPAND_H;
+}
+static double shade_media_y(struct zt_server *server) {
+	if (w10_on(server)) {
+		return shade_bright_y(server) + W10_BRIGHT_H + 4;
+	}
+	return shade_tiles_end(server) + 6;
+}
+/* the slider's track, across the panel after the sun */
+static void shade_bright_track(struct zt_server *server, double *x0, double *x1) {
+	*x0 = SHADE_SIDE + 40;
+	*x1 = server->width - SHADE_SIDE - 12;
 }
 
 static double shade_links_y(struct zt_server *server) {
@@ -9663,13 +9710,23 @@ static double shade_links_y(struct zt_server *server) {
 
 /* What is at (x, y) of the panel: 0..7 a quick action, 8 CLEAR ALL,
  * 9 ALL SETTINGS, 10 the bar along the bottom, 11..13 what is playing's back,
- * play or pause, and on, 20.. a notification, 40.. a text's REPLY, -1 nothing. */
+ * play or pause, and on, 14 W10's Expand / Collapse, 15 its brightness
+ * slider, 20.. a notification, 40.. a text's REPLY, -1 nothing. */
 static int shade_hit(struct zt_server *server, double x, double y) {
-	for (int i = 0; i < 8 && server->desk_shade_entry < 0; i++) {	/* desk: no actions under an entry's data */
+	for (int i = 0; i < shade_n_tiles(server) && server->desk_shade_entry < 0; i++) {	/* desk: no actions under an entry's data */
 		double tx, ty, tw, th;
 		shade_tile_rect(server, i, &tx, &ty, &tw, &th);
 		if (x >= tx && x < tx + tw && y >= ty && y < ty + th) {
 			return i;
+		}
+	}
+	if (w10_on(server) && server->desk_shade_entry < 0) {
+		double ey = shade_expand_y(server), by = shade_bright_y(server);
+		if (y >= ey && y < by && x < 140) {
+			return 14;	/* Expand / Collapse */
+		}
+		if (y >= by && y < by + W10_BRIGHT_H) {
+			return 15;	/* the brightness slider */
 		}
 	}
 	if (shade_media_shown(server)) {
@@ -9999,9 +10056,77 @@ static uint64_t shade_tile_sig(struct zt_server *server, int i, double w, double
 	return s | 1;
 }
 
+/* W10's brightness slider: a sun, then the track, the accent as far as the
+ * brightness, and the thumb there (a texture of its own: dragged, only it) */
+static void shade_bright_paint(struct zt_server *server, cairo_t *cr) {
+	double x0, x1;
+	shade_bright_track(server, &x0, &x1);
+	double cy = W10_BRIGHT_H / 2.0;
+	cairo_new_path(cr);	/* (no line in from where the text before it ended) */
+	set_rgb(cr, shell_fg_color(server));
+	draw_icon(cr, "brightness", SHADE_SIDE + 14, cy, 18);
+	cairo_new_path(cr);
+	double f = server->shade_brightness / 100.0;
+	f = f < 0 ? 0 : f > 1 ? 1 : f;
+	double tx = x0 + (x1 - x0) * f;
+	if (shell_light(server)) cairo_set_source_rgb(cr, 0.70, 0.70, 0.70);
+	else cairo_set_source_rgb(cr, 0.40, 0.40, 0.40);
+	cairo_rectangle(cr, x0, cy - 1.5, x1 - x0, 3);
+	cairo_fill(cr);
+	set_rgb(cr, server->accent);
+	cairo_rectangle(cr, x0, cy - 1.5, tx - x0, 3);
+	cairo_fill(cr);
+	set_rgb(cr, shell_fg_color(server));
+	double r = 4, bx = tx - 4, by = cy - 11, bw = 8, bh = 22;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, bx + bw - r, by + r, r, -M_PI / 2, 0);
+	cairo_arc(cr, bx + bw - r, by + bh - r, r, 0, M_PI / 2);
+	cairo_arc(cr, bx + r, by + bh - r, r, M_PI / 2, M_PI);
+	cairo_arc(cr, bx + r, by + r, r, M_PI, 3 * M_PI / 2);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+}
+static void shade_bright_bake(struct zt_server *server) {
+	if (!w10_on(server) || g_dump_dir) {
+		return;
+	}
+	uint64_t sig = (uint64_t)server->shade_brightness * 31 + (uint64_t)server->accent;
+	sig = sig * 31 + (uint64_t)shell_light(server) * 7 + (uint64_t)server->width;
+	if (server->shade_bright_layer.tex && server->shade_bright_sig == sig) {
+		return;
+	}
+	server->shade_bright_sig = sig;
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, server->width, W10_BRIGHT_H, &cr);
+	set_rgb(cr, shell_bg_color(server));
+	cairo_paint(cr);
+	shade_bright_paint(server, cr);
+	zt_buffer_show(server, &server->shade_bright_layer, buffer, cr, server->width, W10_BRIGHT_H);
+}
+/* the slider under a finger at x: the light follows (as Settings' slider) */
+static void shade_bright_drag(struct zt_server *server, double x) {
+	double x0, x1;
+	shade_bright_track(server, &x0, &x1);
+	double f = (x - x0) / (x1 - x0);
+	f = f < 0 ? 0 : f > 1 ? 1 : f;
+	int pct = (int)lround(f * 100);
+	if (pct < 2) pct = 2;
+	if (pct == server->shade_brightness) {
+		return;
+	}
+	server->shade_brightness = pct;
+	if (bl.mode == BL_TABLE) {
+		ramp_goal(pct, 0.0, false);
+	} else {
+		backlight_set(pct);
+	}
+	shade_bright_bake(server);
+	damage(server);
+}
+
 static void draw_shade_tiles(struct zt_server *server) {
 	if (server->desk_shade_entry >= 0) { desk_shade_info_bake(server); return; }	/* desk: an entry's data instead */
-	for (int i = 0; i < 8 && !g_dump_dir; i++) {
+	for (int i = 0; i < shade_n_tiles(server) && !g_dump_dir; i++) {
 		double x, y, w, h;
 		shade_tile_rect(server, i, &x, &y, &w, &h);
 		/* only those changed: all eight painted and uploaded were 7-9 ms
@@ -10016,6 +10141,7 @@ static void draw_shade_tiles(struct zt_server *server) {
 		shade_tile_draw(server, tile_cr, i, w, h);
 		zt_buffer_show(server, &server->shade_tile_layer[i], tile, tile_cr, w, h);
 	}
+	shade_bright_bake(server);
 }
 
 /* What the shade's panel (one 1440x2800 texture: 23-72 ms to paint and
@@ -10028,6 +10154,7 @@ static uint64_t shade_panel_sig_gen(struct zt_server *server, uint64_t gen) {
 	s = s * 31 + (uint64_t)server->orient;
 	s = s * 31 + (uint64_t)server->width * 7 + (uint64_t)server->height;
 	s = s * 31 + (uint64_t)(server->desk_shade_entry + 1) + server->desk_info_sig;	/* desk */
+	s = s * 31 + (uint64_t)w10_on(server) * 2 + (uint64_t)server->shade_collapsed;	/* W10's Expand */
 	s = s * 31 + (uint64_t)server->media * 2 + (uint64_t)server->media_playing;	/* what is playing */
 	for (const char *c = server->media_title; *c; c++) s = s * 31 + (unsigned char)*c;
 	for (const char *c = server->media_artist; *c; c++) s = s * 31 + (unsigned char)*c;
@@ -10136,13 +10263,24 @@ static void draw_shade(struct zt_server *server) {
 	cairo_paint(cr);
 	status_row(server, cr, true, false, true, -1);
 	/* rendering to a file has no quads to put them on: draw them in place */
-	for (int i = 0; i < 8 && g_dump_dir; i++) {
+	for (int i = 0; i < shade_n_tiles(server) && g_dump_dir; i++) {
 		double x, y, w, h;
 		shade_tile_rect(server, i, &x, &y, &w, &h);
 		cairo_save(cr);
 		cairo_translate(cr, x, y);
 		shade_tile_draw(server, cr, i, w, h);
 		cairo_restore(cr);
+	}
+	if (w10_on(server) && server->desk_shade_entry < 0) {
+		set_rgb(cr, shell_fg_color(server));
+		draw_text(cr, server->shade_collapsed ? "Expand" : "Collapse", FONT_REGULAR, 12.5,
+			14, shade_expand_y(server) + 6, 0, 0, false);
+		if (g_dump_dir) {
+			cairo_save(cr);
+			cairo_translate(cr, 0, shade_bright_y(server));
+			shade_bright_paint(server, cr);
+			cairo_restore(cr);
+		}
 	}
 
 	if (shade_media_shown(server)) {
@@ -14418,6 +14556,16 @@ static void shade_activate(struct zt_server *server, int index) {
 	case 9: /* ALL SETTINGS */
 		shade_set_open(server, false);
 		launch_cmd(server, "ztsettings");
+		break;
+	case 14: /* W10: Expand / Collapse */
+		hap(server, HAP_TAP, HG_SYSTEM);
+		server->shade_collapsed = !server->shade_collapsed;
+		config_keep("shade_collapsed", server->shade_collapsed);
+		server->notes_dirty = true;	/* (the list moves up or down) */
+		draw_shade(server);
+		damage(server);
+		break;
+	case 15: /* its slider: dragged (touch_update) */
 		break;
 	case 10: /* the bar along the bottom */
 		shade_set_open(server, false);
@@ -19017,6 +19165,10 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		if (p->index >= 0 && p->index < 8) {
 			shade_tile_press(server, p->index, panel_x, panel_y);
 		}
+		if (p->index == 15 && server->shade_open && server->orient == 0) {
+			backlight_manual();	/* a hand on it: the light sensor steps back */
+			shade_bright_drag(server, panel_x);
+		}
 		p->scroll0 = server->shade_h;
 		/* a drag that starts over the notifications scrolls them (see
 		 * touch_update); one that starts anywhere else, or on the bar,
@@ -19522,6 +19674,10 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 		break;
 	case ROLE_SHADE: {	/* (pulled on the glass; its list scrolls down the glass upright, down the view turned) */
 		double list_at = server->orient != 0 ? y : py;
+		if (p->index == 15 && server->shade_open && server->orient == 0) {
+			shade_bright_drag(server, x);	/* W10's slider: only it moves */
+			break;
+		}
 		if (p->on_list) {
 			/* how fast the finger is going, evened out, for when it lets go */
 			float dt = (float)(int32_t)(time - p->t_last);
@@ -19971,6 +20127,11 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		}
 		if (p->index >= 0 && p->index < 8) {
 			shade_tile_release(server, p->index);
+		}
+		if (p->index == 15 && server->shade_open && server->orient == 0) {
+			config_keep("brightness", server->shade_brightness);	/* the slider let go: remembered */
+			server->shade_pressed = -1;
+			break;
 		}
 		if (p->axis == 1) {
 			/* the list let go: it carries on at the speed it had, unless
@@ -21599,6 +21760,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 			backlight_set(server->shade_brightness);
 		}
 		if (bl.mode != BL_TABLE || server->shade_open || server->shade_h > 0) {
+			if (server->shade_open || server->shade_h > 0) shade_bright_bake(server);	/* W10's slider */
 			damage(server);
 		}
 	} else if (sscanf(line, "brightness-auto %d", &id) == 1) {
@@ -21610,6 +21772,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 			backlight_set(server->shade_brightness);
 		}
 		if (bl.mode != BL_TABLE || server->shade_open || server->shade_h > 0) {
+			if (server->shade_open || server->shade_h > 0) shade_bright_bake(server);	/* W10's slider */
 			damage(server);
 		}
 	} else if (sscanf(line, "brightness %d", &id) == 1) {
@@ -21619,6 +21782,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 		/* the panel does the dimming itself: only the shade's slider, if
 		 * it is showing, has anything to draw */
 		if (bl.mode != BL_TABLE || server->shade_open || server->shade_h > 0) {
+			if (server->shade_open || server->shade_h > 0) shade_bright_bake(server);	/* W10's slider */
 			damage(server);
 		}
 	} else if (sscanf(line, "tone %d", &id) == 1) {
@@ -24620,7 +24784,10 @@ static void shade_sheet_draw(struct zt_server *server, bool shade_folded) {
 			}
 			scissor_view_box(server, c0, c1, 0.0f, h, NULL);
 		}
-		for (int i = 0; i < 8 && !desk_shade_info_draw(server); i++) {	/* desk: or the entry's data */
+		if (w10_on(server) && server->shade_bright_layer.tex && server->desk_shade_entry < 0) {
+			layer_draw(server, &server->shade_bright_layer, x0, (float)shade_bright_y(server), 1.0f);
+		}
+		for (int i = 0; i < shade_n_tiles(server) && !desk_shade_info_draw(server); i++) {	/* desk: or the entry's data */
 			struct zt_layer *layer = &server->shade_tile_layer[i];
 			double x, y, tw, th;
 			shade_tile_rect(server, i, &x, &y, &tw, &th);
@@ -26807,7 +26974,10 @@ static void render_frame(struct zt_server *server) {
 			}
 			glScissor(0, 0, px_w, px_cover);
 		}
-		for (int i = 0; i < 8 && !desk_shade_info_draw(server); i++) {	/* desk: or the entry's data */
+		if (w10_on(server) && server->shade_bright_layer.tex && server->desk_shade_entry < 0) {
+			layer_draw(server, &server->shade_bright_layer, 0, (float)shade_bright_y(server), 1.0f);
+		}
+		for (int i = 0; i < shade_n_tiles(server) && !desk_shade_info_draw(server); i++) {	/* desk: or the entry's data */
 			struct zt_layer *layer = &server->shade_tile_layer[i];
 			double x, y, w, h;
 			shade_tile_rect(server, i, &x, &y, &w, &h);
@@ -27717,6 +27887,9 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	g_dump_dir = dir;
 	server->width = 360;
 	server->height = 740;
+	if (server->scale <= 0.0f) {
+		server->scale = 1.0f;	/* (`scale = auto` comes from a panel there is none of here: empty pictures) */
+	}
 	server->screen_on = true;
 	load_logo(server);
 	load_tiles(server);
