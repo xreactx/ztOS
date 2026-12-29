@@ -379,6 +379,7 @@ struct tile {
 	int live_count;
 	/* and the rest of what a signal can carry (see "tile signals" below) */
 	char live_value[32], live_badge[16], live_image[256];
+	char live_weather[16];	/* weather=KIND: the front's picture of the weather (weather_glyph) */
 	int live_progress;	/* 0..100, -1: none */
 	bool sig_builtin;	/* the shell itself feeds this one (power), not a file or `signal` */
 	bool front_stale, back_stale;	/* changed while it was off the screen */
@@ -6185,6 +6186,149 @@ static void wd_badge_glyph(cairo_t *cr, int kind, double x, double y, double s) 
 	cairo_restore(cr);
 }
 
+/* ---- the weather, drawn ------------------------------------------------------
+ * Simple white shapes for a weather tile's front (weather=KIND), in a box s
+ * across about (cx, cy). Overlaps are cut apart by a thin clear edge, so a
+ * cloud in front of the sun reads as in front. */
+static void wx_cloud_path(cairo_t *cr, double cx, double cy, double w) {
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx - 0.22 * w, cy + 0.02 * w, 0.20 * w, 0, 2 * M_PI);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx + 0.04 * w, cy - 0.10 * w, 0.27 * w, 0, 2 * M_PI);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, cx + 0.28 * w, cy + 0.04 * w, 0.18 * w, 0, 2 * M_PI);
+	cairo_new_sub_path(cr);
+	cairo_rectangle(cr, cx - 0.22 * w, cy - 0.02 * w, 0.50 * w, 0.24 * w);
+}
+
+static void wx_sun(cairo_t *cr, double cx, double cy, double s) {
+	cairo_new_path(cr);
+	cairo_arc(cr, cx, cy, 0.19 * s, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_set_line_width(cr, 0.07 * s);
+	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	for (int i = 0; i < 8; i++) {
+		double a = i * M_PI / 4;
+		cairo_move_to(cr, cx + cos(a) * 0.29 * s, cy + sin(a) * 0.29 * s);
+		cairo_line_to(cr, cx + cos(a) * 0.43 * s, cy + sin(a) * 0.43 * s);
+	}
+	cairo_stroke(cr);
+}
+
+static void wx_moon(cairo_t *cr, double cx, double cy, double s) {
+	cairo_new_path(cr);
+	cairo_arc(cr, cx, cy, 0.34 * s, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_save(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+	cairo_arc(cr, cx + 0.19 * s, cy - 0.15 * s, 0.30 * s, 0, 2 * M_PI);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+/* a cloud over what is drawn already, with a clear edge round it */
+static void wx_cloud_over(cairo_t *cr, double cx, double cy, double w) {
+	cairo_save(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+	cairo_new_path(cr);
+	wx_cloud_path(cr, cx, cy, w);
+	cairo_set_line_width(cr, 0.10 * w);
+	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	cairo_stroke_preserve(cr);
+	cairo_restore(cr);
+	cairo_fill(cr);
+}
+
+static void weather_glyph(cairo_t *cr, const char *kind, double cx, double cy, double s) {
+	cairo_save(cr);
+	cairo_push_group(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	bool sky = !strcmp(kind, "sun") || !strcmp(kind, "moon") || !strncmp(kind, "partly", 6) ||
+		!strcmp(kind, "cloud") || !strcmp(kind, "fog");
+	if (!strcmp(kind, "sun")) {
+		wx_sun(cr, cx, cy, s);
+	} else if (!strcmp(kind, "moon")) {
+		wx_moon(cr, cx, cy, s);
+	} else if (!strncmp(kind, "partly", 6)) {
+		if (!strcmp(kind, "partly-moon")) wx_moon(cr, cx - 0.14 * s, cy - 0.15 * s, 0.72 * s);
+		else wx_sun(cr, cx - 0.15 * s, cy - 0.16 * s, 0.78 * s);
+		wx_cloud_over(cr, cx + 0.08 * s, cy + 0.12 * s, 0.78 * s);
+	} else if (!strcmp(kind, "cloud")) {
+		cairo_new_path(cr);
+		wx_cloud_path(cr, cx, cy + 0.02 * s, 0.95 * s);
+		cairo_fill(cr);
+	} else if (!strcmp(kind, "fog")) {
+		cairo_set_line_width(cr, 0.08 * s);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		static const double fog[4][3] = { { -0.36, 0.30, -0.27 }, { -0.42, 0.42, -0.09 },
+			{ -0.30, 0.38, 0.09 }, { -0.40, 0.20, 0.27 } };
+		for (int i = 0; i < 4; i++) {
+			cairo_move_to(cr, cx + fog[i][0] * s, cy + fog[i][2] * s);
+			cairo_line_to(cr, cx + fog[i][1] * s, cy + fog[i][2] * s);
+		}
+		cairo_stroke(cr);
+	}
+	if (!sky) {
+		/* something falling from a cloud: rain, drizzle, snow, a storm */
+		double ccy = cy - 0.14 * s;
+		cairo_new_path(cr);
+		wx_cloud_path(cr, cx, ccy, 0.92 * s);
+		cairo_fill(cr);
+		double top = ccy + 0.30 * s;
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		if (!strcmp(kind, "rain")) {
+			cairo_set_line_width(cr, 0.065 * s);
+			for (int i = -1; i <= 1; i++) {
+				double x = cx + i * 0.22 * s + 0.04 * s;
+				cairo_move_to(cr, x, top);
+				cairo_line_to(cr, x - 0.07 * s, top + 0.20 * s);
+			}
+			cairo_stroke(cr);
+		} else if (!strcmp(kind, "drizzle")) {
+			for (int i = -1; i <= 1; i++) {
+				for (int r = 0; r < 2; r++) {
+					double x = cx + i * 0.22 * s + (r ? -0.04 : 0.04) * s, y = top + 0.03 * s + r * 0.13 * s;
+					cairo_new_sub_path(cr);
+					cairo_arc(cr, x, y, 0.035 * s, 0, 2 * M_PI);
+				}
+			}
+			cairo_fill(cr);
+		} else if (!strcmp(kind, "snow")) {
+			cairo_set_line_width(cr, 0.04 * s);
+			for (int i = -1; i <= 1; i++) {
+				double x = cx + i * 0.22 * s, y = top + 0.10 * s + (i == 0 ? 0.04 * s : 0);
+				for (int a = 0; a < 3; a++) {
+					double ang = a * M_PI / 3 + M_PI / 2;
+					cairo_move_to(cr, x + cos(ang) * 0.075 * s, y + sin(ang) * 0.075 * s);
+					cairo_line_to(cr, x - cos(ang) * 0.075 * s, y - sin(ang) * 0.075 * s);
+				}
+			}
+			cairo_stroke(cr);
+		} else {	/* storm */
+			double bx = cx + 0.02 * s, by = top - 0.14 * s, b = 1.5 * s;	/* (half again larger) */
+			cairo_new_path(cr);
+			cairo_move_to(cr, bx + 0.06 * b, by);
+			cairo_line_to(cr, bx - 0.10 * b, by + 0.20 * b);
+			cairo_line_to(cr, bx + 0.00 * b, by + 0.20 * b);
+			cairo_line_to(cr, bx - 0.06 * b, by + 0.38 * b);
+			cairo_line_to(cr, bx + 0.12 * b, by + 0.13 * b);
+			cairo_line_to(cr, bx + 0.02 * b, by + 0.13 * b);
+			cairo_line_to(cr, bx + 0.10 * b, by);
+			cairo_close_path(cr);
+			cairo_save(cr);
+			cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+			cairo_set_line_width(cr, 0.07 * s);
+			cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+			cairo_stroke_preserve(cr);
+			cairo_restore(cr);
+			cairo_fill(cr);
+		}
+	}
+	cairo_pop_group_to_source(cr);
+	cairo_paint(cr);
+	cairo_restore(cr);
+}
+
 /* A signal's badge on the front's top right corner: a small glyph for the
  * words play, pause and bolt (and the runtime's hourglass and warning),
  * else the text itself (a few characters). */
@@ -6236,7 +6380,29 @@ static void draw_tile(struct zt_server *server, int i) {
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	/* a glyph made from an icon fills its box to the edge: a little smaller */
 	double k = t->icon[0] == '@' ? 0.86 : 1.0;
-	if (t->size == TILE_SMALL) {
+	if (t->live && t->live_weather[0]) {
+		/* a weather tile: the weather itself in place of the icon */
+		if (t->size == TILE_SMALL) {
+			weather_glyph(cr, t->live_weather, t->w / 2, t->h / 2, t->h * 0.78);
+		} else if (t->size == TILE_WIDE) {
+			/* the picture, and the figure of the first line ("62°") beside it */
+			char deg[32];
+			snprintf(deg, sizeof(deg), "%s", t->live_lines[0]);
+			deg[strcspn(deg, " ")] = 0;
+			double dw = deg[0] ? text_width(deg, FONT_LIGHT, 44) : 0, gs = t->h * 0.62;
+			double gx = t->w / 2 - (deg[0] ? (dw + 12) / 2 : 0);
+			weather_glyph(cr, t->live_weather, gx, t->h * 0.44, gs);
+			if (deg[0]) {
+				cairo_set_source_rgb(cr, 1, 1, 1);
+				draw_text(cr, deg, FONT_LIGHT, 44, gx + gs * 0.5 + 12 - gs * 0.0, t->h * 0.44 - 30, 0, 0, false);
+			}
+			draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		} else {
+			weather_glyph(cr, t->live_weather, t->w / 2, t->size == TILE_LARGE ? t->h * 0.44 : t->h * 0.44,
+				t->size == TILE_LARGE ? t->h * 0.42 : t->h * 0.62);
+			draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
+		}
+	} else if (t->size == TILE_SMALL) {
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.56 * k);
 	} else if (t->size == TILE_LARGE) {
 		/* the wide tile's icon, a little above the middle of the square */
@@ -6282,6 +6448,10 @@ static void draw_tile(struct zt_server *server, int i) {
  *	progress=65		0..100: a thin bar along the bottom of both faces
  *	badge=play		on the front's corner: play, pause, bolt, or a few characters
  *	count=3			on the front's corner (0: none); wins over the badge
+ *	weather=rain		the front's icon becomes a picture of the weather:
+ *				sun, moon, partly-sun, partly-moon, cloud, fog,
+ *				drizzle, rain, snow or storm (weather_glyph); a wide
+ *				tile adds the first line's figure ("62°") beside it
  *
  * It reaches the shell in either of two ways, both applied by the same code:
  *
@@ -6493,7 +6663,7 @@ static void tile_signal_clear(struct zt_server *server, int i) {
 	t->live = false;
 	t->live_mtime = 0;
 	t->live_count = 0;
-	t->live_badge[0] = t->live_image[0] = t->live_value[0] = 0;
+	t->live_badge[0] = t->live_image[0] = t->live_value[0] = t->live_weather[0] = 0;
 	t->live_progress = -1;
 	if (t->flip > 1.0f) {
 		animate(server, &t->flip, 0.0f, 500, 0, false);	/* back to its front */
@@ -6517,6 +6687,8 @@ static void tile_signal_field(struct tile *t, int *n_lines, const char *key, con
 		snprintf(t->live_badge, sizeof(t->live_badge), "%s", value);
 	} else if (!strcmp(key, "image")) {
 		snprintf(t->live_image, sizeof(t->live_image), "%s", value);
+	} else if (!strcmp(key, "weather")) {
+		snprintf(t->live_weather, sizeof(t->live_weather), "%s", value);
 	} else if (!strcmp(key, "progress")) {
 		t->live_progress = atoi(value);
 		if (t->live_progress > 100) {
@@ -6529,7 +6701,7 @@ static void tile_signal_begin(struct tile *t) {
 	t->live_title[0] = 0;
 	memset(t->live_lines, 0, sizeof(t->live_lines));
 	t->live_count = 0;
-	t->live_value[0] = t->live_badge[0] = t->live_image[0] = 0;
+	t->live_value[0] = t->live_badge[0] = t->live_image[0] = t->live_weather[0] = 0;
 	t->live_progress = -1;
 }
 
@@ -29083,6 +29255,7 @@ static int reload(int signal_number, void *data) {
 				memcpy(t->live_value, o->live_value, sizeof(t->live_value));
 				memcpy(t->live_badge, o->live_badge, sizeof(t->live_badge));
 				memcpy(t->live_image, o->live_image, sizeof(t->live_image));
+				memcpy(t->live_weather, o->live_weather, sizeof(t->live_weather));
 				t->live_count = o->live_count;
 				t->live_progress = o->live_progress;
 				t->live_mtime = o->live_mtime;
@@ -29253,6 +29426,18 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	}
 	g_dump_name = "volume";
 	draw_volume(server);
+	{
+		/* the weather tile's pictures, side by side on a tile's blue */
+		static const char *const kinds[] = { "sun", "moon", "partly-sun", "partly-moon", "cloud", "fog",
+			"drizzle", "rain", "snow", "storm" };
+		cairo_t *wcr;
+		struct zt_buffer *wb = zt_buffer_create(server, 10 * 90, 90, &wcr);
+		set_rgb(wcr, server->accent);
+		cairo_paint(wcr);
+		for (int k = 0; k < 10; k++) weather_glyph(wcr, kinds[k], 45 + k * 90, 45, 90 * 0.62 * 1.0);
+		g_dump_name = "weather-glyphs";
+		zt_buffer_show(server, &server->glance_layer, wb, wcr, 10 * 90, 90);
+	}
 	g_dump_name = "glance";
 	glance_draw(server);
 	g_dump_name = "poweroff-restart";

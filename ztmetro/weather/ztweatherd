@@ -55,6 +55,25 @@ def condition(code):
     return CODES.get(code, 'Cloudy')
 
 
+def picture(code, day):
+    """The tile's picture of it (the shell's weather=, weather_glyph)"""
+    if code == 0:
+        return 'sun' if day else 'moon'
+    if code in (1, 2):
+        return 'partly-sun' if day else 'partly-moon'
+    if code in (45, 48):
+        return 'fog'
+    if 51 <= code <= 57:
+        return 'drizzle'
+    if 61 <= code <= 67 or 80 <= code <= 82:
+        return 'rain'
+    if 71 <= code <= 77 or code in (85, 86):
+        return 'snow'
+    if code >= 95:
+        return 'storm'
+    return 'cloud'
+
+
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.new')
@@ -194,7 +213,7 @@ def unit():
 
 def fetch(lat, lon, u):
     url = ('https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f'
-           '&current=temperature_2m,weather_code'
+           '&current=temperature_2m,weather_code,is_day'
            '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,'
            'sunrise,sunset,wind_speed_10m_max'
            '&hourly=temperature_2m,weather_code,precipitation_probability'
@@ -288,8 +307,9 @@ def alerts(data, lat, lon, u):
     write(ALERTED, 'rain=%d\n' % rain + ''.join(i + '\n' for i in sorted(seen)))
 
 
-def tile(now, code, days, u, name):
-    lines = ['title=%s' % (name or 'Weather'), 'line=%d° %s' % (round(now), condition(code))]
+def tile(now, code, days, u, name, day=True):
+    lines = ['title=%s' % (name or 'Weather'), 'line=%d° %s' % (round(now), condition(code)),
+             'weather=%s' % picture(code, day)]
     if days:
         lines.append('line=High %d° Low %d°' % (round(days[0][2]), round(days[0][3])))
     if len(days) > 1:
@@ -311,6 +331,7 @@ def update():
             days.append((day, int(daily['weather_code'][i]), float(daily['temperature_2m_max'][i]),
                          float(daily['temperature_2m_min'][i]), -1 if rain is None else int(rain)))
         now, code = float(cur['temperature_2m']), int(cur['weather_code'])
+        day = cur.get('is_day', 1) != 0
         # each day's sunrise and sunset ("HH:MM", local) and its strongest
         # wind, after the five fields Weather has read from the start
         extra = []
@@ -335,7 +356,7 @@ def update():
     out += ['day=%s\t%d\t%.1f\t%.1f\t%d\t%s\t%s\t%d' % (d + e) for d, e in zip(days, extra)]
     out += ['hour=%s\t%d\t%.1f\t%d' % h for h in hours]
     write(FORECAST, '\n'.join(out) + '\n')
-    tile(now, code, days, u, where[2])
+    tile(now, code, days, u, where[2], day)
     alerts(data, where[0], where[1], u)
     return True
 
