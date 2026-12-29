@@ -1181,10 +1181,11 @@ struct zt_server {
 	bool power_down, power_skip_lock;
 	enum { PO_OFF = 0, PO_OPEN, PO_DISMISSING, PO_SLIDING_OUT, PO_GOODBYE } poweroff_state;
 	bool poweroff_preview, poweroff_dragging;
+	bool poweroff_restart;		/* restart tapped: the goodbye ends in a reboot */
 	float poweroff_y, poweroff_bg_alpha, poweroff_curtain_alpha, poweroff_goodbye_alpha;
 	uint32_t poweroff_bounce_start;
 	float poweroff_bounce_dy;
-	struct zt_layer poweroff_layer, poweroff_goodbye_layer;
+	struct zt_layer poweroff_layer, poweroff_goodbye_layer, poweroff_restart_layer;
 	struct wl_event_source *power_shutdown_timer, *poweroff_cancel_timer, *poweroff_exec_timer,
 		*power_hard_timer, *poweroff_bounce_timer;
 	int uevent_fd;
@@ -17364,6 +17365,39 @@ static void draw_poweroff_curtain(struct zt_server *server) {
 	zt_buffer_show(server, &server->poweroff_layer, buffer, cr, server->width, server->height);
 }
 
+/* Under the curtain, on the darkened screen: a restart button (tapped, the
+ * curtain slides down and goodbye shows as for power off, then a reboot) */
+#define PO_RESTART_W 170.0
+#define PO_RESTART_H 48.0
+#define PO_RESTART_Y(server) (0.74 * (server)->height)
+static void draw_poweroff_restart(struct zt_server *server) {
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, PO_RESTART_W, PO_RESTART_H, &cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	cairo_set_line_width(cr, 2);
+	cairo_rectangle(cr, 1, 1, PO_RESTART_W - 2, PO_RESTART_H - 2);
+	cairo_stroke(cr);
+	/* a round arrow */
+	double cx = 34, cy = PO_RESTART_H / 2.0, r = 9;
+	cairo_set_line_width(cr, 2);
+	cairo_new_path(cr);
+	cairo_arc(cr, cx, cy, r, -M_PI / 2 + 0.55, 3 * M_PI / 2 - 0.15);
+	cairo_stroke(cr);
+	double ax = cx + r * cos(-M_PI / 2 - 0.15), ay = cy + r * sin(-M_PI / 2 - 0.15);
+	cairo_move_to(cr, ax + 5.5, ay);
+	cairo_line_to(cr, ax - 1.5, ay - 5);
+	cairo_line_to(cr, ax - 1.5, ay + 5);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	draw_text(cr, "restart", FONT_SEMIBOLD, 18, 56, 12, 0, 0, false);
+	zt_buffer_show(server, &server->poweroff_restart_layer, buffer, cr, PO_RESTART_W, PO_RESTART_H);
+}
+static bool poweroff_restart_at(struct zt_server *server, double x, double y) {
+	double bx = (server->width - PO_RESTART_W) / 2.0, by = PO_RESTART_Y(server);
+	return x >= bx - 10 && x < bx + PO_RESTART_W + 10 && y >= by - 10 && y < by + PO_RESTART_H + 10 &&
+		y > server->poweroff_y + server->height;	/* (not under the curtain) */
+}
+
 static void draw_poweroff_goodbye(struct zt_server *server) {
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, server->width, server->height, &cr);
@@ -17382,6 +17416,8 @@ static void poweroff_open(struct zt_server *server) {
 	if (server->poweroff_state != PO_OFF || !server->width) return;
 	draw_poweroff_curtain(server);
 	if (!server->poweroff_goodbye_layer.tex) draw_poweroff_goodbye(server);
+	if (!server->poweroff_restart_layer.tex) draw_poweroff_restart(server);
+	server->poweroff_restart = false;
 	server->poweroff_state = PO_OPEN;
 	server->poweroff_preview = false;
 	server->poweroff_dragging = false;
@@ -17491,6 +17527,12 @@ static int poweroff_cancel_fired(void *data) {
 }
 
 static int poweroff_exec_fired(void *data) {
+	struct zt_server *server = data;
+	if (server->poweroff_restart) {
+		wlr_log(WLR_INFO, "poweroff: restart tapped, restarting");
+		run_detached("/bin/sh", "-c", "systemctl reboot 2>/dev/null || sudo -n systemctl reboot", NULL);
+		return 0;
+	}
 	wlr_log(WLR_INFO, "poweroff: slid down, shutting down");
 	run_detached("sudo", "-n", "systemctl", "poweroff");
 	return 0;
@@ -18920,6 +18962,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 	}
 	if (server->poweroff_state == PO_OPEN) {
 		p->role = ROLE_POWEROFF;
+		p->index = poweroff_restart_at(server, px, py) ? 1 : 0;	/* (drawn on the glass, upright) */
 		anim_stop(server, &server->poweroff_y);
 		server->poweroff_y += server->poweroff_bounce_dy;
 		server->poweroff_bounce_dy = 0.0f;
@@ -19888,6 +19931,12 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		bool rested = (int32_t)(time - p->t_last) > 90;
 		float vy = rested || cancelled ? 0.0f : p->vy;
 		server->poweroff_dragging = false;
+		if (!cancelled && !p->moved && p->index == 1) {
+			/* restart: as power off, then a reboot */
+			server->poweroff_restart = true;
+			poweroff_commit(server, false);
+			break;
+		}
 		if (!cancelled && (server->poweroff_y >= rest + h * 0.22f || server->poweroff_y >= -20.0f || (vy > 0.55f && dy > 36.0))) {
 			poweroff_commit(server, false);
 		} else if (!cancelled && (server->poweroff_y <= rest - h * 0.15f || (vy < -0.45f && dy < -30.0))) {
@@ -27192,6 +27241,14 @@ static void render_frame(struct zt_server *server) {
 		mat_identity(m);
 		mat_scale(m, server->width, server->height);
 		quad(server, GL_TEXTURE_2D, server->black_tex, m, server->poweroff_bg_alpha, false, false, 1.0f, 1.0f);
+		if (server->poweroff_restart_layer.tex && server->poweroff_state != PO_GOODBYE) {
+			float a = server->poweroff_bg_alpha / 0.55f;
+			if (a > 1.0f) a = 1.0f;
+			if (a > 0.005f) {
+				layer_draw(server, &server->poweroff_restart_layer,
+					(float)round((server->width - PO_RESTART_W) / 2.0), (float)round(PO_RESTART_Y(server)), a);
+			}
+		}
 		if (server->poweroff_layer.tex && server->poweroff_curtain_alpha > 0.005f) {
 			float draw_y = roundf((server->poweroff_y + server->poweroff_bounce_dy) * server->scale) / server->scale;
 			layer_draw(server, &server->poweroff_layer, 0, draw_y, server->poweroff_curtain_alpha);
@@ -27920,6 +27977,8 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	draw_splash(server);
 	g_dump_name = "sensorhub_fail";
 	draw_sensorhub_fail(server);
+	g_dump_name = "poweroff-restart";
+	draw_poweroff_restart(server);
 	g_dump_name = "shade";
 	server->shade_wifi = wifi_radio_on();
 	draw_shade(server);
