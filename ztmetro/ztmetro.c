@@ -7820,6 +7820,27 @@ static void load_apps(struct zt_server *server) {
 		draw_search(server);	/* W10: the box across the top, "search" in it */
 	}
 	wlr_log(WLR_INFO, "app list: %d rows", server->n_items);
+	/* a tile keeps the glyph its app had when pinned: one whose app has
+	 * another now (an Android app's own icon, arrived after the generic
+	 * one) takes it up */
+	bool retiled = false;
+	for (int i = 0; i < server->n_tiles; i++) {
+		struct tile *t = &server->tiles[i];
+		if (t->icon[0] != '@') continue;
+		for (int j = 0; j < server->n_items; j++) {
+			struct app_item *it = &server->items[j];
+			if (it->header || !it->key[0] || strcmp(it->command, t->command)) continue;
+			if (strcmp(t->icon + 1, it->key)) {
+				wlr_log(WLR_INFO, "tile %s: its app's glyph is now %s", t->label, it->key);
+				snprintf(t->icon, sizeof(t->icon), "@%s", it->key);
+				retiled = true;
+			}
+			break;
+		}
+	}
+	if (retiled) {
+		save_tiles(server);
+	}
 	/* tiles pinned from the list may have waited for their glyphs */
 	if (server->width > 0) {
 		for (int i = 0; i < server->n_tiles; i++) {

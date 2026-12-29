@@ -330,10 +330,21 @@ def sync_waydroid():
     registry = installed()
     changed = []
     for package, (name, icon) in found.items():
-        if registry_key(package, 'waydroid') not in registry:
-            registry[registry_key(package, 'waydroid')] = {
+        key = registry_key(package, 'waydroid')
+        if key not in registry:
+            registry[key] = {
                 'package': package, 'name': name, 'runtime': 'waydroid', 'icon': icon, 'synced': True}
             changed.append('+'+package)
+        elif registry[key].get('icon') != icon and icon.startswith('/') and os.path.isfile(icon):
+            # Waydroid has the app's own icon: a synced app takes it up when
+            # it comes after the app was first seen, and one installed from
+            # its APK when none could be read from that (an adaptive or WebP
+            # icon) and it was left with the generic one
+            had = registry[key].get('icon', 'applications-other')
+            if registry[key].get('synced') or had == 'applications-other' or \
+                    (had.startswith('/') and not os.path.isfile(had)):
+                registry[key]['icon'] = icon
+                changed.append('~'+package)
     for key, metadata in list(registry.items()):
         if metadata.get('synced') and metadata.get('runtime') == 'waydroid' and metadata['package'] not in found:
             del registry[key]
