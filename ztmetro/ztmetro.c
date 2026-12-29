@@ -6415,6 +6415,90 @@ static void tile_badge(cairo_t *cr, const struct tile *t, const char *badge) {
 	}
 }
 
+/* ---- Android apps' own icons on their tiles ---------------------------------
+ * An Android app's icon is a picture (an adaptive icon's rounded square, a
+ * game's art): made into a one-colour glyph it is a grey blot or a strip.
+ * Its tile shows it in colour instead, as Windows 10 Mobile showed an app's
+ * own icon, at one size for each size of tile. Waydroid's copy (252 px) is
+ * taken over a smaller one read from the APK. */
+static bool android_icon_path(struct zt_server *server, const struct tile *t, char *out, size_t size) {
+	const char *home = getenv("HOME");
+	char pkg[160];
+	struct stat st;
+	if (home && sscanf(t->command, "ztos-android launch %159s", pkg) == 1) {
+		snprintf(out, size, "%s/.local/share/waydroid/data/icons/%s.png", home, pkg);
+		if (stat(out, &st) == 0 && st.st_size > 0) return true;
+	}
+	/* else the icon its desktop file names, if a file */
+	for (int j = 0; j < server->n_items; j++) {
+		struct app_item *it = &server->items[j];
+		if (it->header || strcmp(it->command, t->command) || !it->desktop_path[0]) continue;
+		FILE *f = fopen(it->desktop_path, "r");
+		char line[800];
+		bool found = false;
+		while (f && fgets(line, sizeof(line), f)) {
+			if (line[0] == '[' && strncmp(line, "[Desktop Entry]", 15)) break;	/* (its actions' icons) */
+			if (!strncmp(line, "Icon=/", 6)) {
+				line[strcspn(line, "\n")] = 0;
+				snprintf(out, size, "%s", line + 5);
+				found = stat(out, &st) == 0 && st.st_size > 0;
+				break;
+			}
+		}
+		if (f) fclose(f);
+		return found;
+	}
+	return false;
+}
+
+/* the icon at pw pixels square, kept (a few tiles' worth) */
+static cairo_surface_t *android_icon_get(const char *path, int pw) {
+	static struct { char path[512]; int pw; time_t mtime; cairo_surface_t *surface; } cache[24];
+	static int next;
+	struct stat st;
+	if (stat(path, &st) != 0) return NULL;
+	for (int i = 0; i < 24; i++) {
+		if (cache[i].surface && cache[i].pw == pw && cache[i].mtime == st.st_mtime && !strcmp(cache[i].path, path)) {
+			return cache[i].surface;
+		}
+	}
+	cairo_surface_t *surface = image_cover(path, pw, pw);
+	if (!surface) return NULL;
+	int k = next++ % 24;
+	if (cache[k].surface) cairo_surface_destroy(cache[k].surface);
+	snprintf(cache[k].path, sizeof(cache[k].path), "%s", path);
+	cache[k].pw = pw;
+	cache[k].mtime = st.st_mtime;
+	cache[k].surface = surface;
+	return surface;
+}
+
+/* An Android app's tile front: its icon in colour, and its name. False when
+ * it has no icon file (its glyph is drawn as before). */
+static bool android_tile_icon(struct zt_server *server, cairo_t *cr, const struct tile *t) {
+	char path[512];
+	if (!android_icon_path(server, t, path, sizeof(path))) return false;
+	/* the same share of the tile for each size: a little over half the
+	 * height of a medium or wide one, the large one's in proportion */
+	double s = t->size == TILE_SMALL ? t->h * 0.58 : t->size == TILE_LARGE ? t->h * 0.36 : t->h * 0.52;
+	double cx = t->w / 2, cy = t->size == TILE_SMALL ? t->h / 2 : t->h * (t->size == TILE_LARGE ? 0.45 : 0.43);
+	int pw = (int)ceil(s * server->scale);
+	cairo_surface_t *icon = android_icon_get(path, pw);
+	if (!icon) return false;
+	cairo_save(cr);
+	cairo_translate(cr, cx - s / 2, cy - s / 2);
+	cairo_scale(cr, s / pw, s / pw);
+	cairo_set_source_surface(cr, icon, 0, 0);
+	cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+	cairo_paint(cr);
+	cairo_restore(cr);
+	if (t->size != TILE_SMALL) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16 - 26, 0, false);
+	}
+	return true;
+}
+
 static void draw_tile(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	cairo_t *cr;
@@ -6455,6 +6539,8 @@ static void draw_tile(struct zt_server *server, int i) {
 				t->size == TILE_LARGE ? t->h * 0.42 : t->h * 0.62);
 			draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
 		}
+	} else if (wd_command(t->command) && android_tile_icon(server, cr, t)) {
+		/* (an Android app's own icon, in colour) */
 	} else if (t->size == TILE_SMALL) {
 		draw_glyph(server, cr, t->icon, t->label, t->w / 2, t->h / 2, t->h * 0.56 * k);
 	} else if (t->size == TILE_LARGE) {
@@ -29517,6 +29603,36 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 		android_robot(wcr, 900 - 26, 90 - 26, 20);	/* (an Android tile's mark, at its size) */
 		g_dump_name = "weather-glyphs";
 		zt_buffer_show(server, &server->glance_layer, wb, wcr, 10 * 90, 90);
+	}
+	if (getenv("ZT_ANDROID_TEST")) {
+		/* an Android app's tile in each size: ZT_ANDROID_TEST=PACKAGE */
+		static const enum tile_size sizes[4] = { TILE_SMALL, TILE_MEDIUM, TILE_WIDE, TILE_LARGE };
+		double cell = 70, x = 8;
+		cairo_t *acr;
+		struct zt_buffer *ab = zt_buffer_create(server, 4 * cell + 2 * cell * 2 + 8 * 5 + 4 * cell, 4 * cell + 16, &acr);
+		cairo_set_source_rgb(acr, 0.1, 0.1, 0.1);
+		cairo_paint(acr);
+		for (int k = 0; k < 4; k++) {
+			struct tile t;
+			memset(&t, 0, sizeof(t));
+			t.size = sizes[k];
+			t.w = tile_cw(t.size) * cell;
+			t.h = tile_ch(t.size) * cell;
+			snprintf(t.command, sizeof(t.command), "ztos-android launch %s --runtime waydroid", getenv("ZT_ANDROID_TEST"));
+			snprintf(t.label, sizeof(t.label), "Temple Run");
+			cairo_save(acr);
+			cairo_translate(acr, x, 8);
+			set_rgb(acr, server->accent);
+			cairo_rectangle(acr, 0, 0, t.w, t.h);
+			cairo_fill(acr);
+			android_tile_icon(server, acr, &t);
+			android_robot(acr, t.w - (t.size == TILE_SMALL ? 14 : 20) - 6, t.h - (t.size == TILE_SMALL ? 14 : 20) - 6,
+				t.size == TILE_SMALL ? 14 : 20);
+			cairo_restore(acr);
+			x += t.w + 8;
+		}
+		g_dump_name = "android-tiles";
+		zt_buffer_show(server, &server->glance_layer, ab, acr, 4 * cell + 2 * cell * 2 + 8 * 5 + 4 * cell, 4 * cell + 16);
 	}
 	g_dump_name = "glance";
 	glance_draw(server);
