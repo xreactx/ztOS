@@ -1413,6 +1413,7 @@ struct zt_server {
 #define W10_TILE_ALPHA	0.78	/* W10: a tile's colour over Start's photo (the phone's tile transparency) */
 #define W10_WALL_DIM	0.30	/* and the theme's black over the photo itself */
 #define W10_WALL_DIM_LIGHT 0.15	/* (white, in the light theme) */
+#define W10_SEARCH_ALPHA 0.82	/* the app list's search box over the rows behind */
 #define W10_GUTTER	0.012	/* of the width between tiles: tighter than Metro's 0.02 */
 static bool start_land(struct zt_server *server);
 static bool w10_on(struct zt_server *server) {
@@ -7369,9 +7370,29 @@ static void draw_search(struct zt_server *server) {
 	double w = area_w(server) - 32, h = SEARCH_BOX_H;	/* (across the apps' area) */
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	cairo_paint(cr);
-	if (shell_light(server)) {
+	if (g_w10) {
+		/* W10: rounded ends, and a little of the list behind showing through */
+		double r = 8;
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, w - r, r, r, -M_PI / 2, 0);
+		cairo_arc(cr, w - r, h - r, r, 0, M_PI / 2);
+		cairo_arc(cr, r, h - r, r, M_PI / 2, M_PI);
+		cairo_arc(cr, r, r, r, M_PI, 3 * M_PI / 2);
+		cairo_close_path(cr);
+		cairo_set_source_rgba(cr, 1, 1, 1, W10_SEARCH_ALPHA);
+		if (shell_light(server)) {
+			cairo_fill_preserve(cr);
+			set_rgb(cr, shell_fg_color(server));
+			cairo_set_line_width(cr, 1.5);
+			cairo_stroke(cr);
+		} else {
+			cairo_fill(cr);
+		}
+	} else {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_paint(cr);
+	}
+	if (shell_light(server) && !g_w10) {
 		/* white on the white list: an edge in the theme's ink */
 		set_rgb(cr, shell_fg_color(server));
 		cairo_set_line_width(cr, 2);
@@ -26274,7 +26295,8 @@ static void render_frame(struct zt_server *server) {
 			if (server->searching || g_w10) {
 				/* nothing of what was found shows over the box or above it
 				 * (W10: the box is always there) */
-				int top = (int)((search_box_y(server) + SEARCH_BOX_H + 4) * server->scale);
+				/* (W10 at rest: the rows go on under the box, which lets them through a little) */
+				int top = (int)((search_box_y(server) + (server->searching ? SEARCH_BOX_H + 4 : 0)) * server->scale);
 				glEnable(GL_SCISSOR_TEST);
 				scissor_view(server, 0, top, view_pw(server), view_ph(server) - top);
 			}
@@ -26288,7 +26310,7 @@ static void render_frame(struct zt_server *server) {
 				float py, pm[16];
 				int pin = list_pinned(server, &py);
 				if (server->searching || g_w10) {
-					rows_top = (float)(search_box_y(server) + SEARCH_BOX_H + 4);
+					rows_top = (float)(search_box_y(server) + (server->searching ? SEARCH_BOX_H + 4 : 0));
 				}
 				if (server->searching) {
 				} else if (pin >= 0 && server->items[pin].layer.tex &&
@@ -26340,6 +26362,10 @@ static void render_frame(struct zt_server *server) {
 					/* (frosted, from the screen's top: what is under the status
 					 * bar there is the band, not rows) */
 					float band_top = diffuse > 0.0f ? 0.0f : (float)area_y(server);
+					if (g_w10) {
+						/* W10: the band starts under the box, which the rows pass behind */
+						band_top = (float)(search_box_y(server) + SEARCH_BOX_H);
+					}
 					float band[16], band_h = pin_y + LIST_ROW_H - band_top;
 					if (band_h > 0) {
 						mat_identity(band);
