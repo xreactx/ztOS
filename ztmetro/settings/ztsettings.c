@@ -126,6 +126,7 @@ enum action {
 	ACT_WIFI_RADIO,
 	ACT_WIFI_SUSPEND,
 	ACT_DOUBLE_TAP,
+	ACT_GLANCE,		/* the glance screen while the screen is off */
 	ACT_TILE_CLEAR,		/* the Windows 10 style's tile transparency (a slider) */
 	ACT_WIFI_CONNECT,
 	ACT_WIFI_RESCAN,
@@ -257,6 +258,7 @@ static struct {
 	bool wifi_on, wifi_loading;
 	bool wifi_suspend;
 	bool double_tap;	/* double tap wakes the screen and turns it off */
+	bool glance;		/* config `glance`: the time and notifications, dim, while off */
 	int tile_alpha;		/* W10: how solid Start's tiles are over its photo, percent */
 	struct network networks[MAX_NETWORKS];
 	int n_networks;
@@ -768,6 +770,8 @@ static void config_load(void) {
 			app.wifi_suspend = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
 		} else if (strcmp(key, "double_tap") == 0) {
 			app.double_tap = strcmp(val, "off") != 0;
+		} else if (strcmp(key, "glance") == 0) {
+			app.glance = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
 		} else if (strcmp(key, "tile_alpha") == 0) {
 			app.tile_alpha = atoi(val);
 			if (app.tile_alpha < 20 || app.tile_alpha > 100) app.tile_alpha = 78;
@@ -1196,7 +1200,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 28 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 29 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1241,6 +1245,8 @@ static void config_save(void) {
 	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", app.double_tap ? "on" : "off");
 	keys[26 + N_HAPTIC_GROUPS].key = "tile_alpha";
 	snprintf(keys[26 + N_HAPTIC_GROUPS].value, 32, "%d", app.tile_alpha);
+	keys[28 + N_HAPTIC_GROUPS].key = "glance";
+	snprintf(keys[28 + N_HAPTIC_GROUPS].value, 32, "%s", app.glance ? "on" : "off");
 	keys[27 + N_HAPTIC_GROUPS].key = "autocorrect";
 	snprintf(keys[27 + N_HAPTIC_GROUPS].value, 32, "%s", app.autocorrect ? "on" : "off");
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
@@ -2626,6 +2632,10 @@ static double draw_display(cairo_t *cr) {
 	static const char *const timeouts[] = { "30 seconds", "1 minute", "3 minutes", "5 minutes", "Never" };
 	y = picker(cr, y, "Screen times out after", timeouts, 5, app.timeout_idx, ACT_TIMEOUT_CYCLE);
 	y = zmc_switch(cr, y, "Double tap to wake and sleep", app.double_tap, ACT_DOUBLE_TAP);
+	y = zmc_switch(cr, y, "Glance screen", app.glance, ACT_GLANCE);
+	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
+	y += zmc_text(cr, "The time and notifications, dim, while the screen is off. It uses some battery.",
+		FONT_REGULAR, 13, MARGIN, y - 6, zmc.width - 2 * MARGIN) + 12;
 	/* the shell sizes itself to the panel (360 points across); this is a step either side */
 	static const char *const scales[] = { "Compact", "Standard", "Large" };
 	y = picker(cr, y, "Display scaling", scales, 3, app.scale_idx, ACT_SCALE_CYCLE);
@@ -4342,6 +4352,10 @@ static void activate(int action, int arg) {
 		}
 		app.wifi_on = !app.wifi_on;
 		wifi_refresh(app.wifi_on ? "sleep 3" : NULL);
+		break;
+	case ACT_GLANCE:
+		app.glance = !app.glance;
+		config_save();	/* (the shell takes it on its reload) */
 		break;
 	case ACT_DOUBLE_TAP:
 		app.double_tap = !app.double_tap;

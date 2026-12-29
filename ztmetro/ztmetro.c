@@ -862,6 +862,11 @@ struct zt_server {
 
 	struct zt_layer osk_layer, nav_layer, status_layer, shade_layer;
 	struct zt_layer lock_layer, keypop_layer;
+	struct zt_layer glance_layer;	/* the glance screen: the time, the date, the notifications */
+	bool glance_on;		/* config `glance`: the glance screen while the screen is off */
+	bool glance;		/* showing it now (the screen is off for everything else) */
+	double glance_goal;	/* the brightness it took the place of (BL_TABLE's goal) */
+	struct wl_event_source *glance_timer;	/* the next minute */
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
 	struct zt_layer lock_media_layer;	/* what is playing, under the lock's status row (draw_lock_media) */
 	struct zt_layer lock_weather_layer;	/* the weather, in the top right under the row (draw_lock_weather) */
@@ -1936,7 +1941,7 @@ static __attribute__((unused)) void scissor_view(struct zt_server *server, int x
 
 static void damage(struct zt_server *server) {
 	server->dirty = true;
-	if (server->output && server->screen_on) {
+	if (server->output && (server->screen_on || server->glance)) {
 		wlr_output_schedule_frame(server->output->wlr_output);
 	}
 }
@@ -5116,6 +5121,8 @@ static void load_config(struct zt_server *server) {
             server->key_sound = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
         } else if (strcmp(key, "autocorrect") == 0) {
             server->autocorrect = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
+        } else if (strcmp(key, "glance") == 0) {
+            server->glance_on = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
         } else if (strcmp(key, "ring_volume") == 0) {
             int n = atoi(value);
             server->ring_volume = (n < 0 ? 0 : n > 100 ? 100 : n) * VOLUME_MAX / 100;
@@ -9396,7 +9403,12 @@ static void lock_lift_sync(struct zt_server *server, bool animated) {
 }
 
 /* The notifications changed (one arrived, or they were cleared). */
+static void glance_draw(struct zt_server *server);
 static void lock_notes_changed(struct zt_server *server) {
+	if (server->glance) {
+		glance_draw(server);	/* its icons */
+		damage(server);
+	}
 	if (server->width == 0 || retro_on(server) || !server->lock_layer.tex) {
 		return;
 	}
@@ -18207,8 +18219,171 @@ static int power_shutdown_fired(void *data) {
 	return 0;
 }
 
+/* ---- the glance screen -------------------------------------------------------
+ * Windows Phone's: with the screen "off", the panel stays on at its dimmest
+ * with the time, the date and the notifications' icons in grey on black (an
+ * OLED lights only those). The screen is off for everything else: apps are
+ * frozen, touches only wake it (a double tap, as ever), the power key brings
+ * it back. Drawn once a minute, a few points to one side or the other each
+ * time, so that nothing stays lit in one place. Settings > display. */
+#define GLANCE_LIGHT	3.0	/* percent (BL_TABLE: its L*) */
+static void glance_draw(struct zt_server *server) {
+	double W = server->width, H = server->height;
+	if (W <= 0 || H <= 0) return;
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, W, H, &cr);
+	cairo_set_source_rgb(cr, 0, 0, 0);
+	cairo_paint(cr);
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	/* a little elsewhere each minute: 5 places across, 5 down */
+	double dx = ((tm.tm_min % 5) - 2) * 4.0, dy = (((tm.tm_min / 5) % 5) - 2) * 8.0;
+	double x = 24 + dx, y = H * 0.14 + dy;
+	char line[64];
+	cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
+	strftime(line, sizeof(line), "%H:%M", &tm);
+	draw_text(cr, line, FONT_LIGHT, 64, x - 3, y, 0, 0, false);
+	strftime(line, sizeof(line), "%A, %B %-d", &tm);
+	draw_text(cr, line, FONT_SEMILIGHT, 17, x, y + 84, W - 48, 0, false);
+	/* the notifications: each app's icon and its count, as the lock has them */
+	const char *names[5];
+	int counts[5];
+	int n = note_apps(server, names, counts, 5);
+	double ix = x, cy = y + 134;
+	for (int i = 0; i < n; i++) {
+		const char *key = note_key(server, names[i], note_who(server, names[i]));
+		const char *glyph = note_glyph(names[i]);
+		cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
+		if (key) {
+			char icon[80];
+			snprintf(icon, sizeof(icon), "@%s", key);
+			draw_glyph(server, cr, icon, NULL, ix + 10, cy, 20);
+		} else if (note_is_ztos(names[i], note_who(server, names[i]))) {
+			draw_ztos_logo(cr, ix + 10, cy, 18);
+		} else if (glyph) {
+			draw_icon(cr, glyph, ix + 10, cy, 20);
+		} else {
+			char initial[2] = { (char)toupper((unsigned char)names[i][0]), 0 };
+			cairo_set_line_width(cr, 1.2);
+			cairo_rectangle(cr, ix + 1, cy - 9, 18, 18);
+			cairo_stroke(cr);
+			draw_text(cr, initial, FONT_SEMIBOLD, 11, ix + 1, cy - 9, 18, 18, true);
+		}
+		cairo_set_source_rgb(cr, 0.62, 0.62, 0.62);
+		snprintf(line, sizeof(line), "%d", counts[i]);
+		draw_text(cr, line, FONT_SEMILIGHT, 16, ix + 25, cy - 11, 0, 0, false);
+		ix += 25 + text_width(line, FONT_SEMILIGHT, 16) + 18;
+	}
+	zt_buffer_show(server, &server->glance_layer, buffer, cr, W, H);
+}
+
+static int glance_tick(void *data) {
+	struct zt_server *server = data;
+	if (!server->glance) return 0;
+	glance_draw(server);
+	damage(server);
+	time_t now = time(NULL);
+	wl_event_source_timer_update(server->glance_timer, (int)(60 - now % 60) * 1000 + 50);
+	return 0;
+}
+
+/* A frame of it alone: black, and the glance layer upright */
+static void glance_render(struct zt_server *server) {
+	struct wlr_output *output = server->output->wlr_output;
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	if (!wlr_output_configure_primary_swapchain(output, &state, &output->swapchain)) {
+		wlr_output_state_finish(&state);
+		return;
+	}
+	struct wlr_buffer *buffer = wlr_swapchain_acquire(output->swapchain);
+	if (buffer && buffer == server->output->last_submitted) {
+		struct wlr_buffer *other = wlr_swapchain_acquire(output->swapchain);
+		wlr_buffer_unlock(buffer);
+		buffer = other != server->output->last_submitted ? other : NULL;
+		if (!buffer && other) wlr_buffer_unlock(other);
+	}
+	if (!buffer) {
+		wlr_output_state_finish(&state);
+		return;
+	}
+	GLuint fbo = wlr_gles2_renderer_get_buffer_fbo(server->renderer, buffer);
+	if (!fbo || !gl_begin(server)) {
+		wlr_buffer_unlock(buffer);
+		wlr_output_state_finish(&state);
+		return;
+	}
+	GLuint panel_fbo = fbo;
+	if (g_panel_turn) {
+		GLuint pt = panel_fbo_get(output);
+		if (pt) fbo = pt;
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glViewport(0, 0, OUT_W(output), OUT_H(output));
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	frame_tint(server);
+	server->alpha_mul = 1.0f;
+	glClearColor(0, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	if (server->glance_layer.tex) {
+		layer_draw(server, &server->glance_layer, 0, 0, 1.0f);
+	}
+	if (fbo != panel_fbo) {
+		panel_blit(panel_fbo, output);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glFinish();
+	gl_end(server);
+	wlr_output_state_set_buffer(&state, buffer);
+	wlr_buffer_unlock(buffer);
+	if (server->plane_shown && server->plane_layer) {
+		/* (an app's page on a plane of its own: off) */
+		struct wlr_output_layer_state off = { .layer = server->plane_layer };
+		wlr_output_state_set_layers(&state, &off, 1);
+		server->plane_shown = false;
+	}
+	if (wlr_output_commit_state(output, &state)) {
+		server->output->last_submitted = buffer;
+	} else {
+		wlr_log(WLR_ERROR, "glance: output commit failed");
+	}
+	wlr_output_state_finish(&state);
+	server->dirty = false;
+}
+
+static void glance_start(struct zt_server *server) {
+	server->glance = true;
+	server->glance_goal = ramp.goal;
+	if (bl.mode == BL_TABLE) {
+		ramp_snap(GLANCE_LIGHT);
+	} else {
+		backlight_set((int)GLANCE_LIGHT);
+	}
+	if (!server->glance_timer) {
+		server->glance_timer = wl_event_loop_add_timer(server->loop, glance_tick, server);
+	}
+	glance_tick(server);	/* drawn now, and at the next minute */
+	wlr_log(WLR_INFO, "glance: on");
+}
+
+/* (the screen coming on: its own light is put back by screen_set) */
+static void glance_stop(struct zt_server *server) {
+	if (!server->glance) return;
+	server->glance = false;
+	if (server->glance_timer) wl_event_source_timer_update(server->glance_timer, 0);
+	if (bl.mode == BL_TABLE && server->glance_goal > 0.0) {
+		ramp.goal = server->glance_goal;	/* (screen_set snaps to it) */
+	}
+	wlr_log(WLR_INFO, "glance: off");
+}
+
 /* Switch the display itself off or on. Off, nothing is drawn and no frames
  * are scheduled; the power key brings it back. */
+static bool call_active(struct zt_server *server);
 static void screen_set(struct zt_server *server, bool on) {
 	if (!on) {
 		server->dm_hidden = 1;	/* the DotMatrix home boots again when it is next seen */
@@ -18252,10 +18427,14 @@ static void screen_set(struct zt_server *server, bool on) {
 	}
 	if (on) {
 		perf_tell("screen on\n");	/* clocks back up before the first frame */
+		glance_stop(server);
 	}
+	/* the glance screen: the panel stays on (and its light is lowered) */
+	bool glance = !on && server->glance_on && !server->prox_blank && !call_active(server) &&
+		!demoloop && server->width > 0;
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
-	wlr_output_state_set_enabled(&state, on);
+	wlr_output_state_set_enabled(&state, on || glance);
 	if (!wlr_output_commit_state(server->output->wlr_output, &state)) {
 		wlr_log(WLR_ERROR, "screen: could not switch the display %s", on ? "on" : "off");
 		wlr_output_state_finish(&state);
@@ -18280,6 +18459,9 @@ static void screen_set(struct zt_server *server, bool on) {
 		}
 	}
 	wlr_log(WLR_INFO, "screen %s", on ? "on" : "off");
+	if (glance) {
+		glance_start(server);
+	}
 	if (!on) {
 		/* locked as it goes dark (lock() itself runs as it comes back on,
 		 * and waking is silent) */
@@ -22452,6 +22634,11 @@ static void ctl_command(struct zt_server *server, char *line) {
 		mkdir("/tmp/ztrec", 0755);
 		server->record_until = now_ms() + (uint32_t)id;
 		wlr_log(WLR_INFO, "recording frames for %d ms into /tmp/ztrec", id);
+	} else if (server->glance && (sscanf(line, "brightness-fine %d", &id) == 1 ||
+			sscanf(line, "brightness-auto %d", &id) == 1)) {
+		/* the glance screen keeps its own dim light: the goal, for waking */
+		server->shade_brightness = id < 20 ? 2 : id > 1000 ? 100 : (id + 5) / 10;
+		server->glance_goal = id / 10.0;
 	} else if (sscanf(line, "brightness-fine %d", &id) == 1) {
 		/* the settings slider under a finger: tenths of a percent */
 		server->shade_brightness = id < 20 ? 2 : id > 1000 ? 100 : (id + 5) / 10;
@@ -26492,7 +26679,12 @@ static void shot_request(struct zt_server *server) {
 	damage(server);
 }
 
+static void glance_render(struct zt_server *server);
 static void render_frame(struct zt_server *server) {
+	if (server->glance) {
+		glance_render(server);	/* the screen is off: the glance screen alone */
+		return;
+	}
 	struct wlr_output *output = server->output->wlr_output;
 	uint32_t now = now_ms();
 	bool running = anims_step(server, now);
@@ -28638,6 +28830,8 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	}
 	g_dump_name = "volume";
 	draw_volume(server);
+	g_dump_name = "glance";
+	glance_draw(server);
 	g_dump_name = "poweroff-restart";
 	draw_poweroff_restart(server);
 	g_dump_name = "shade";
