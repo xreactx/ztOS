@@ -1298,7 +1298,9 @@ struct zt_server {
 	float edit_t;
 	struct touch_point *drag_touch;
 	uint32_t reorder_ms;
-	struct zt_layer badge_unpin, badge_grow, badge_shrink;
+	struct zt_layer badge_unpin, badge_grow, badge_shrink, badge_color;
+	bool tile_pick;			/* the colour sheet of the tile being edited is up */
+	struct zt_layer tile_pick_layer;
 	/* the arrow under the tiles, into the list; the list's search */
 	struct zt_layer round_arrow, round_search, search_layer;
 	double arrow_y;		/* the arrow's top, in Start's content */
@@ -1817,8 +1819,12 @@ static double land_start_w(struct zt_server *server) {
 }
 /* landscape Start's block pitch: a portrait screen of tiles less its side
  * margins, and one gutter, so that blocks join as one sheet */
+/* the room between tiles (W10's tighter than Metro's) */
+static double tile_gutter(struct zt_server *server) {
+	return round(server->width * (w10_on(server) ? W10_GUTTER : 0.02));
+}
 static double land_block_w(struct zt_server *server) {
-	double gutter = round(server->width * 0.02);
+	double gutter = tile_gutter(server);
 	return server->width - 4 * gutter + gutter;
 }
 
@@ -5500,7 +5506,7 @@ static void place_tiles(struct zt_server *server) {
 		server->units = server->units_cfg + DESK_UNITS_MORE > MAX_UNITS ? MAX_UNITS :
 			server->units_cfg + DESK_UNITS_MORE;
 	}
-	double gutter = round(server->width * (w10_on(server) ? W10_GUTTER : 0.02));
+	double gutter = tile_gutter(server);
 	double margin = 2 * gutter;
 	double unit = (server->width - 2 * margin - (server->units - 1) * gutter) / server->units;
 	bool *taken = calloc(MAX_UNITS * MAX_TILES * 2, sizeof(bool));
@@ -15879,8 +15885,9 @@ static void menu_hide(struct zt_server *server) {
 /* The round buttons a tile shows while it is held up: a pin struck through,
  * and an arrow for the next size. */
 static void draw_badges(struct zt_server *server) {
-	struct zt_layer *layers[3] = { &server->badge_unpin, &server->badge_grow, &server->badge_shrink };
-	for (int i = 0; i < 3; i++) {
+	struct zt_layer *layers[4] = { &server->badge_unpin, &server->badge_grow, &server->badge_shrink,
+		&server->badge_color };
+	for (int i = 0; i < 4; i++) {
 		cairo_t *cr;
 		struct zt_buffer *buffer = zt_buffer_create(server, BADGE, BADGE, &cr);
 		double c = BADGE / 2.0;
@@ -15908,6 +15915,12 @@ static void draw_badges(struct zt_server *server) {
 			cairo_move_to(cr, 0, -10);
 			cairo_line_to(cr, 0, 10);
 			cairo_stroke(cr);
+		} else if (i == 3) {
+			/* the colour: four dots, as a painter's palette has */
+			for (int k = 0; k < 4; k++) {
+				cairo_arc(cr, (k % 2 ? 4.0 : -4.0), (k / 2 ? 4.0 : -4.0), 2.8, 0, 2 * M_PI);
+				cairo_fill(cr);
+			}
 		} else {
 			/* down and to the right for larger, back up for small again */
 			if (i == 2) {
@@ -15958,6 +15971,104 @@ static void tiles_replace(struct zt_server *server) {
 	damage(server);
 }
 
+/* ---- a tile's colour: the sheet of colours over the bottom of Start ---------
+ *
+ * While a tile is held up, its colour button (bottom left) brings up the
+ * colours: the accent (the tile follows it), then the palette's twenty. A
+ * tap on one gives it to the tile and keeps it in the tiles file. */
+#define PICK_N		21
+#define PICK_COLS	7
+#define PICK_PAD	12
+#define PICK_GAP	6
+static double pick_sw(struct zt_server *server) {
+	return (server->width - 2 * PICK_PAD - (PICK_COLS - 1) * PICK_GAP) / (double)PICK_COLS;
+}
+static double pick_h(struct zt_server *server) {
+	return PICK_PAD + 28 + 3 * (pick_sw(server) + PICK_GAP) + PICK_PAD - PICK_GAP;
+}
+static double pick_top(struct zt_server *server) {
+	return server->height - NAV_H - pick_h(server);
+}
+static const char *pick_name(int k) {
+	return k == 0 ? "accent" : ACCENTS[k - 1].name;
+}
+
+static void tile_pick_draw(struct zt_server *server) {
+	if (server->edit < 0 || server->edit >= server->n_tiles) {
+		return;
+	}
+	struct tile *t = &server->tiles[server->edit];
+	double w = server->width, h = pick_h(server), sw = pick_sw(server);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, w, h, &cr);
+	bool light = shell_light(server);
+	if (light) cairo_set_source_rgb(cr, 0.93, 0.93, 0.93);
+	else cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
+	cairo_paint(cr);
+	set_rgb(cr, shell_fg_color(server));
+	draw_text(cr, "tile colour", FONT_SEMILIGHT, 18, PICK_PAD, PICK_PAD - 2, 0, 0, false);
+	for (int k = 0; k < PICK_N; k++) {
+		double x = PICK_PAD + (k % PICK_COLS) * (sw + PICK_GAP);
+		double y = PICK_PAD + 28 + (k / PICK_COLS) * (sw + PICK_GAP);
+		set_rgb(cr, parse_color(server, pick_name(k)));
+		cairo_rectangle(cr, x, y, sw, sw);
+		cairo_fill(cr);
+		if (k == 0) {
+			/* the accent's own: an "A", the tile following the theme */
+			cairo_set_source_rgb(cr, 1, 1, 1);
+			draw_text(cr, "A", FONT_SEMIBOLD, 15, x, y, sw, sw, true);
+		}
+		if (!strcasecmp(t->color_name, pick_name(k))) {
+			set_rgb(cr, shell_fg_color(server));	/* the one it has: framed */
+			cairo_set_line_width(cr, 3);
+			cairo_rectangle(cr, x + 1.5, y + 1.5, sw - 3, sw - 3);
+			cairo_stroke(cr);
+		}
+	}
+	zt_buffer_show(server, &server->tile_pick_layer, buffer, cr, w, h);
+}
+
+/* 10 + the colour under (x, y), 9 elsewhere on the sheet, 8 off it */
+static int tile_pick_at(struct zt_server *server, double x, double y) {
+	double top = pick_top(server), sw = pick_sw(server);
+	if (y < top) {
+		return 8;
+	}
+	for (int k = 0; k < PICK_N; k++) {
+		double sx = PICK_PAD + (k % PICK_COLS) * (sw + PICK_GAP);
+		double sy = top + PICK_PAD + 28 + (k / PICK_COLS) * (sw + PICK_GAP);
+		if (x >= sx - PICK_GAP / 2.0 && x < sx + sw + PICK_GAP / 2.0 &&
+				y >= sy - PICK_GAP / 2.0 && y < sy + sw + PICK_GAP / 2.0) {
+			return 10 + k;
+		}
+	}
+	return 9;
+}
+
+static void tile_pick_open(struct zt_server *server, bool open) {
+	if (open) tile_pick_draw(server);
+	server->tile_pick = open && server->tile_pick_layer.tex;
+	damage(server);
+}
+
+static void tile_recolor(struct zt_server *server, int k) {
+	if (server->edit < 0 || server->edit >= server->n_tiles || k < 0 || k >= PICK_N) {
+		return;
+	}
+	struct tile *t = &server->tiles[server->edit];
+	snprintf(t->color_name, sizeof(t->color_name), "%s", pick_name(k));
+	t->color = parse_color(server, t->color_name);
+	wlr_log(WLR_INFO, "start: '%s' is %s now", t->label, t->color_name);
+	draw_tile(server, server->edit);
+	if (t->back_layer.tex) {
+		draw_tile_back(server, server->edit);
+	}
+	save_tiles(server);
+	tile_pick_draw(server);
+	hap(server, HAP_CLICK, HG_TILES);
+	damage(server);
+}
+
 static void edit_begin(struct zt_server *server, int index) {
 	if (!server->badge_unpin.tex) {
 		draw_badges(server);
@@ -15974,6 +16085,7 @@ static void edit_end(struct zt_server *server) {
 		return;
 	}
 	server->editing = false;
+	server->tile_pick = false;
 	if (server->edit >= 0 && server->edit < server->n_tiles) {
 		server->tiles[server->edit].held = false;
 	}
@@ -15989,6 +16101,9 @@ static int badge_at(struct zt_server *server, double x, double y) {
 	if (!server->editing || server->edit < 0 || server->edit >= server->n_tiles) {
 		return 0;
 	}
+	if (server->tile_pick) {
+		return tile_pick_at(server, x, y);	/* (the sheet over it all) */
+	}
 	struct tile *t = &server->tiles[server->edit];
 	double grow = 1.06, cx = t->x + t->w / 2, cy = t->y + t->h / 2 + STATUS_H - server->scroll;
 	/* the buttons' middles, as drawn (render_frame) */
@@ -15999,6 +16114,10 @@ static int badge_at(struct zt_server *server, double x, double y) {
 	}
 	if (fabs(x - bx) < reach && fabs(y - (cy + t->h / 2 * grow - 4)) < reach) {
 		return 2;
+	}
+	double lx = fmax(cx - t->w / 2 * grow + 4, 2) + BADGE / 2.0;	/* (its middle, as drawn) */
+	if (fabs(x - lx) < reach && fabs(y - (cy + t->h / 2 * grow - 4)) < reach) {
+		return 6;	/* its colour */
 	}
 	return 0;
 }
@@ -16018,7 +16137,7 @@ static void tile_drag(struct zt_server *server, struct touch_point *p) {
 	 * is over, any of them (Windows Phone 8.1); a medium or wide one onto
 	 * the even cell its top left is nearest. The tiles it lands on move
 	 * aside (place_tiles_free). */
-	double gutter = round(server->width * 0.02), margin = 2 * gutter;
+	double gutter = tile_gutter(server), margin = 2 * gutter;
 	double unit = (server->width - 2 * margin - (server->units - 1) * gutter) / server->units;
 	double pitch = unit + gutter;
 	int cw = tile_cw(t->size);
@@ -19086,7 +19205,7 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 				/* landscape: after the last tile (render_frame) */
 				hypot(x - (server->arrow_x + land_start_x(server) - server->scroll + ROUND / 2.0),
 					y - (server->arrow_y + area_y(server) + ROUND / 2.0)) < ROUND :
-				hypot(x - (server->width - 2 * round(server->width * 0.02) - ROUND / 2.0),
+				hypot(x - (server->width - 2 * tile_gutter(server) - ROUND / 2.0),
 					y - (server->arrow_y + STATUS_H - server->scroll + ROUND / 2.0)) < ROUND)) {
 			p->badge = 3;	/* the arrow into the list */
 		} else if (p->on_list) {
@@ -19904,6 +20023,15 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 				tile_unpin(server, server->edit);
 			} else if (p->badge == 2) {
 				tile_resize(server, server->edit);
+			} else if (p->badge == 6) {
+				hap(server, HAP_TAP, HG_TILES);
+				tile_pick_open(server, true);
+			} else if (p->badge >= 10) {
+				tile_recolor(server, p->badge - 10);
+			} else if (p->badge == 8) {
+				tile_pick_open(server, false);	/* off the sheet: it goes, the tile stays up */
+			} else if (p->badge == 9) {
+				/* (between the colours) */
 			} else if (server->editing) {
 				edit_end(server);
 			} else if (p->index >= 0 && p->on_list) {
@@ -24066,7 +24194,7 @@ static int rot_recheck_fired(void *data) {
 static void rot_relayout(struct zt_server *server) {
 	bool was_land = server->rot_from % 180 != 0, land = start_land(server);
 	/* Start: where it was scrolled to, as near as a block goes */
-	double gutter = round(server->width * 0.02), margin = 2 * gutter;
+	double gutter = tile_gutter(server), margin = 2 * gutter;
 	int units = server->units > 0 ? server->units : 6;
 	double unit = (server->width - 2 * margin - (units - 1) * gutter) / units;
 	double block = units * (unit + gutter);	/* a landscape block's rows, upright */
@@ -26051,13 +26179,21 @@ static void render_frame(struct zt_server *server) {
 			}
 			layer_draw(server, &server->badge_unpin, bx, cy - (float)t->h / 2 * grow - BADGE / 2.0f + 4, a);
 			layer_draw(server, size_badge, bx, cy + (float)t->h / 2 * grow - BADGE / 2.0f - 4, a);
+			if (server->badge_color.tex) {
+				/* and its colour, on the bottom left */
+				float lx = fmaxf(cx - (float)t->w / 2 * grow + 4, 2.0f);
+				layer_draw(server, &server->badge_color, lx, cy + (float)t->h / 2 * grow - BADGE / 2.0f - 4, a);
+			}
+			if (server->tile_pick && server->tile_pick_layer.tex) {
+				layer_draw(server, &server->tile_pick_layer, page_dx, (float)pick_top(server), a);
+			}
 		}
 
 		if (server->n_items > 0 && server->round_arrow.tex && server->page < 0.999f &&
 				server->edit_t < 0.999f) {
 			/* the arrow into the app list, under the last tiles on the right */
 			float y = (float)(server->arrow_y + STATUS_H - server->scroll);
-			float x = (float)(server->width - 2 * round(server->width * 0.02)) - ROUND + page_dx;
+			float x = (float)(server->width - 2 * tile_gutter(server)) - ROUND + page_dx;
 			bool across = true;
 			if (start_land(server)) {
 				/* landscape: after the last tile, at the foot of its block */
