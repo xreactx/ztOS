@@ -36,6 +36,7 @@
 #include "retro/dm-launcher.h"
 #include "retro/dm-chrome.h"
 #include "demoloop/stop-key.h"
+#include "calendar/zrncal.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -866,6 +867,9 @@ struct zt_server {
 	bool glance_on;		/* config `glance`: the glance screen while the screen is off */
 	bool glance;		/* showing it now (the screen is off for everything else) */
 	bool glance_pocket;	/* covered (a pocket, face down): the panel off under it */
+	bool glance_night;	/* in its night hours: the panel off under it too */
+	bool glance_dark;	/* the panel off under it now (covered, or the night) */
+	int glance_from, glance_to;	/* config glance_night = FROM-TO (hours); -1: off */
 	double glance_goal;	/* the brightness it took the place of (BL_TABLE's goal) */
 	struct wl_event_source *glance_timer;	/* the next minute */
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
@@ -1942,7 +1946,7 @@ static __attribute__((unused)) void scissor_view(struct zt_server *server, int x
 
 static void damage(struct zt_server *server) {
 	server->dirty = true;
-	if (server->output && (server->screen_on || (server->glance && !server->glance_pocket))) {
+	if (server->output && (server->screen_on || (server->glance && !server->glance_dark))) {
 		wlr_output_schedule_frame(server->output->wlr_output);
 	}
 }
@@ -5057,6 +5061,8 @@ static void load_config(struct zt_server *server) {
 	server->key_height = DEFAULT_KEY_HEIGHT;
 	server->key_sound = true;
 	server->autocorrect = true;
+	server->glance_on = false;
+	server->glance_from = server->glance_to = -1;	/* (no night) */
 	server->ring_volume = 21;
 	server->screen_timeout = SCREEN_TIMEOUT_S;
 	if (server->shade_brightness <= 0) {
@@ -5124,6 +5130,14 @@ static void load_config(struct zt_server *server) {
             server->autocorrect = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
         } else if (strcmp(key, "glance") == 0) {
             server->glance_on = strcmp(value, "on") == 0 || strcmp(value, "1") == 0;
+        } else if (strcmp(key, "glance_night") == 0) {
+            int from, to;
+            if (sscanf(value, "%d-%d", &from, &to) == 2 && from >= 0 && from < 24 && to >= 0 && to < 24 && from != to) {
+                server->glance_from = from;
+                server->glance_to = to;
+            } else {
+                server->glance_from = server->glance_to = -1;
+            }
         } else if (strcmp(key, "ring_volume") == 0) {
             int n = atoi(value);
             server->ring_volume = (n < 0 ? 0 : n > 100 ? 100 : n) * VOLUME_MAX / 100;
@@ -9239,10 +9253,78 @@ static void retro_paint_lock(struct zt_server *server, cairo_t *cr) {
  * nav bar's height and a little over: the row ends 43 points under the date
  * at rest, and NAV_H + 16 is the room wanted below it. */
 #define LOCK_LIFT (NAV_H + 16 - 43)
-#define LOCK_CLOCK_Y(server) ((double)view_h(server) - 280)	/* the clock layer's top */
-#define LOCK_CLOCK_H 220.0
+#define LOCK_CLOCK_Y(server) ((double)view_h(server) - 350)	/* the clock layer's top (the next appointment over the time) */
+#define LOCK_CLOCK_H 290.0
 #define LOCK_NOTE_Y(server) ((double)view_h(server) - 100)	/* the row layer's top */
 #define LOCK_NOTE_H 80.0
+
+/* The next appointment from Calendar (~/.local/share/ztmetro/calendar), as
+ * Windows Phone's lock screen has it: the first one still on or still to
+ * come, today or tomorrow. `title` gets its subject, `when` "14:00-15:00,
+ * Place", "Tomorrow 9:30", "All day". False when there is none. */
+static bool lock_event(char *title, size_t title_n, char *when, size_t when_n) {
+	static struct cal_event ev[CAL_MAX];
+	static time_t loaded_mtime = -1;
+	static int n;
+	const char *home = getenv("HOME");
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s/.local/share/ztmetro/calendar", home ? home : "");
+	struct stat st;
+	if (stat(path, &st) != 0) {
+		n = 0;
+		loaded_mtime = -1;
+		return false;
+	}
+	if (st.st_mtime != loaded_mtime) {	/* (read again only when Calendar saved it) */
+		n = cal_load(path, ev, CAL_MAX);
+		loaded_mtime = st.st_mtime;
+	}
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+	tm.tm_mday += 1;
+	tm.tm_isdst = -1;
+	time_t tomorrow = mktime(&tm);
+	tm.tm_mday += 1;
+	tm.tm_isdst = -1;
+	time_t after = mktime(&tm);
+	const struct cal_event *best = NULL;
+	time_t best_start = 0;
+	for (int i = 0; i < n; i++) {
+		time_t start;
+		/* (on still: its end is after now; a lengthless one until its start's minute is out) */
+		long len = ev[i].minutes > 0 ? ev[i].minutes * 60L : 60;
+		if (!cal_next(&ev[i], now, len, &start) || start >= after) continue;
+		/* a timed one first when an all-day one shares the day */
+		bool better = !best || start < best_start ||
+			(start == best_start && best->allday && !ev[i].allday);
+		if (better) {
+			best = &ev[i];
+			best_start = start;
+		}
+	}
+	if (!best) return false;
+	snprintf(title, title_n, "%s", best->title[0] ? best->title : "Appointment");
+	char t0[16] = "", t1[16] = "", day[16] = "";
+	bool on_tomorrow = best_start >= tomorrow;
+	if (on_tomorrow) snprintf(day, sizeof(day), "Tomorrow ");
+	struct tm s;
+	localtime_r(&best_start, &s);
+	if (best->allday) {
+		snprintf(t0, sizeof(t0), "%s", on_tomorrow ? "all day" : "All day");
+	} else {
+		strftime(t0, sizeof(t0), "%H:%M", &s);
+		if (best->minutes > 0 && !on_tomorrow) {
+			time_t end = best_start + best->minutes * 60L;
+			struct tm e;
+			localtime_r(&end, &e);
+			strftime(t1, sizeof(t1), "-%H:%M", &e);
+		}
+	}
+	snprintf(when, when_n, "%s%s%s%s%s", day, t0, t1, best->place[0] ? ", " : "", best->place);
+	return true;
+}
 
 static void draw_lock_clock(struct zt_server *server) {
 	double y0 = LOCK_CLOCK_Y(server);
@@ -9254,6 +9336,15 @@ static void draw_lock_clock(struct zt_server *server) {
 	struct tm tm;
 	localtime_r(&now, &tm);
 	char line[64];
+	/* the next appointment, over the time: its subject, and when and where */
+	char ev_title[96], ev_when[160];
+	if (lock_event(ev_title, sizeof(ev_title), ev_when, sizeof(ev_when))) {
+		double top = H - (w10_on(server) ? 232 : 268) - 58, ew = view_w(server) - 44;
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, ev_title, FONT_SEMIBOLD, 19, 22, top, ew, 0, false);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.8);
+		draw_text(cr, ev_when, FONT_REGULAR, 16, 22, top + 26, ew, 0, false);
+	}
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	strftime(line, sizeof(line), "%H:%M", &tm);
 	if (w10_on(server)) {
@@ -18247,11 +18338,20 @@ static void glance_draw(struct zt_server *server) {
 	draw_text(cr, line, FONT_LIGHT, 64, x - 3, y, 0, 0, false);
 	strftime(line, sizeof(line), "%A, %B %-d", &tm);
 	draw_text(cr, line, FONT_SEMILIGHT, 17, x, y + 84, W - 48, 0, false);
+	/* the next appointment, under the date */
+	double cy = y + 134;
+	char ev_title[96], ev_when[160];
+	if (lock_event(ev_title, sizeof(ev_title), ev_when, sizeof(ev_when))) {
+		draw_text(cr, ev_title, FONT_SEMIBOLD, 16, x, y + 116, W - 48, 0, false);
+		cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
+		draw_text(cr, ev_when, FONT_REGULAR, 14, x, y + 138, W - 48, 0, false);
+		cy += 56;
+	}
 	/* the notifications: each app's icon and its count, as the lock has them */
 	const char *names[5];
 	int counts[5];
 	int n = note_apps(server, names, counts, 5);
-	double ix = x, cy = y + 134;
+	double ix = x;
 	for (int i = 0; i < n; i++) {
 		const char *key = note_key(server, names[i], note_who(server, names[i]));
 		const char *glyph = note_glyph(names[i]);
@@ -18279,10 +18379,54 @@ static void glance_draw(struct zt_server *server) {
 	zt_buffer_show(server, &server->glance_layer, buffer, cr, W, H);
 }
 
+/* in the night hours Settings gave it (off from one hour, back at another) */
+static bool glance_night_now(struct zt_server *server) {
+	if (server->glance_from < 0 || server->glance_to < 0) return false;
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	int h = tm.tm_hour, from = server->glance_from, to = server->glance_to;
+	return from < to ? h >= from && h < to : h >= from || h < to;
+}
+
+/* The panel off under it (covered, or its night) or back on, as they say */
+static void glance_dark_sync(struct zt_server *server) {
+	bool dark = server->glance_pocket || server->glance_night;
+	if (!server->glance || dark == server->glance_dark || !server->output) return;
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	wlr_output_state_set_enabled(&state, !dark);
+	bool ok = wlr_output_commit_state(server->output->wlr_output, &state);
+	wlr_output_state_finish(&state);
+	if (!ok) {
+		wlr_log(WLR_ERROR, "glance: could not switch the display %s", dark ? "off" : "on");
+		return;
+	}
+	server->glance_dark = dark;
+	wlr_log(WLR_INFO, "glance: %s", dark ? (server->glance_night ? "the night, dark" : "covered, dark") : "lit");
+	if (!dark) {
+		if (bl.mode == BL_TABLE) {
+			ramp_snap(GLANCE_LIGHT);
+		} else {
+			backlight_set((int)GLANCE_LIGHT);
+		}
+		glance_draw(server);
+		damage(server);
+	}
+}
+
 static int glance_tick(void *data) {
 	struct zt_server *server = data;
 	if (!server->glance) return 0;
-	if (!server->glance_pocket) {	/* (covered: drawn as it comes out) */
+	bool night = glance_night_now(server);
+	if (night != server->glance_night) {
+		/* the night begins (proximity is no use: let it go) or ends */
+		server->glance_night = night;
+		server->glance_pocket = false;
+		pipe_tell("/run/ztoscsf-sensord.ctl", night ? "glance off\n" : "glance on\n");
+		glance_dark_sync(server);
+	}
+	if (!server->glance_dark) {	/* (dark: drawn as it comes back) */
 		glance_draw(server);
 		damage(server);
 	}
@@ -18361,43 +18505,29 @@ static void glance_render(struct zt_server *server) {
 /* covered: the panel off altogether (as the screen off without the glance
  * screen); uncovered, back on with it */
 static void glance_pocket_set(struct zt_server *server, bool covered) {
-	if (!server->glance || covered == server->glance_pocket || !server->output) return;
-	struct wlr_output_state state;
-	wlr_output_state_init(&state);
-	wlr_output_state_set_enabled(&state, !covered);
-	bool ok = wlr_output_commit_state(server->output->wlr_output, &state);
-	wlr_output_state_finish(&state);
-	if (!ok) {
-		wlr_log(WLR_ERROR, "glance: could not switch the display %s", covered ? "off" : "on");
-		return;
-	}
+	if (!server->glance || server->glance_night) return;
 	server->glance_pocket = covered;
-	wlr_log(WLR_INFO, "glance: %s", covered ? "covered, dark" : "uncovered");
-	if (!covered) {
+	glance_dark_sync(server);
+}
+
+/* `night`: the screen went off in its night hours, the panel left off */
+static void glance_start(struct zt_server *server, bool night) {
+	server->glance = true;
+	server->glance_goal = ramp.goal;
+	server->glance_pocket = false;
+	server->glance_night = server->glance_dark = night;
+	if (!night) {
 		if (bl.mode == BL_TABLE) {
 			ramp_snap(GLANCE_LIGHT);
 		} else {
 			backlight_set((int)GLANCE_LIGHT);
 		}
-		glance_draw(server);
-		damage(server);
-	}
-}
-
-static void glance_start(struct zt_server *server) {
-	server->glance = true;
-	server->glance_goal = ramp.goal;
-	if (bl.mode == BL_TABLE) {
-		ramp_snap(GLANCE_LIGHT);
-	} else {
-		backlight_set((int)GLANCE_LIGHT);
+		pipe_tell("/run/ztoscsf-sensord.ctl", "glance on\n");	/* proximity: a pocket darkens it */
 	}
 	if (!server->glance_timer) {
 		server->glance_timer = wl_event_loop_add_timer(server->loop, glance_tick, server);
 	}
-	server->glance_pocket = false;
 	glance_tick(server);	/* drawn now, and at the next minute */
-	pipe_tell("/run/ztoscsf-sensord.ctl", "glance on\n");	/* proximity: a pocket darkens it */
 	wlr_log(WLR_INFO, "glance: on");
 }
 
@@ -18405,8 +18535,10 @@ static void glance_start(struct zt_server *server) {
 static void glance_stop(struct zt_server *server) {
 	if (!server->glance) return;
 	server->glance = false;
-	server->glance_pocket = false;
-	pipe_tell("/run/ztoscsf-sensord.ctl", "glance off\n");
+	if (!server->glance_night) {
+		pipe_tell("/run/ztoscsf-sensord.ctl", "glance off\n");
+	}
+	server->glance_pocket = server->glance_night = server->glance_dark = false;
 	if (server->glance_timer) wl_event_source_timer_update(server->glance_timer, 0);
 	if (bl.mode == BL_TABLE && server->glance_goal > 0.0) {
 		ramp.goal = server->glance_goal;	/* (screen_set snaps to it) */
@@ -18465,9 +18597,10 @@ static void screen_set(struct zt_server *server, bool on) {
 	/* the glance screen: the panel stays on (and its light is lowered) */
 	bool glance = !on && server->glance_on && !server->prox_blank && !call_active(server) &&
 		!demoloop && server->width > 0;
+	bool glance_night = glance && glance_night_now(server);	/* (its night: on in the morning) */
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
-	wlr_output_state_set_enabled(&state, on || glance);
+	wlr_output_state_set_enabled(&state, on || (glance && !glance_night));
 	if (!wlr_output_commit_state(server->output->wlr_output, &state)) {
 		wlr_log(WLR_ERROR, "screen: could not switch the display %s", on ? "on" : "off");
 		wlr_output_state_finish(&state);
@@ -18493,7 +18626,7 @@ static void screen_set(struct zt_server *server, bool on) {
 	}
 	wlr_log(WLR_INFO, "screen %s", on ? "on" : "off");
 	if (glance) {
-		glance_start(server);
+		glance_start(server, glance_night);
 	}
 	if (!on) {
 		/* locked as it goes dark (lock() itself runs as it comes back on,

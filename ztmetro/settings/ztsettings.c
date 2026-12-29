@@ -127,6 +127,9 @@ enum action {
 	ACT_WIFI_SUSPEND,
 	ACT_DOUBLE_TAP,
 	ACT_GLANCE,		/* the glance screen while the screen is off */
+	ACT_GLANCE_NIGHT,	/* and not at night */
+	ACT_GLANCE_FROM,	/* the night's hours (pickers) */
+	ACT_GLANCE_TO,
 	ACT_TILE_CLEAR,		/* the Windows 10 style's tile transparency (a slider) */
 	ACT_WIFI_CONNECT,
 	ACT_WIFI_RESCAN,
@@ -259,6 +262,8 @@ static struct {
 	bool wifi_suspend;
 	bool double_tap;	/* double tap wakes the screen and turns it off */
 	bool glance;		/* config `glance`: the time and notifications, dim, while off */
+	bool glance_night;	/* config `glance_night` FROM-TO (hours), or off */
+	int glance_from, glance_to;	/* indexes into GLANCE_FROM / GLANCE_TO */
 	int tile_alpha;		/* W10: how solid Start's tiles are over its photo, percent */
 	struct network networks[MAX_NETWORKS];
 	int n_networks;
@@ -312,6 +317,8 @@ static struct {
 	.lock_wall = "/usr/local/share/backgrounds/ztos/Lumia Cyan lock screens/Wallpaper_01.jpg",
 	.haptic_strength = 80,
 	.double_tap = true,
+	.glance_from = 2,	/* 23:00 */
+	.glance_to = 2,		/* 07:00 */
 	.tile_alpha = 78,
 	.haptic_group = { 100, 100, 100, 100, 100, 100 },
 	.quick = { 0, 1, 2, 3, 4, 5, 7, 8 },
@@ -668,6 +675,13 @@ static int hub_tab;
 /* The list picker that is open, by its action; 0 when none is. */
 static int open_picker;
 
+/* the glance screen's night: off from one of these hours to one of those */
+#define N_GLANCE_HOURS 6
+static const int GLANCE_FROM[N_GLANCE_HOURS] = { 21, 22, 23, 0, 1, 2 };
+static const char *const GLANCE_FROM_NAMES[N_GLANCE_HOURS] = { "21:00", "22:00", "23:00", "00:00", "01:00", "02:00" };
+static const int GLANCE_TO[N_GLANCE_HOURS] = { 5, 6, 7, 8, 9, 10 };
+static const char *const GLANCE_TO_NAMES[N_GLANCE_HOURS] = { "05:00", "06:00", "07:00", "08:00", "09:00", "10:00" };
+
 static double picker(cairo_t *cr, double y, const char *caption, const char *const *options,
 		int count, int selected, int action) {
 	return zmc_picker(cr, y, caption, options, count, selected, open_picker == action, action);
@@ -772,6 +786,15 @@ static void config_load(void) {
 			app.double_tap = strcmp(val, "off") != 0;
 		} else if (strcmp(key, "glance") == 0) {
 			app.glance = strcmp(val, "on") == 0 || strcmp(val, "1") == 0;
+		} else if (strcmp(key, "glance_night") == 0) {
+			int from, to;
+			app.glance_night = sscanf(val, "%d-%d", &from, &to) == 2;
+			if (app.glance_night) {
+				for (int i = 0; i < N_GLANCE_HOURS; i++) {
+					if (GLANCE_FROM[i] == from) app.glance_from = i;
+					if (GLANCE_TO[i] == to) app.glance_to = i;
+				}
+			}
 		} else if (strcmp(key, "tile_alpha") == 0) {
 			app.tile_alpha = atoi(val);
 			if (app.tile_alpha < 20 || app.tile_alpha > 100) app.tile_alpha = 78;
@@ -1200,7 +1223,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 29 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 30 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1245,6 +1268,12 @@ static void config_save(void) {
 	snprintf(keys[25 + N_HAPTIC_GROUPS].value, 32, "%s", app.double_tap ? "on" : "off");
 	keys[26 + N_HAPTIC_GROUPS].key = "tile_alpha";
 	snprintf(keys[26 + N_HAPTIC_GROUPS].value, 32, "%d", app.tile_alpha);
+	keys[29 + N_HAPTIC_GROUPS].key = "glance_night";
+	if (app.glance_night) {
+		snprintf(keys[29 + N_HAPTIC_GROUPS].value, 32, "%d-%d", GLANCE_FROM[app.glance_from], GLANCE_TO[app.glance_to]);
+	} else {
+		snprintf(keys[29 + N_HAPTIC_GROUPS].value, 32, "off");
+	}
 	keys[28 + N_HAPTIC_GROUPS].key = "glance";
 	snprintf(keys[28 + N_HAPTIC_GROUPS].value, 32, "%s", app.glance ? "on" : "off");
 	keys[27 + N_HAPTIC_GROUPS].key = "autocorrect";
@@ -2636,6 +2665,13 @@ static double draw_display(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	y += zmc_text(cr, "The time and notifications, dim, while the screen is off. It uses some battery.",
 		FONT_REGULAR, 13, MARGIN, y - 6, zmc.width - 2 * MARGIN) + 12;
+	if (app.glance) {
+		y = zmc_switch(cr, y, "Turn it off at night", app.glance_night, ACT_GLANCE_NIGHT);
+		if (app.glance_night) {
+			y = picker(cr, y, "Off from", GLANCE_FROM_NAMES, N_GLANCE_HOURS, app.glance_from, ACT_GLANCE_FROM);
+			y = picker(cr, y, "Back on at", GLANCE_TO_NAMES, N_GLANCE_HOURS, app.glance_to, ACT_GLANCE_TO);
+		}
+	}
 	/* the shell sizes itself to the panel (360 points across); this is a step either side */
 	static const char *const scales[] = { "Compact", "Standard", "Large" };
 	y = picker(cr, y, "Display scaling", scales, 3, app.scale_idx, ACT_SCALE_CYCLE);
@@ -4065,7 +4101,7 @@ static bool is_picker(int action) {
 	switch (action) {
 	case ACT_TIMEOUT_CYCLE: case ACT_SCALE_CYCLE: case ACT_NAV_SIZE_CYCLE:
 	case ACT_NETWORK_MODE: case ACT_COMP_ALGO_CYCLE: case ACT_PERF_PROFILE: case ACT_IB_MODE: case ACT_IB_ENGINE:
-	case ACT_RINGTONE: case ACT_VIBE_PATTERN:
+	case ACT_RINGTONE: case ACT_VIBE_PATTERN: case ACT_GLANCE_FROM: case ACT_GLANCE_TO:
 	case ACT_TICKLE_BATTERY: case ACT_TICKLE_CHARGING: case ACT_TICKLE_SAVER:
 	case ACT_DEV_MENU_SPEED: case ACT_APN_AUTH: case ACT_DATE_REGION: case ACT_DATE_LANG:
 		return true;
@@ -4352,6 +4388,18 @@ static void activate(int action, int arg) {
 		}
 		app.wifi_on = !app.wifi_on;
 		wifi_refresh(app.wifi_on ? "sleep 3" : NULL);
+		break;
+	case ACT_GLANCE_NIGHT:
+		app.glance_night = !app.glance_night;
+		config_save();
+		break;
+	case ACT_GLANCE_FROM:
+		app.glance_from = arg;
+		config_save();
+		break;
+	case ACT_GLANCE_TO:
+		app.glance_to = arg;
+		config_save();
 		break;
 	case ACT_GLANCE:
 		app.glance = !app.glance;
