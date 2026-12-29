@@ -526,7 +526,18 @@ struct zt_tablet_device {
 	double x, y;	/* the tool's place, 0-1 across the panel */
 };
 
-enum shell_style { STYLE_METRO, STYLE_DOTMATRIX };
+enum shell_style { STYLE_METRO, STYLE_DOTMATRIX, STYLE_W10 };
+/* Its word in the config and in ZTRF_SHELL_STYLE: metro, dotmatrix, w10.
+ * W10 is Metro with the later phone's look (Start's photo behind see-through
+ * tiles, the action centre's quick actions): the same shell otherwise, so
+ * it and Metro change into each other without the session starting again. */
+static const char *style_word(int style) {
+	return style == STYLE_DOTMATRIX ? "dotmatrix" : style == STYLE_W10 ? "w10" : "metro";
+}
+static int style_of(const char *word) {
+	return !strcmp(word, "dotmatrix") || !strcmp(word, "1") ? STYLE_DOTMATRIX :
+		!strcmp(word, "w10") || !strcmp(word, "windows10") ? STYLE_W10 : STYLE_METRO;
+}
 enum shell_theme { THEME_DARK, THEME_LIGHT };	/* Metro's light/dark (SDK Z_THEME_*); DotMatrix ignores it */
 /* The shell's style, for the drawing helpers that have no server to ask:
  * under DotMatrix their text and glyphs come out as dots. */
@@ -1394,6 +1405,14 @@ struct zt_server {
 };
 
 /* ztRetrofit (see "ztRetrofit: the shell's styles") */
+#define W10_TILE_ALPHA	0.78	/* W10: a tile's colour over Start's photo (the phone's tile transparency) */
+#define W10_WALL_DIM	0.30	/* and the theme's black over the photo itself */
+#define W10_WALL_DIM_LIGHT 0.15	/* (white, in the light theme) */
+#define W10_GUTTER	0.012	/* of the width between tiles: tighter than Metro's 0.02 */
+static bool start_land(struct zt_server *server);
+static bool w10_on(struct zt_server *server) {
+	return server->style == STYLE_W10;
+}
 static bool retro_on(struct zt_server *server);
 static void retro_setup(struct zt_server *server);
 static void retro_apps(struct zt_server *server);
@@ -5178,8 +5197,7 @@ static void load_config(struct zt_server *server) {
 		} else if (strcmp(key, "style") == 0) {
 			/* ztRetrofit's look: metro (Start), dotmatrix (ZrnDotMatrix).
 			 * The session runs in one; this is the one the next starts in */
-			server->style_config = strcmp(value, "dotmatrix") == 0 || strcmp(value, "1") == 0 ?
-				STYLE_DOTMATRIX : STYLE_METRO;
+			server->style_config = style_of(value);
 		} else if (strcmp(key, "dotmatrix_palette") == 0) {
 			int n = isdigit((unsigned char)value[0]) ? atoi(value) : dm_palette_index(value);
 			server->dm_palette = n < 0 || n >= DM_PALETTES ? 0 : n;
@@ -5482,7 +5500,7 @@ static void place_tiles(struct zt_server *server) {
 		server->units = server->units_cfg + DESK_UNITS_MORE > MAX_UNITS ? MAX_UNITS :
 			server->units_cfg + DESK_UNITS_MORE;
 	}
-	double gutter = round(server->width * 0.02);
+	double gutter = round(server->width * (w10_on(server) ? W10_GUTTER : 0.02));
 	double margin = 2 * gutter;
 	double unit = (server->width - 2 * margin - (server->units - 1) * gutter) / server->units;
 	bool *taken = calloc(MAX_UNITS * MAX_TILES * 2, sizeof(bool));
@@ -5933,7 +5951,7 @@ static void wall_under(struct zt_server *server, const float model[16], double t
 		return;
 	}
 	struct zt_layer *w = &server->wall_layer;
-	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th) {
+	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th || w10_on(server)) {
 		return;
 	}
 	/* The photo is one picture behind all the tiles: a band above the screen
@@ -5954,6 +5972,34 @@ static void wall_under(struct zt_server *server, const float model[16], double t
 	quad(server, GL_TEXTURE_2D, w->tex, model, alpha, true, true,
 		(float)(tw * s / w->tw), (float)(th * s / w->th));
 	server->uv_off[0] = server->uv_off[1] = 0;
+}
+
+/* W10: Start's photo behind the whole of Start, the tiles see-through over
+ * it; it rides at WALL_PARALLAX of the scroll, as Metro's does in the tiles,
+ * a little darkened so the tiles' white names read on a bright one. */
+static void w10_wall_draw(struct zt_server *server, float page_dx) {
+	struct zt_layer *w = &server->wall_layer;
+	if (!w10_on(server) || server->wall_h <= 0 || !w->tex || !w->tw || !w->th || start_land(server)) {
+		return;
+	}
+	double vw = view_w(server), vh = view_h(server);
+	double margin = server->height * WALL_MARGIN;
+	double travel = server->scroll * WALL_PARALLAX, most = server->wall_h - vh - margin;
+	travel = travel < 0 ? 0 : travel > most ? (most > 0 ? most : 0) : travel;
+	double py = margin + travel, max = server->wall_h - vh;
+	py = py < 0 ? 0 : py > max ? (max > 0 ? max : 0) : py;
+	float m[16];
+	mat_identity(m);
+	mat_translate(m, page_dx, 0);
+	mat_scale(m, (float)vw, (float)vh);
+	double s = server->scale;
+	server->uv_off[0] = 0;
+	server->uv_off[1] = (float)(py * s / w->th);
+	quad(server, GL_TEXTURE_2D, w->tex, m, 1.0f, true, true,
+		(float)(vw * s / w->tw), (float)(vh * s / w->th));
+	server->uv_off[0] = server->uv_off[1] = 0;
+	float dim = shell_light(server) ? W10_WALL_DIM_LIGHT : W10_WALL_DIM;
+	quad(server, GL_TEXTURE_2D, shell_bg_tex(server), m, dim, false, false, 1.0f, 1.0f);
 }
 
 static double text_width(const char *text, const char *font, double size);
@@ -6113,7 +6159,11 @@ static void draw_tile(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
-	if (server->wall_h > 0) {
+	if (w10_on(server) && server->wall_h > 0) {
+		/* W10: the tile's colour, the photo behind showing through it */
+		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
+			(t->color & 0xff) / 255.0, W10_TILE_ALPHA);
+	} else if (server->wall_h > 0) {
 		/* a window onto Start's photo (wall_under), darkened a little */
 		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
 	} else {
@@ -6245,7 +6295,10 @@ static void draw_tile_back(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
-	if (server->wall_h > 0) {
+	if (w10_on(server) && server->wall_h > 0) {
+		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
+			(t->color & 0xff) / 255.0, W10_TILE_ALPHA);
+	} else if (server->wall_h > 0) {
 		cairo_set_source_rgba(cr, 0, 0, 0, WALL_TINT);
 	} else {
 		set_rgb(cr, t->color);
@@ -9542,7 +9595,7 @@ static int clock_tick(void *data) {
 static void shade_tile_rect(struct zt_server *server, int index, double *x, double *y,
 		double *w, double *h) {
 	*w = (server->width - 2 * SHADE_SIDE - 3 * SHADE_GAP) / 4.0;
-	*h = round(*w * 0.66);		/* the quick actions are about 3:2 */
+	*h = round(*w * (w10_on(server) ? 0.80 : 0.66));	/* the quick actions are about 3:2 (W10: taller) */
 	*x = SHADE_SIDE + (index % 4) * (*w + SHADE_GAP);
 	*y = SHADE_TOP + (index / 4) * (*h + SHADE_GAP);
 }
@@ -9647,10 +9700,20 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 	} else {
 		cairo_set_source_rgb(cr, 0.122, 0.122, 0.122);
 	}
+	if (w10_on(server) && !on) {
+		/* W10: the off ones a lighter grey than Metro's, on the darker panel */
+		if (light) cairo_set_source_rgb(cr, 0.84, 0.84, 0.84);
+		else cairo_set_source_rgb(cr, 0.20, 0.20, 0.20);
+	}
 	cairo_rectangle(cr, 0, 0, w, h);
 	cairo_fill(cr);
-	/* glyph in the top left corner, label along the bottom left */
+	/* glyph in the top left corner, label along the bottom left; W10: the
+	 * glyph in the middle of the upper part, the label centred under it */
 	double ink = light && !on ? 0 : 1;
+	cairo_save(cr);
+	if (w10_on(server)) {
+		cairo_translate(cr, w / 2.0 - 19, h * 0.40 - 17);
+	}
 	cairo_set_source_rgba(cr, ink, ink, ink, missing ? 0.3 : 1.0);
 	if (q == Q_WIFI) {
 		draw_wifi(cr, 8, 8 + 17, 17, 3, ink, ink, ink);	/* white glyph on the tile's accent/grey */
@@ -9698,6 +9761,17 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 		snprintf(label, sizeof(label), "BRIGHTNESS %d%%", server->shade_brightness);
 	} else {
 		snprintf(label, sizeof(label), "%s", QUICK[q].label);
+	}
+	cairo_restore(cr);
+	if (w10_on(server)) {
+		/* in words, not capitals: "Wi-Fi", "Airplane mode" */
+		for (int k = 1; label[k]; k++) {
+			label[k] = (char)tolower((unsigned char)label[k]);
+		}
+		if (!strcmp(label, "Wi-fi")) label[3] = 'F';
+		cairo_set_source_rgba(cr, ink, ink, ink, missing ? 0.3 : 1.0);
+		draw_text(cr, label, FONT_REGULAR, 9.5, 2, h - 18, w - 4, 0, true);
+		return;
 	}
 	draw_text(cr, label, FONT_SEMIBOLD, 7.6, 7, h - 15, w - 10, 0, false);
 }
@@ -9878,6 +9952,7 @@ static uint64_t shade_tile_sig(struct zt_server *server, int i, double w, double
 	s = s * 31 + (uint64_t)dots() * 2 + (uint64_t)retro_on(server);
 	s = s * 31 + (uint64_t)(w * 64) * 7 + (uint64_t)(h * 64);
 	s = s * 31 + (uint64_t)(server->scale * 1000);
+	s = s * 31 + (uint64_t)server->style;
 	return s | 1;
 }
 
@@ -10043,10 +10118,14 @@ static void draw_shade(struct zt_server *server) {
 	bool desk_entry = server->desk_shade_entry >= 0;	/* desk: an entry's data, nothing else under it */
 	set_rgb(cr, shell_fg_color(server));
 	if (!desk_entry) {
+	bool w10 = w10_on(server);
+	const char *clear = w10 ? "Clear all" : "CLEAR ALL", *all = w10 ? "All settings" : "ALL SETTINGS";
+	const char *lf = w10 ? FONT_REGULAR : FONT_SEMIBOLD;
+	double ls = w10 ? 12.5 : 10;
 	draw_icon(cr, "close", 14 + 5, links + 7, 10);
-	draw_text(cr, "CLEAR ALL", FONT_SEMIBOLD, 10, 14 + 18, links, 0, 0, false);
-	double settings_w = text_width("ALL SETTINGS", FONT_SEMIBOLD, 10);
-	draw_text(cr, "ALL SETTINGS", FONT_SEMIBOLD, 10, server->width - 14 - settings_w, links, 0, 0, false);
+	draw_text(cr, clear, lf, ls, 14 + 18, links - (w10 ? 1 : 0), 0, 0, false);
+	double settings_w = text_width(all, lf, ls);
+	draw_text(cr, all, lf, ls, server->width - 14 - settings_w, links - (w10 ? 1 : 0), 0, 0, false);
 	draw_icon(cr, "gear", server->width - 14 - settings_w - 12, links + 7, 12);
 	}
 
@@ -17529,21 +17608,30 @@ static void retro_setup(struct zt_server *server);
  * the apps go with the display and come back in the new style). */
 static void style_restart_idle(void *data) {
 	struct zt_server *server = data;
-	wlr_log(WLR_INFO, "ztRetrofit: the session starts again in the %s style",
-		server->style_config == STYLE_DOTMATRIX ? "DotMatrix" : "Metro");
+	wlr_log(WLR_INFO, "ztRetrofit: the session starts again in the %s style", style_word(server->style_config));
 	wl_display_terminate(server->wl_display);
+}
+
+/* Metro and W10 into each other: the config (already kept) read again, as
+ * the settings app's change is, which lays Start out in the new look */
+static void w10_switch(struct zt_server *server, int style) {
+	(void)server;
+	(void)style;
+	kill(getpid(), SIGHUP);
 }
 
 static void style_switch(struct zt_server *server, int style) {
 	server->style_config = style;
-	config_keep_text("style", style == STYLE_DOTMATRIX ? "dotmatrix" : "metro");
-	if (style != server->style) {
+	config_keep_text("style", style_word(style));
+	if (style != server->style && style != STYLE_DOTMATRIX && server->style != STYLE_DOTMATRIX) {
+		w10_switch(server, style);	/* Metro and W10: the same shell, another look */
+	} else if (style != server->style) {
 		wl_event_loop_add_idle(server->loop, style_restart_idle, server);
 	}
 }
 
 static void retro_style(void *data, const char *name) {
-	style_switch(data, strcmp(name, "dotmatrix") == 0 ? STYLE_DOTMATRIX : STYLE_METRO);
+	style_switch(data, style_of(name));
 }
 
 static int retro_timer_fired(void *data) {
@@ -21023,7 +21111,7 @@ static void ctl_command(struct zt_server *server, char *line) {
 		home_reset(server);
 	} else if (strncmp(line, "style ", 6) == 0) {
 		/* ztRetrofit's look: style metro | style dotmatrix (the session restarts) */
-		style_switch(server, strcmp(line + 6, "dotmatrix") == 0 ? STYLE_DOTMATRIX : STYLE_METRO);
+		style_switch(server, style_of(line + 6));
 	} else if (strcmp(line, "applist") == 0) {
 		if (!server->shown && !server->locked) page_go(server, 1.0f, 0.0f);
 	} else if (strcmp(line, "close_front") == 0) {
@@ -25846,6 +25934,7 @@ static void render_frame(struct zt_server *server) {
 			/* the cover-flow's black stage, under it all on its side */
 			cf_stage_draw(server, page_dx);
 		}
+		w10_wall_draw(server, page_dx);
 		/* landscape beside the cover-flow: the tiles keep to their side
 		 * (not while turning: a band is then no upright rectangle) */
 		struct scissor_state tiles_ss;
@@ -27232,10 +27321,19 @@ static int reload(int signal_number, void *data) {
 	int ring_before = server->ring_volume;
 	int theme = server->theme;
 	load_config(server);
+	bool restyled = false;
 	if (server->style_config != server->style) {
-		/* the settings app chose the other style: the session starts again */
-		style_switch(server, server->style_config);
-		return 0;
+		if (server->style_config == STYLE_DOTMATRIX || server->style == STYLE_DOTMATRIX) {
+			/* the settings app chose the other style: the session starts again */
+			style_switch(server, server->style_config);
+			return 0;
+		}
+		/* Metro and W10: the look changes here, the tiles laid out again below */
+		server->style = server->style_config;
+		setenv("ZTRF_SHELL_STYLE", style_word(server->style), 1);
+		wlr_log(WLR_INFO, "ztRetrofit: now the %s style", style_word(server->style));
+		memset(server->shade_tile_sig, 0, sizeof(server->shade_tile_sig));
+		restyled = true;
 	}
 	rot_tell_sensor(server);	/* `rotation` or `rotation_lock` may have changed */
 	if (ring_before > 0 && server->ring_volume == 0) hap(server, HAP_TAP, HG_SYSTEM);
@@ -27323,6 +27421,9 @@ static int reload(int signal_number, void *data) {
 			}
 		}
 		set_scroll(server, server->scroll);
+		if (restyled) {
+			draw_shade(server);	/* (its quick actions are W10's or Metro's) */
+		}
 		if (accent != server->accent || theme != server->theme) {
 			load_apps(server);	/* the list's squares are the accent colour, its names the theme's */
 			memset(server->cf_band_of, 0, sizeof(server->cf_band_of));	/* (the cards' icons: the accent) */
@@ -27575,9 +27676,9 @@ int main(int argc, char *argv[]) {
 	 * the config as ZTRF_SHELL_STYLE; every app started from here inherits it.
 	 * The two styles never meet: changing it starts the session again. */
 	const char *style = getenv("ZTRF_SHELL_STYLE");
-	server.style = style ? (strcmp(style, "dotmatrix") == 0 ? STYLE_DOTMATRIX : STYLE_METRO) : server.style_config;
-	setenv("ZTRF_SHELL_STYLE", server.style == STYLE_DOTMATRIX ? "dotmatrix" : "metro", 1);
-	wlr_log(WLR_INFO, "ztRetrofit: the %s style", server.style == STYLE_DOTMATRIX ? "DotMatrix" : "Metro");
+	server.style = style ? style_of(style) : server.style_config;
+	setenv("ZTRF_SHELL_STYLE", style_word(server.style), 1);
+	wlr_log(WLR_INFO, "ztRetrofit: the %s style", style_word(server.style));
 	const char *scale = getenv("ZTMETRO_SCALE");
 	if (scale) {
 		server.scale = strtof(scale, NULL);

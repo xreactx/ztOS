@@ -117,7 +117,7 @@ enum action {
 	ACT_BT_MENU,		/* an item of a held device's menu */
 	ACT_BT_MENU_CLOSE,
 	ACT_COLUMNS,
-	ACT_STYLE,		/* arg: the shell's style, 0 Metro, 1 DotMatrix */
+	ACT_STYLE,		/* arg: the shell's style, 0 Metro, 1 DotMatrix, 2 Windows 10 */
 	ACT_THEME,		/* arg: Metro's theme, 0 dark, 1 light */
 	ACT_FROST,		/* the frosted diffusion switch, toggled */
 	ACT_HAPTICS,
@@ -236,7 +236,7 @@ static struct {
 	char start_wall[256], lock_wall[256];	/* the photos, or "" */
 	int wall_target;			/* 0 both, 1 Start, 2 lock screen */
 	int columns;
-	int style;				/* ztRetrofit's look: 0 Metro, 1 DotMatrix */
+	int style;				/* ztRetrofit's look: 0 Metro, 1 DotMatrix, 2 Windows 10 */
 	int theme;				/* Metro theme: 0 dark (ZMC_THEME_DARK), 1 light */
 	int frost;				/* config `frost`: the frosted diffusion of the shell's and the apps' bars, 1 on */
 	bool haptics;
@@ -700,7 +700,8 @@ static void config_load(void) {
         } else if (strcmp(key, "columns") == 0) {
 			app.columns = atoi(val);
 		} else if (strcmp(key, "style") == 0) {
-			app.style = strcmp(val, "dotmatrix") == 0 || strcmp(val, "1") == 0;
+			app.style = strcmp(val, "dotmatrix") == 0 || strcmp(val, "1") == 0 ? 1 :
+				strcmp(val, "w10") == 0 || strcmp(val, "windows10") == 0 ? 2 : 0;
 		} else if (strcmp(key, "theme") == 0) {
 			app.theme = strcmp(val, "light") == 0 || strcmp(val, "1") == 0;
 		} else if (strcmp(key, "frost") == 0) {
@@ -1080,7 +1081,7 @@ static void config_save(void) {
 	keys[20 + N_HAPTIC_GROUPS].key = "display_size";
 	snprintf(keys[20 + N_HAPTIC_GROUPS].value, 32, "%s", sizes[app.scale_idx]);
 	keys[21 + N_HAPTIC_GROUPS].key = "style";
-	snprintf(keys[21 + N_HAPTIC_GROUPS].value, 32, "%s", app.style ? "dotmatrix" : "metro");
+	snprintf(keys[21 + N_HAPTIC_GROUPS].value, 32, "%s", app.style == 1 ? "dotmatrix" : app.style == 2 ? "w10" : "metro");
 	keys[22 + N_HAPTIC_GROUPS].key = "dotmatrix_palette";
 	snprintf(keys[22 + N_HAPTIC_GROUPS].value, 32, "%s", dm_palette_names[app.palette]);
 	keys[23 + N_HAPTIC_GROUPS].key = "theme";
@@ -2377,10 +2378,12 @@ static double draw_theme(cairo_t *cr) {
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, "Shell style", FONT_REGULAR, 13.5, MARGIN, y, 0);
 	y += 24;
-	static const char *const styles[] = { "Metro", "DotMatrix" };
-	for (int k = 0; k < 2; k++) {
-		double btn_w = (zmc.width - 2 * MARGIN - gap) / 2.0;
-		double bx = MARGIN + k * (btn_w + gap);
+	static const char *const styles[] = { "Metro", "Windows 10", "DotMatrix" };
+	static const int style_of_button[] = { 0, 2, 1 };
+	for (int b = 0; b < 3; b++) {
+		int k = style_of_button[b];
+		double btn_w = (zmc.width - 2 * MARGIN - 2 * gap) / 3.0;
+		double bx = MARGIN + b * (btn_w + gap);
 		if (app.style == k) {
 			zmc_set_rgb(cr, ACCENTS[app.accent].color);
 		} else {
@@ -2389,12 +2392,12 @@ static double draw_theme(cairo_t *cr) {
 		cairo_rectangle(cr, bx, y, btn_w, 36);
 		cairo_fill(cr);
 		cairo_set_source_rgb(cr, 1, 1, 1);
-		zmc_text(cr, styles[k], FONT_REGULAR, 13, bx + 10, y + 9, 0);
+		zmc_text(cr, styles[b], FONT_REGULAR, 13, bx + 10, y + 9, 0);
 		zmc_add_hit(bx, y, btn_w, 36, ACT_STYLE, k);
 	}
-	/* the two never share a screen: the whole session starts again */
+	/* DotMatrix never shares a screen: the whole session starts again */
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-	zmc_text(cr, "Changing it restarts the shell and closes open apps", FONT_REGULAR, 12, MARGIN, y + 42, zmc.width - 2 * MARGIN);
+	zmc_text(cr, "DotMatrix restarts the shell and closes open apps", FONT_REGULAR, 12, MARGIN, y + 42, zmc.width - 2 * MARGIN);
 	y += 20;
 	return draw_wall_row(cr, y + 60);	/* under the style row (36 high, 24 below) */
 }
