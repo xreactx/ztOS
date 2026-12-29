@@ -7194,8 +7194,10 @@ static void board_open(struct zt_server *server) {
 	 * light the shell's own: a light grey cell with a dark grey letter (the
 	 * lit ones are the accent with white in both) */
 	bool light = shell_light(server);
+	bool w10 = w10_on(server);
+	static bool drawn_w10;
 	if (!server->board_layer.tex || server->board_drawn_accent != (unsigned)server->accent ||
-			server->board_drawn_light != light ||
+			server->board_drawn_light != light || drawn_w10 != w10 ||
 			memcmp(server->board_live, server->board_drawn, sizeof(server->board_live))) {
 		cairo_t *cr;
 		double pitch = side + ZB_GAP;
@@ -7203,6 +7205,36 @@ static void board_open(struct zt_server *server) {
 		for (int i = 0; i < ZB_CELLS; i++) {
 			double x = BOARD_MARGIN + (i % ZB_COLS) * pitch, top = (i / ZB_COLS) * pitch;
 			bool has = server->board_live[i];
+			if (w10) {
+				/* Windows 10's: no squares, the letter alone in the middle of
+				 * its place, in the theme's ink, faint where no app starts */
+				if (has) {
+					set_rgb(cr, shell_fg_color(server));
+				} else {
+					double k = light ? 0.72 : 0.32;
+					cairo_set_source_rgb(cr, k, k, k);
+				}
+				if (i < 27) {
+					char text[2] = { zb_letter(i), 0 };
+					draw_text(cr, text, FONT_SEMILIGHT, ZB_FONT * 1.15, x, top, side, side, true);
+				} else {
+					double gr = 13, cx = x + side / 2, cy = top + side / 2;
+					cairo_new_path(cr);
+					cairo_set_line_width(cr, 1.5);
+					cairo_arc(cr, cx, cy, gr, 0, 2 * M_PI);
+					cairo_stroke(cr);
+					cairo_save(cr);
+					cairo_translate(cr, cx, cy);
+					cairo_scale(cr, 0.45, 1);
+					cairo_arc(cr, 0, 0, gr, 0, 2 * M_PI);
+					cairo_restore(cr);
+					cairo_stroke(cr);
+					cairo_move_to(cr, cx - gr, cy);
+					cairo_line_to(cr, cx + gr, cy);
+					cairo_stroke(cr);
+				}
+				continue;
+			}
 			if (has) {
 				set_rgb(cr, server->accent);
 			} else if (light) {
@@ -7238,6 +7270,7 @@ static void board_open(struct zt_server *server) {
 		memcpy(server->board_drawn, server->board_live, sizeof(server->board_live));
 		server->board_drawn_accent = (unsigned)server->accent;
 		server->board_drawn_light = light;
+		drawn_w10 = w10;
 	}
 	server->list_v = 0;
 	motion_lease(now_ms() + (uint32_t)(zb_delay(ZB_CELLS - 1) + ZB_RB_IN_MS));	/* as for any other animation */
@@ -11337,8 +11370,13 @@ static void draw_osk(struct zt_server *server) {
 		 * base, lighter keys, the theme's ink on them (latched and pressed keys
 		 * are the accent with white in both) */
 		bool light = shell_light(server);
+		/* Windows 10's is flatter: a dark grey base, the keys a little
+		 * lighter, the gaps between them hardly there */
+		bool w10 = w10_on(server);
 		if (light) {
-			cairo_set_source_rgb(bcr, 0.80, 0.80, 0.80);
+			cairo_set_source_rgb(bcr, w10 ? 0.86 : 0.80, w10 ? 0.86 : 0.80, w10 ? 0.86 : 0.80);
+		} else if (w10) {
+			cairo_set_source_rgb(bcr, 0.09, 0.09, 0.09);
 		} else {
 			cairo_set_source_rgb(bcr, 0, 0, 0);
 		}
@@ -11354,9 +11392,11 @@ static void draw_osk(struct zt_server *server) {
 				set_rgb(bcr, server->accent);
 			} else if (letter) {
 				if (light) cairo_set_source_rgb(bcr, 0.96, 0.96, 0.96);
+				else if (w10) cairo_set_source_rgb(bcr, 0.17, 0.17, 0.17);
 				else cairo_set_source_rgb(bcr, 0.2, 0.2, 0.2);
 			} else {
 				if (light) cairo_set_source_rgb(bcr, 0.88, 0.88, 0.88);
+				else if (w10) cairo_set_source_rgb(bcr, 0.12, 0.12, 0.12);
 				else cairo_set_source_rgb(bcr, 0.12, 0.12, 0.12);
 			}
 			cairo_rectangle(bcr, key->x, key->y, key->w, key->h);
@@ -11436,6 +11476,7 @@ static void draw_osk(struct zt_server *server) {
     }
     /* The corner dot stays small; its invisible touch target is larger. */
     if (light) set_rgb(cr, shell_bg_color(server));
+    else if (w10_on(server)) cairo_set_source_rgb(cr, 0.09, 0.09, 0.09);	/* (W10's base) */
     else cairo_set_source_rgb(cr, 0, 0, 0);
     cairo_arc(cr, osk_dot_x(server), osk_dot_y(server), 10, 0, 2 * M_PI);
     cairo_fill(cr);
@@ -16770,6 +16811,63 @@ static void draw_volume(struct zt_server *server) {
 	cairo_paint(cr);
 	char text[16];
 	int level = server->volume_is_media ? server->volume : server->ring_volume;
+	if (w10_on(server)) {
+		/* Windows 10's: a speaker, what it is the volume of and the level
+		 * at the right, and a slider under them with its thumb */
+		double W = area_w(server);
+		cairo_set_source_rgb(cr, ink, ink, ink);
+		cairo_new_path(cr);
+		double sx = 16, sy = 21;	/* the speaker, its middle at (sx + 6, sy) */
+		cairo_move_to(cr, sx, sy - 3.5);
+		cairo_line_to(cr, sx + 4, sy - 3.5);
+		cairo_line_to(cr, sx + 9, sy - 8);
+		cairo_line_to(cr, sx + 9, sy + 8);
+		cairo_line_to(cr, sx + 4, sy + 3.5);
+		cairo_line_to(cr, sx, sy + 3.5);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		cairo_set_line_width(cr, 1.5);
+		if (level > 0) {
+			cairo_new_path(cr);
+			cairo_arc(cr, sx + 9, sy, 5, -0.9, 0.9);
+			cairo_stroke(cr);
+			if (level > VOLUME_MAX / 2) {
+				cairo_new_path(cr);
+				cairo_arc(cr, sx + 9, sy, 9.5, -0.9, 0.9);
+				cairo_stroke(cr);
+			}
+		} else {
+			cairo_move_to(cr, sx + 13, sy - 4);
+			cairo_line_to(cr, sx + 21, sy + 4);
+			cairo_move_to(cr, sx + 21, sy - 4);
+			cairo_line_to(cr, sx + 13, sy + 4);
+			cairo_stroke(cr);
+		}
+		draw_text(cr, server->volume_is_media ? "Media volume" : (level ? "Ringer" : "Vibrate"), FONT_REGULAR, 14,
+			46, 12, 0, 0, false);
+		snprintf(text, sizeof(text), "%d", level);
+		double tw = text_width(text, FONT_SEMIBOLD, 14);
+		draw_text(cr, text, FONT_SEMIBOLD, 14, W - 16 - tw, 12, 0, 0, false);
+		double x0 = 16, x1 = W - 16, ty = VOLUME_H - 16;
+		double tx = x0 + (x1 - x0) * level / (double)VOLUME_MAX;
+		cairo_set_source_rgb(cr, track, track, track);
+		cairo_rectangle(cr, x0, ty - 1.5, x1 - x0, 3);
+		cairo_fill(cr);
+		set_rgb(cr, server->accent);
+		cairo_rectangle(cr, x0, ty - 1.5, tx - x0, 3);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, ink, ink, ink);
+		double r = 4, bx = tx - 4, by = ty - 10, bw = 8, bh = 20;
+		if (bx < x0 - 4) bx = x0 - 4;
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, bx + bw - r, by + r, r, -M_PI / 2, 0);
+		cairo_arc(cr, bx + bw - r, by + bh - r, r, 0, M_PI / 2);
+		cairo_arc(cr, bx + r, by + bh - r, r, M_PI / 2, M_PI);
+		cairo_arc(cr, bx + r, by + r, r, M_PI, 3 * M_PI / 2);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		goto below;
+	}
 	snprintf(text, sizeof(text), "%02d/%d", level, VOLUME_MAX);
 	cairo_set_source_rgb(cr, ink, ink, ink);
 	draw_text(cr, text, FONT_SEMILIGHT, 26, 16, 8, 0, 0, false);
@@ -16781,6 +16879,7 @@ static void draw_volume(struct zt_server *server) {
 	set_rgb(cr, server->accent);
 	cairo_rectangle(cr, 16, VOLUME_H - 9, (area_w(server) - 32) * level / (double)VOLUME_MAX, 3);
 	cairo_fill(cr);
+below:
 	if (server->media) {
 		/* What is playing, as the phone has it under the volume: the track
 		 * and who it is by, and to the right back, play or pause, on. */
@@ -16809,7 +16908,7 @@ static void draw_volume(struct zt_server *server) {
 	draw_text(cr, where, FONT_REGULAR, 13.5, 40, oy + 13, area_w(server) - 40 - 96, 0, false);
 	if (n_out > 1) {
 		set_rgb(cr, server->accent);
-		draw_text(cr, "change ›", FONT_SEMIBOLD, 13.5, area_w(server) - 16 - 70, oy + 13, 70, 0, false);
+		draw_text(cr, w10_on(server) ? "Change" : "change ›", FONT_SEMIBOLD, 13.5, area_w(server) - 16 - 70, oy + 13, 70, 0, false);
 	}
 	zt_buffer_show(server, &server->volume_layer, buffer, cr, area_w(server), height);
 }
@@ -27748,6 +27847,7 @@ static int reload(int signal_number, void *data) {
 		setenv("ZTRF_SHELL_STYLE", style_word(server->style), 1);
 		wlr_log(WLR_INFO, "ztRetrofit: now the %s style", style_word(server->style));
 		memset(server->shade_tile_sig, 0, sizeof(server->shade_tile_sig));
+		server->osk_base_dirty = true;	/* (the keyboard is W10's or Metro's) */
 		restyled = true;
 	}
 	rot_tell_sensor(server);	/* `rotation` or `rotation_lock` may have changed */
@@ -27977,6 +28077,14 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 	draw_splash(server);
 	g_dump_name = "sensorhub_fail";
 	draw_sensorhub_fail(server);
+	g_dump_name = "applist";
+	load_apps(server);
+	if (server->n_items) {
+		g_dump_name = "board";
+		board_open(server);
+	}
+	g_dump_name = "volume";
+	draw_volume(server);
 	g_dump_name = "poweroff-restart";
 	draw_poweroff_restart(server);
 	g_dump_name = "shade";
