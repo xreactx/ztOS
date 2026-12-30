@@ -1322,7 +1322,7 @@ struct zt_server {
 	bool menu_open;		/* a row was held: pin to Start, or unpin */
 	int menu_item;
 	bool menu_unpin;
-	int menu_rows;		/* pin (and, for an SDK app, uninstall) */
+	int menu_rows;		/* pin, rename, and uninstall when it can be */
 	bool menu_confirm;	/* "uninstall" was tapped once: the next tap does it */
 	enum app_uninstall_kind menu_remove_kind;
 	char menu_remove_target[160];
@@ -1358,6 +1358,10 @@ struct zt_server {
 	char folder_name[48];
 	char qr_to[32], qr_who[48], qr_said[200], qr_text[480];
 	struct zt_layer qr_layer;
+	/* an app being renamed from the list's menu (rn_open) */
+	bool rn_on;
+	char rn_id[128], rn_path[768], rn_cmd[256], rn_was[96], rn_text[96];
+	struct zt_layer rn_layer;
 	bool reach;		/* asked for */
 	float reach_t;		/* 0..1, on its way */
 	bool reach_scope;	/* drawing the view now (the bars are not moved) */
@@ -15666,6 +15670,9 @@ static void box_shift_next(struct zt_server *server) {
 	if (server->folder_naming) {
 		size_t len = strlen(server->folder_name);
 		want = len == 0 || server->folder_name[len - 1] == ' ';
+	} else if (server->rn_on) {
+		size_t len = strlen(server->rn_text);
+		want = len == 0 || server->rn_text[len - 1] == ' ';
 	} else if (server->qr_on) {
 		const char *t = server->qr_text;
 		size_t len = strlen(t);
@@ -15752,6 +15759,184 @@ static void qr_touch(struct zt_server *server, double x, double y) {
 		return;
 	}
 	qr_close(server);
+}
+
+/* ---- renaming an app (Windows 10 Mobile has none; Start's folders do) --------
+ *
+ * "rename" in a row's menu in the app list opens a box at the top with the
+ * keyboard, the app's name in it. SAVE (or enter) keeps what is typed: in
+ * ~/.config/ztmetro/app-names ("ENTRY.desktop<TAB>name"), which ztapps puts
+ * over the entry's own Name when it makes the list, and on its tiles. An empty
+ * box gives the app its own name back. Back, or a tap elsewhere: unchanged. */
+#define RN_H		120
+#define RN_SAVE_W	72
+
+static void rn_draw(struct zt_server *server) {
+	double W = area_w(server);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, W, RN_H, &cr);
+	set_rgb(cr, server->accent);
+	cairo_paint(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_text(cr, "rename", FONT_SEMIBOLD, 15, 16, 10, W - 32, 0, false);
+	draw_text(cr, server->rn_was, FONT_REGULAR, 13, 16, 32, W - 32, 0, false);
+	double bx = 12, by = 62, bw = W - 24 - RN_SAVE_W - 8, bh = 44;
+	cairo_rectangle(cr, bx, by, bw, bh);
+	cairo_fill(cr);
+	if (!server->rn_text[0]) {
+		cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
+		draw_text(cr, "its own name", FONT_REGULAR, 18, bx + 8, by + 10, bw - 16, 0, false);
+	} else {
+		cairo_set_source_rgb(cr, 0, 0, 0);
+		draw_text(cr, server->rn_text, FONT_REGULAR, 18, bx + 8, by + 10, bw - 16, 0, false);
+	}
+	double cx = bx + 8 + fmin(text_width(server->rn_text, FONT_REGULAR, 18), bw - 18) + 1;
+	set_rgb(cr, server->accent);
+	cairo_rectangle(cr, cx, by + 9, 2, bh - 18);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	double sx = W - 12 - RN_SAVE_W;
+	cairo_set_line_width(cr, 2);
+	cairo_rectangle(cr, sx + 1, by + 1, RN_SAVE_W - 2, bh - 2);
+	cairo_stroke(cr);
+	double lw = text_width("SAVE", FONT_SEMIBOLD, 11);
+	draw_text(cr, "SAVE", FONT_SEMIBOLD, 11, sx + (RN_SAVE_W - lw) / 2, by + bh / 2 - 8, 0, 0, false);
+	zt_buffer_show(server, &server->rn_layer, buffer, cr, W, RN_H);
+}
+
+/* the entry's own Name (its [Desktop Entry] group's), or "" */
+static void rn_own_name(const char *path, char *out, size_t size) {
+	out[0] = 0;
+	FILE *f = path[0] ? fopen(path, "r") : NULL;
+	char line[512];
+	bool main_group = false;
+	while (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (line[0] == '[') { main_group = strcmp(line, "[Desktop Entry]") == 0; continue; }
+		if (main_group && strncmp(line, "Name=", 5) == 0) { snprintf(out, size, "%s", line + 5); break; }
+	}
+	if (f) fclose(f);
+}
+
+static void rn_open(struct zt_server *server, int item) {
+	if (item < 0 || item >= server->n_items || server->corner_on) return;
+	struct app_item *it = &server->items[item];
+	const char *base = strrchr(it->desktop_path, '/');
+	if (!base || !base[1]) return;	/* (nothing to give the name to) */
+	snprintf(server->rn_id, sizeof(server->rn_id), "%s", base + 1);
+	snprintf(server->rn_path, sizeof(server->rn_path), "%s", it->desktop_path);
+	snprintf(server->rn_cmd, sizeof(server->rn_cmd), "%s", it->command);
+	snprintf(server->rn_was, sizeof(server->rn_was), "%s", it->name);
+	snprintf(server->rn_text, sizeof(server->rn_text), "%s", it->name);
+	server->rn_on = true;
+	rn_draw(server);
+	server->osk_terminal = false;
+	osk_show(server, true);
+	box_shift_next(server);
+	damage(server);
+}
+
+static void rn_close(struct zt_server *server) {
+	if (!server->rn_on) return;
+	server->rn_on = false;
+	server->osk_shift = false;	/* (its own Shift is not left on) */
+	server->osk_base_dirty = true;
+	osk_show(server, false);
+	damage(server);
+}
+
+static void rn_save(struct zt_server *server) {
+	char *name = server->rn_text;
+	size_t len = strlen(name);
+	while (len > 0 && name[len - 1] == ' ') name[--len] = 0;
+	while (*name == ' ') name++;
+	for (char *c = name; *c; c++) if (*c == '|' || *c == '\t' || *c == '\n') *c = ' ';
+	char own[96];
+	rn_own_name(server->rn_path, own, sizeof(own));
+	bool reset = !*name || !strcmp(name, own);
+	/* the file again, this app's line taken out, and put back if it has one */
+	char dir[512], path[600], tmp[620], line[512];
+	const char *home = getenv("HOME");
+	snprintf(dir, sizeof(dir), "%s/.config/ztmetro", home ? home : "");
+	mkdir(dir, 0755);
+	snprintf(path, sizeof(path), "%s/app-names", dir);
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *in = fopen(path, "r"), *out = fopen(tmp, "w");
+	if (!out) {
+		if (in) fclose(in);
+		rn_close(server);
+		return;
+	}
+	size_t idlen = strlen(server->rn_id);
+	while (in && fgets(line, sizeof(line), in)) {
+		if (!strncmp(line, server->rn_id, idlen) && line[idlen] == '\t') continue;
+		fputs(line, out);
+	}
+	if (in) fclose(in);
+	if (!reset) fprintf(out, "%s\t%s\n", server->rn_id, name);
+	if (fclose(out) != 0 || rename(tmp, path) != 0) unlink(tmp);
+	/* its tiles, on Start and in folders, take the name too */
+	const char *label = reset ? (own[0] ? own : server->rn_was) : name;
+	bool tiles = false;
+	for (int i = 0; i < server->n_tiles; i++) {
+		struct tile *t = &server->tiles[i];
+		if (!strcmp(t->command, server->rn_cmd)) {
+			snprintf(t->label, sizeof(t->label), "%s", label);
+			draw_tile(server, i);
+			tiles = true;
+		}
+	}
+	for (int f = 0; f < MAX_FOLDERS; f++) {
+		for (int k = 0; k < server->folders[f].n; k++) {
+			struct folder_member *m = &server->folders[f].m[k];
+			if (!strcmp(m->command, server->rn_cmd)) {
+				snprintf(m->label, sizeof(m->label), "%s", label);
+				tiles = true;
+			}
+		}
+	}
+	if (tiles) save_tiles(server);
+	hap(server, HAP_CLICK, HG_TILES);
+	wlr_log(WLR_INFO, "app list: an app %s", reset ? "has its own name again" : "renamed");
+	rn_close(server);
+}
+
+static void rn_key(struct zt_server *server, struct osk_key *key) {
+	char *name = server->rn_text;
+	size_t len = strlen(name);
+	if (key->keycode == KEY_BACKSPACE) {
+		while (len > 0 && ((unsigned char)name[len - 1] & 0xc0) == 0x80) len--;
+		name[len > 0 ? len - 1 : 0] = 0;
+	} else if (key->keycode == KEY_ENTER) {
+		rn_save(server);
+		return;
+	} else if (key->keycode == KEY_SPACE) {
+		if (len + 1 < sizeof(server->rn_text)) {
+			name[len] = ' ';
+			name[len + 1] = 0;
+		}
+	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->rn_text)) {
+		bool cap = server->osk_shift;
+		strcat(name, key->label);
+		if (cap && !key->label[1] && key->label[0] >= 'a' && key->label[0] <= 'z') {
+			name[len] = (char)(name[len] - 'a' + 'A');	/* (the letter just typed) */
+		}
+	} else {
+		return;
+	}
+	rn_draw(server);
+	damage(server);
+}
+
+/* a finger on the screen while it is open (not the keyboard or the bar):
+ * SAVE keeps the name; the rest of the box nothing; anywhere else leaves it */
+static void rn_touch(struct zt_server *server, double x, double y) {
+	double W = area_w(server);
+	if (y < RN_H) {
+		if (x >= W - 12 - RN_SAVE_W && y >= 62) rn_save(server);
+		return;
+	}
+	rn_close(server);
 }
 
 static void shade_activate(struct zt_server *server, int index) {
@@ -16200,7 +16385,7 @@ static int swipe_decode(struct zt_server *server, int out[3]) {
 
 /* whether a finger drawn from this key may be a swipe */
 static bool swipe_allowed(struct zt_server *server, int index) {
-	if (!server->swipe_on || server->qr_on || server->folder_naming || !server->osk_visible || !osk_sugg_on(server) || server->osk_symbols ||
+	if (!server->swipe_on || server->qr_on || server->rn_on || server->folder_naming || !server->osk_visible || !osk_sugg_on(server) || server->osk_symbols ||
 			server->osk_emoji || server->osk_ctrl || server->osk_alt || server->auth_active ||
 			index < 0 || index >= server->n_keys) return false;
 	struct osk_key *key = &server->keys[index];
@@ -16834,6 +17019,12 @@ static void osk_activate(struct zt_server *server, int index) {
 	}
 	if (server->folder_naming && key->action == ACT_CHAR) {
 		folder_name_key(server, key);
+		server->osk_ctrl = server->osk_alt = false;
+		box_shift_next(server);
+		return;
+	}
+	if (server->rn_on && key->action == ACT_CHAR) {
+		rn_key(server, key);
 		server->osk_ctrl = server->osk_alt = false;
 		box_shift_next(server);
 		return;
@@ -17759,11 +17950,14 @@ static void menu_draw(struct zt_server *server) {
 	draw_text(cr, server->menu_unpin ? "unpin from start" : "pin to start", FONT_SEMILIGHT, 24,
 		list_margin(server) + 6, 14, 0, 0, false);
 	if (server->menu_rows > 1) {
+		draw_text(cr, "rename", FONT_SEMILIGHT, 24, list_margin(server) + 6, MENU_H + 14, 0, 0, false);
+	}
+	if (server->menu_rows > 2) {
 		if (server->menu_confirm) {
 			set_rgb(cr, server->accent);
 		}
 		draw_text(cr, server->menu_confirm ? "tap again to uninstall" : "uninstall", FONT_SEMILIGHT, 24,
-			list_margin(server) + 6, MENU_H + 14, 0, 0, false);
+			list_margin(server) + 6, 2 * MENU_H + 14, 0, 0, false);
 	}
 	zt_buffer_show(server, &server->menu_layer, buffer, cr, area_w(server), h);
 }
@@ -17773,7 +17967,9 @@ static void menu_show(struct zt_server *server, int index) {
 	server->menu_unpin = tile_of(server, server->items[index].command) >= 0;
 	server->menu_remove_target[0] = 0;
 	server->menu_remove_kind = item_uninstall_target(&server->items[index], server->menu_remove_target);
-	server->menu_rows = server->menu_remove_kind != APP_REMOVE_NONE ? 2 : 1;
+	/* pin; rename (an app with an entry to name); uninstall, if it can be */
+	server->menu_rows = server->items[index].desktop_path[0] ? 2 : 1;
+	if (server->menu_remove_kind != APP_REMOVE_NONE) server->menu_rows = 3;
 	server->menu_confirm = false;
 	menu_draw(server);
 	server->menu_open = true;
@@ -18649,6 +18845,10 @@ static void nav_activate(struct zt_server *server, int index) {
 	}
 	if (server->qr_on) {
 		qr_close(server);	/* any button: the reply goes unsent */
+		if (index == NAV_BACK) return;
+	}
+	if (server->rn_on) {
+		rn_close(server);	/* any button: the name stays as it was */
 		if (index == NAV_BACK) return;
 	}
 	if (index == NAV_SEARCH && server->osk_visible) {
@@ -21616,6 +21816,12 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_NONE;
 		return;
 	}
+	if (server->rn_on && py < server->height - NAV_H &&
+			!(server->osk_visible && y >= osk_top(server))) {
+		rn_touch(server, x - area_x(server), y);
+		p->role = ROLE_NONE;
+		return;
+	}
 	if (server->toast_y > 0.5f && y < TOAST_H && in_area) {
 		/* a finger on a notification's banner puts it away, and opens it
 		 * if its sender can (behind the lock, it stays in the list) */
@@ -22875,7 +23081,13 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		}
 		if (!cancelled && !p->moved && server->menu_open) {
 			float top = menu_top(server);
-			if (p->y >= top + MENU_H && p->y < top + menu_h(server)) {
+			if (p->y >= top + MENU_H && p->y < top + 2 * MENU_H && server->menu_rows > 1) {
+				hap(server, HAP_TAP, HG_TILES);
+				int item = server->menu_item;
+				menu_hide(server);
+				rn_open(server, item);
+				break;
+			} else if (p->y >= top + 2 * MENU_H && p->y < top + menu_h(server)) {
 				/* uninstall: asked once, done on the second tap */
 				hap(server, HAP_TAP, HG_TILES);
 				if (!server->menu_confirm) {
@@ -29902,6 +30114,9 @@ static void render_frame(struct zt_server *server) {
 	}
 	if (server->qr_on && server->qr_layer.tex) {
 		layer_draw(server, &server->qr_layer, area_x(server), 0, 1.0f);
+	}
+	if (server->rn_on && server->rn_layer.tex) {
+		layer_draw(server, &server->rn_layer, area_x(server), 0, 1.0f);
 	}
 	if (server->dialog_y > 1.0f - (float)server->dialog_h && server->dialog_layer.tex) {
 		float t = (server->dialog_y + (float)server->dialog_h) / (float)server->dialog_h;

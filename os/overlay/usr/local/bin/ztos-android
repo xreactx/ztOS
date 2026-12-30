@@ -133,7 +133,7 @@ def resource_strings(data):
                              chunk_strings(type_pool), chunk_strings(key_pool)))
         pos += size
 
-    resolved = {}
+    resolved, references = {}, {}
     for base, end, package_id, type_offset, types, _ in packages:
         pos = base + struct.unpack_from('<H', data, base+2)[0]
         while pos + 8 <= end:
@@ -156,11 +156,20 @@ def resource_strings(data):
                         if entry_flags & 1 or entry_size < 8: continue
                         value_type = data[entry+entry_size+3]
                         value_data = struct.unpack_from('<I', data, entry+entry_size+4)[0]
+                        resource_id = (package_id << 24) | (type_id << 16) | index
                         if value_type == 3 and value_data < len(global_strings):
-                            resource_id = (package_id << 24) | (type_id << 16) | index
                             if default or resource_id not in resolved:
                                 resolved[resource_id] = global_strings[value_data]
+                        elif value_type == 1 and (default or resource_id not in references):
+                            # @string/app_name pointing at another string (F-Droid's label)
+                            references[resource_id] = value_data
             pos += size
+    for resource_id, target in references.items():
+        for _ in range(8):
+            if target in resolved or target not in references: break
+            target = references[target]
+        if resource_id not in resolved and target in resolved:
+            resolved[resource_id] = resolved[target]
     return resolved
 
 
@@ -461,8 +470,9 @@ def stage_apk(path, pending=False, runtime=None):
     return destination, metadata
 
 
-def install(path, runtime='atl'):
+def install(path, runtime='atl', name=None):
     destination, metadata = stage_apk(path, runtime=runtime)
+    if name: metadata['name'] = name
     metadata['apk'] = str(destination)
     metadata['runtime'] = runtime
     with destination.open('rb') as source:
@@ -724,7 +734,8 @@ def main():
             staged, metadata = stage_apk(args.apk, pending=True)
             try:
                 subprocess.run(['ztos-waydroid-launch', '--install', str(staged)], check=True)
-                metadata = install(staged, runtime)
+                # the staged copy's file name is no name for the app
+                metadata = install(staged, runtime, metadata['name'])
             finally:
                 staged.unlink(missing_ok=True)
         else:

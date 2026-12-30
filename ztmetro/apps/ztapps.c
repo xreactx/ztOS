@@ -774,9 +774,34 @@ static void desktop_read(const char *dir, const char *file) {
 static const char *app_dirs[8];
 static int n_app_dirs;
 
+/* Names the user gave apps (the list's "rename", in the shell):
+ * ~/.config/ztmetro/app-names, "ENTRY.desktop<TAB>name" lines. Read on every
+ * scan; the file changing is a change like an app's. */
+static char names_dir[512], names_path[600];
+
+static void names_apply(void) {
+	FILE *f = fopen(names_path, "r");
+	char line[512];
+	while (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *tab = strchr(line, '\t');
+		if (!tab || !tab[1]) continue;
+		*tab = 0;
+		for (int i = 0; i < n_apps; i++) {
+			if (strcmp(apps[i].id, line) == 0) {
+				snprintf(apps[i].name, sizeof(apps[i].name), "%s", tab + 1);
+				for (char *c = apps[i].name; *c; c++) if (*c == '|') *c = '/';
+			}
+		}
+	}
+	if (f) fclose(f);
+}
+
 static void dirs_init(void) {
 	static char user[512], flat_user[512];
 	const char *home = getenv("HOME");
+	snprintf(names_dir, sizeof(names_dir), "%s/.config/ztmetro", home ? home : "");
+	snprintf(names_path, sizeof(names_path), "%s/app-names", names_dir);
 	snprintf(user, sizeof(user), "%s/.local/share/applications", home ? home : "");
 	snprintf(flat_user, sizeof(flat_user), "%s/.local/share/flatpak/exports/share/applications", home ? home : "");
 	app_dirs[n_app_dirs++] = user;
@@ -809,6 +834,9 @@ static void wait_for_change(void) {
 		sleep(PERIOD_S);
 		return;
 	}
+	if (fd >= 0 && inotify_add_watch(fd, names_dir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE) < 0) {
+		/* (no folder yet: a rename makes it, the next pass finds it) */
+	}
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
 	if (poll(&pfd, 1, PERIOD_S * 1000) > 0) {
 		/* an install writes several files: let them all land, then scan once */
@@ -830,6 +858,13 @@ static uint64_t dirs_stamp(void) {
 			stamp = (stamp ^ (uint64_t)st.st_mtim.tv_nsec) * 1099511628211ull;
 			stamp = (stamp ^ (uint64_t)st.st_nlink) * 1099511628211ull;
 		}
+	}
+	struct stat st;
+	if (stat(names_path, &st) == 0) {
+		stamp = (stamp ^ (uint64_t)st.st_mtim.tv_sec) * 1099511628211ull;
+		stamp = (stamp ^ (uint64_t)st.st_mtim.tv_nsec) * 1099511628211ull;
+	} else {
+		stamp = (stamp ^ 1) * 1099511628211ull;
 	}
 	return stamp;
 }
@@ -897,6 +932,7 @@ static bool scan(bool print) {
 			closedir(dir);
 		}
 	}
+	names_apply();
 	qsort(apps, (size_t)n_apps, sizeof(apps[0]), app_cmp);
 	/* the same thing offered twice under one name is listed once */
 	int kept = 0;
