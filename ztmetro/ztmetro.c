@@ -15657,6 +15657,25 @@ static void qr_draw(struct zt_server *server) {
 	zt_buffer_show(server, &server->qr_layer, buffer, cr, W, QR_H);
 }
 
+/* The shell's own text boxes (a folder's name, a quick reply): Shift comes
+ * on by itself where a capital is due, and goes off after the next letter;
+ * tapping Shift turns it off for that one. A folder's name: every word. A
+ * reply: its start, and after . ! or ? */
+static void box_shift_next(struct zt_server *server) {
+	bool want = false;
+	if (server->folder_naming) {
+		size_t len = strlen(server->folder_name);
+		want = len == 0 || server->folder_name[len - 1] == ' ';
+	} else if (server->qr_on) {
+		const char *t = server->qr_text;
+		size_t len = strlen(t);
+		want = len == 0 || (len >= 2 && t[len - 1] == ' ' && strchr(".!?", t[len - 2]));
+	}
+	if (server->osk_shift != want) server->osk_base_dirty = true;
+	server->osk_shift = want;
+	if (server->osk_visible) draw_osk(server);
+}
+
 static void qr_open(struct zt_server *server, int i) {
 	if (server->corner_on) return;	/* (Apps Corner: no texts from here) */
 	snprintf(server->qr_to, sizeof(server->qr_to), "%s", server->notes[i].reply);
@@ -15668,6 +15687,7 @@ static void qr_open(struct zt_server *server, int i) {
 	qr_draw(server);
 	server->osk_terminal = false;
 	osk_show(server, true);
+	box_shift_next(server);
 	wlr_log(WLR_INFO, "quick reply: open");
 	damage(server);
 }
@@ -15676,6 +15696,8 @@ static void qr_close(struct zt_server *server) {
 	if (!server->qr_on) return;
 	server->qr_on = false;
 	explicit_bzero(server->qr_text, sizeof(server->qr_text));
+	server->osk_shift = false;	/* (its own Shift is not left on) */
+	server->osk_base_dirty = true;
 	osk_show(server, false);
 	damage(server);
 }
@@ -15707,8 +15729,8 @@ static void qr_key(struct zt_server *server, struct osk_key *key) {
 			server->qr_text[len + 1] = 0;
 		}
 	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->qr_text)) {
-		/* (the first letter of the reply, and after a full stop, capitalised) */
-		bool cap = len == 0 || (len >= 2 && server->qr_text[len - 1] == ' ' && strchr(".!?", server->qr_text[len - 2]));
+		/* (Shift, which comes on by itself where a capital is due: qr_shift_next) */
+		bool cap = server->osk_shift;
 		size_t at = strlen(server->qr_text);
 		strcat(server->qr_text, key->label);
 		if (cap && !key->label[1] && key->label[0] >= 'a' && key->label[0] <= 'z') {
@@ -16812,14 +16834,14 @@ static void osk_activate(struct zt_server *server, int index) {
 	}
 	if (server->folder_naming && key->action == ACT_CHAR) {
 		folder_name_key(server, key);
-		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
-		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
+		server->osk_ctrl = server->osk_alt = false;
+		box_shift_next(server);
 		return;
 	}
 	if (server->qr_on && key->action == ACT_CHAR) {
 		qr_key(server, key);
-		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
-		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
+		server->osk_ctrl = server->osk_alt = false;
+		box_shift_next(server);
 		return;
 	}
 	if (server->hyper && key->action == ACT_CHAR) {
@@ -18243,6 +18265,8 @@ static void folder_open_at(struct zt_server *server, int index) {
 static void folder_name_done(struct zt_server *server) {
 	if (!server->folder_naming) return;
 	server->folder_naming = false;
+	server->osk_shift = false;	/* (its own Shift is not left on) */
+	server->osk_base_dirty = true;
 	osk_show(server, false);
 	int index = server->folder_open;
 	char *name = server->folder_name;
@@ -18268,6 +18292,7 @@ static void folder_name_begin(struct zt_server *server) {
 	server->folder_naming = true;
 	server->osk_terminal = false;
 	osk_show(server, true);
+	box_shift_next(server);
 	hap(server, HAP_TAP, HG_TILES);
 	folder_draw(server);
 	damage(server);
@@ -18288,10 +18313,10 @@ static void folder_name_key(struct zt_server *server, struct osk_key *key) {
 			name[len + 1] = 0;
 		}
 	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->folder_name)) {
-		bool cap = len == 0;
+		bool cap = server->osk_shift;
 		strcat(name, key->label);
 		if (cap && !key->label[1] && key->label[0] >= 'a' && key->label[0] <= 'z') {
-			name[0] = (char)(name[0] - 'a' + 'A');
+			name[len] = (char)(name[len] - 'a' + 'A');	/* (the letter just typed) */
 		}
 	} else {
 		return;
