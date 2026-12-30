@@ -340,9 +340,9 @@ step "adding Android (Waydroid and the recipe for its image)"
 W=$R/usr/share/ztos-waydroid
 rm -rf "$W"; install -d "$W"
 for f in install.sh strip-image.sh patch-vendor.sh patch-composer.py patch-init-wake-alarm.py prune-missing-services.py waydroid.cfg network.py recover.sh \
-		audio-recover.py launch.sh power.sh ztos-waydroid-boot README.md \
+		audio-recover.py viewsync.py launch.sh power.sh ztos-waydroid-boot README.md \
 		ztos-waydroid-network.service ztos-waydroid-session.service ztos-waydroid-boot.service \
-		ztos-waydroid-audio-reconnect.service; do
+		ztos-waydroid-audio-reconnect.service ztos-android-sync.path ztos-android-sync.service; do
 	[ -e "$SRC/android/waydroid/$f" ] && cpin "$SRC/android/waydroid/$f" "$W/"
 done
 install -Dm755 "$SRC/android/waydroid/ztos-waydroid-images" "$R/usr/lib/ztos/ztos-waydroid-images"

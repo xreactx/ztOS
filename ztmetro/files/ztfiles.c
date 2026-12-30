@@ -39,7 +39,7 @@
 enum page { P_LIST, P_INSTALL, P_NAME, P_DETAILS, P_PLACES };
 enum action { ACT_NONE, ACT_ITEM, ACT_MENU, ACT_CANCEL, ACT_INSTALL_DONE, ACT_UP, ACT_NEW, ACT_SELECT, ACT_SELECT_END,
 	ACT_ALL, ACT_MOVE, ACT_COPY, ACT_DELETE, ACT_PUT, ACT_PUT_NOT, ACT_STOP, ACT_NAME, ACT_NAME_DONE, ACT_PLACES,
-	ACT_PLACE, ACT_HIDDEN, ACT_SORT, ACT_EMPTY, ACT_CHOOSE, ACT_FILTER, ACT_RESTORE };
+	ACT_PLACE, ACT_HIDDEN, ACT_SORT, ACT_EMPTY, ACT_CHOOSE, ACT_FILTER, ACT_RESTORE, ACT_INSTALL_OPEN };
 enum menu_kind { MENU_NONE, MENU_OPEN, MENU_APK_INSTALL, MENU_ITEM, MENU_TRASHED, MENU_FOR_GOOD, MENU_EMPTY, MENU_REPLACE };
 
 struct file_item {
@@ -68,6 +68,8 @@ static int share_item = -1;	/* "share": ztshare's list (Messaging, Android apps)
 static enum menu_kind menu;
 static pid_t job = -1;
 static int job_status;
+/* the app being installed (from ztos-android inspect), for "open NAME" when it is in */
+static char inst_package[256], inst_name[128], inst_runtime[16];
 static bool job_done, job_ok;
 static uint32_t progress_started;
 
@@ -398,6 +400,7 @@ static void menu_open_file(const char *path) {
 }
 
 static void child_start_install(const char *path) {
+	inst_package[0] = 0; inst_runtime[0] = 0;
 	job = fork();
 	if (job == 0) {
 		int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
@@ -439,6 +442,7 @@ static void child_start_runtime_install(const char *path, const char *runtime, b
 	if (remember) {
 		runtime_default_save(runtime);
 	}
+	snprintf(inst_runtime, sizeof(inst_runtime), "%s", runtime);
 	job = fork();
 	if (job == 0) {
 		int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
@@ -475,6 +479,13 @@ static void child_start_inspect(const char *path) {
 		return;
 	}
 	result[strcspn(result, "\r\n")] = 0;
+	inst_package[0] = inst_name[0] = 0;
+	char *tab1 = strchr(result, '\t'), *tab2 = tab1 ? strchr(tab1 + 1, '\t') : NULL;
+	if (tab1 && tab2) {
+		snprintf(inst_package, sizeof(inst_package), "%.*s", (int)(tab1 - result), result);
+		snprintf(inst_name, sizeof(inst_name), "%.*s", (int)(tab2 - tab1 - 1), tab1 + 1);
+		if (!inst_name[0]) snprintf(inst_name, sizeof(inst_name), "%s", inst_package);
+	}
 	char *last = strrchr(result, '\t');
 	bool installed = last && strcmp(last + 1, "installed") == 0;
 	if (installed) {
@@ -513,6 +524,25 @@ static void launch_android(bool share) {
 			if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
 			if (share) execlp("ztshare", "ztshare", selected, (char *)NULL);
 			else execlp("ztos-android", "ztos-android", "view", selected, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+/* The app just installed, started as its tile would be (ztos-android launch),
+ * left to run on its own. */
+static void install_open(void) {
+	if (!inst_package[0]) return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (fork() == 0) {
+			setsid();
+			int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+			if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); }
+			if (inst_runtime[0]) execlp("ztos-android", "ztos-android", "launch", inst_package, "--runtime", inst_runtime, (char *)NULL);
+			else execlp("ztos-android", "ztos-android", "launch", inst_package, (char *)NULL);
 			_exit(127);
 		}
 		_exit(0);
@@ -903,6 +933,12 @@ static double render(cairo_t *cr, int page) {
 			zmc_fg(cr);
 			zmc_text(cr, job_ok ? "installed" : "installation failed", FONT_REGULAR, 18, 16, 250, 0);
 			zmc_button(cr, 16, 300, zmc.width - 32, "done", ACT_INSTALL_DONE, 0);
+			if (job_ok && inst_package[0]) {
+				char label[160];
+				snprintf(label, sizeof(label), "open %s", inst_name);
+				zmc_button(cr, 16, 356, zmc.width - 32, label, ACT_INSTALL_OPEN, 0);
+				return 420;
+			}
 		}
 		return 360;
 	}
@@ -1018,6 +1054,7 @@ static void activate(int action, int arg) {
 	switch (action) {
 	case ACT_CANCEL: menu_close(); return;
 	case ACT_INSTALL_DONE: job_done = false; zmc_go(P_LIST, -1); return;
+	case ACT_INSTALL_OPEN: install_open(); job_done = false; zmc_go(P_LIST, -1); return;
 	case ACT_MENU: menu_chosen(arg); break;
 	case ACT_UP: go_parent(); return;
 	case ACT_NEW: name_begin(true); return;
