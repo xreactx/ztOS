@@ -873,6 +873,7 @@ struct zt_server {
 	int glance_from, glance_to;	/* config glance_night = FROM-TO (hours); -1: off */
 	double glance_goal;	/* the brightness it took the place of (BL_TABLE's goal) */
 	struct wl_event_source *glance_timer;	/* the next minute */
+	bool glance_fresh;	/* drawn anew: its one frame is due */
 	struct zt_layer lock_clock_layer, lock_note_layer;	/* the Metro lock's clock block and notification row */
 	struct zt_layer lock_media_layer;	/* what is playing, under the lock's status row (draw_lock_media) */
 	struct zt_layer lock_weather_layer;	/* the weather, in the top right under the row (draw_lock_weather) */
@@ -1953,7 +1954,9 @@ static __attribute__((unused)) void scissor_view(struct zt_server *server, int x
 
 static void damage(struct zt_server *server) {
 	server->dirty = true;
-	if (server->output && (server->screen_on || (server->glance && !server->glance_dark))) {
+	/* the glance screen: a frame only when it was drawn anew (glance_show),
+	 * not for whatever else changed behind it */
+	if (server->output && (server->screen_on || (server->glance && !server->glance_dark && server->glance_fresh))) {
 		wlr_output_schedule_frame(server->output->wlr_output);
 	}
 }
@@ -9845,6 +9848,7 @@ static void glance_draw(struct zt_server *server);
 static void lock_notes_changed(struct zt_server *server) {
 	if (server->glance) {
 		glance_draw(server);	/* its icons */
+		server->glance_fresh = true;
 		damage(server);
 	}
 	if (server->width == 0 || retro_on(server) || !server->lock_layer.tex) {
@@ -18958,6 +18962,7 @@ static void glance_dark_sync(struct zt_server *server) {
 			backlight_set((int)GLANCE_LIGHT);
 		}
 		glance_draw(server);
+		server->glance_fresh = true;
 		damage(server);
 	}
 }
@@ -18975,6 +18980,7 @@ static int glance_tick(void *data) {
 	}
 	if (!server->glance_dark) {	/* (dark: drawn as it comes back) */
 		glance_draw(server);
+		server->glance_fresh = true;
 		damage(server);
 	}
 	time_t now = time(NULL);
@@ -18983,6 +18989,12 @@ static int glance_tick(void *data) {
 }
 
 /* A frame of it alone: black, and the glance layer upright */
+/* its frame did not go out (the last one still on its way): at the next vblank */
+static void glance_again(struct zt_server *server) {
+	server->glance_fresh = true;
+	wlr_output_schedule_frame(server->output->wlr_output);
+}
+
 static void glance_render(struct zt_server *server) {
 	struct wlr_output *output = server->output->wlr_output;
 	struct wlr_output_state state;
@@ -19000,6 +19012,7 @@ static void glance_render(struct zt_server *server) {
 	}
 	if (!buffer) {
 		wlr_output_state_finish(&state);
+		glance_again(server);
 		return;
 	}
 	GLuint fbo = wlr_gles2_renderer_get_buffer_fbo(server->renderer, buffer);
@@ -19044,6 +19057,7 @@ static void glance_render(struct zt_server *server) {
 		server->output->last_submitted = buffer;
 	} else {
 		wlr_log(WLR_ERROR, "glance: output commit failed");
+		glance_again(server);
 	}
 	wlr_output_state_finish(&state);
 	server->dirty = false;
@@ -19082,6 +19096,7 @@ static void glance_start(struct zt_server *server, bool night) {
 static void glance_stop(struct zt_server *server) {
 	if (!server->glance) return;
 	server->glance = false;
+	server->glance_fresh = false;
 	if (!server->glance_night) {
 		pipe_tell("/run/ztoscsf-sensord.ctl", "glance off\n");
 	}
@@ -29056,6 +29071,17 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	struct zt_output *output = wl_container_of(listener, output, frame);
 	struct zt_server *server = output->server;
 	if (server->ftrace) fprintf(server->ftrace, "fev %.2f\n", ftrace_clock());	/* TRACE-ZWA */
+	/* The glance screen: one frame a minute, and none else. An animation left
+	 * running as the screen went off is not stepped under it, and kept asking
+	 * for a frame on every vblank: 40-odd a second all evening. */
+	if (server->glance) {
+		server->frame_wanted = false;
+		if (server->glance_fresh) {
+			server->glance_fresh = false;
+			render_frame(server);
+		}
+		return;
+	}
 	/* An app that is moving (a scroll, its own animation) gets a frame, and
 	 * its frame callback, on every vblank, not only when its commit came in
 	 * before this one: a commit just after it waited for the one after, and
