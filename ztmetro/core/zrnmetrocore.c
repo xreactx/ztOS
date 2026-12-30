@@ -1784,10 +1784,11 @@ static void cache_ensure(int scale) {
 			w10_nav_draw(cr);	/* (the page at its top: see w10_nav_set) */
 		}
 		vl_skip = false;
-		if (vl.active) {
-			if (!vl_frozen && zmc.scroll > scroll_max() && !zmc.touching && !zmc.fling) {
-				zmc.scroll = scroll_max();	/* fewer people than when it was left */
-			}
+		if (!vl_frozen && zmc.scroll > scroll_max() && !zmc.touching && !zmc.fling) {
+			/* the page got shorter under where it was scrolled to (a long list
+			 * closed, fewer people than when it was left): its end comes up to
+			 * the bottom of the screen, not black below it */
+			zmc.scroll = scroll_max();
 		}
 		if (scroll_to_end) {
 			scroll_to_end = false;

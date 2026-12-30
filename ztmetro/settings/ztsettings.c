@@ -104,6 +104,7 @@ enum action {
 	ACT_APP_SELECT = 600, ACT_APP_BACKGROUND, ACT_APP_BATCH, ACT_CORNER_APP, ACT_CORNER_START,
 	ACT_FIND_TOGGLE, ACT_FIND_WORD, ACT_FIND_SAVE, ACT_STORAGE_CLEAN,
 	ACT_DATE_AUTO = 500, ACT_DATE_FIELD, ACT_DATE_REGION, ACT_DATE_SAVE, ACT_DATE_SYNC, ACT_DATE_LANG,
+	ACT_TZ_AREA, ACT_TZ_CITY, ACT_TEMP_UNIT,
 	ACT_NONE = 0,
 	ACT_OPEN_PAGE,
 	ACT_BACK,
@@ -3450,6 +3451,165 @@ static FILE *date_pipe;
 static char date_result[4096];
 static size_t date_result_len;
 
+/* The time zone as two lists, its part of the world and then its city, from
+ * the zones installed under /usr/share/zoneinfo (UTC on its own). */
+static const char *const TZ_AREAS[] = { "Africa", "North America", "South America", "Antarctica", "Arctic",
+	"Asia", "Atlantic", "Australia", "Europe", "Indian", "Pacific", "UTC" };
+/* the folder each is in: North and South America share America/, told apart
+ * by the zone's country in zone.tab */
+static const char *const TZ_DIRS[] = { "Africa", "America", "America", "Antarctica", "Arctic",
+	"Asia", "Atlantic", "Australia", "Europe", "Indian", "Pacific", "" };
+#define TZ_SOUTH_AMERICA "AR BO BR CL CO EC FK GF GY PE PY SR UY VE"
+
+#define N_TZ_AREAS ((int)(sizeof(TZ_AREAS) / sizeof(TZ_AREAS[0])))
+#define TZ_MAX_CITIES 200
+static int tz_area = -1, tz_city = -1, tz_n;
+static char tz_raw[TZ_MAX_CITIES][64];	/* "Argentina/Buenos_Aires" */
+static char tz_shown[TZ_MAX_CITIES][64];	/* "Argentina/Buenos Aires" */
+static const char *tz_names[TZ_MAX_CITIES];
+static int tz_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+static void tz_scan(const char *dir, const char *prefix) {
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	while (d && (e = readdir(d)) && tz_n < TZ_MAX_CITIES) {
+		if (e->d_name[0] == '.') continue;
+		char path[512], name[64];
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		if (snprintf(name, sizeof(name), "%s%s", prefix, e->d_name) >= (int)sizeof(name)) continue;
+		struct stat st;
+		if (stat(path, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) {
+			if (!prefix[0]) {	/* one level down: America/Argentina/... */
+				char sub[80];
+				snprintf(sub, sizeof(sub), "%s/", name);
+				tz_scan(path, sub);
+			}
+			continue;
+		}
+		char magic[4];
+		FILE *f = fopen(path, "rb");
+		bool zone = f && fread(magic, 1, 4, f) == 4 && !memcmp(magic, "TZif", 4);
+		if (f) fclose(f);
+		if (zone) snprintf(tz_raw[tz_n++], sizeof(tz_raw[0]), "%s", name);
+	}
+	if (d) closedir(d);
+}
+
+/* the cities of TZ_AREAS[area], sorted, and which of them `zone` is: from
+ * zone.tab (each country's zones, without the old duplicate names), else
+ * every zone file in the folder */
+static void tz_load(int area, const char *zone) {
+	tz_area = area;
+	tz_n = 0;
+	tz_city = -1;
+	if (area < 0 || area >= N_TZ_AREAS || !TZ_DIRS[area][0]) return;
+	const char *dir = TZ_DIRS[area];
+	size_t dl = strlen(dir);
+	bool split = !strcmp(dir, "America"), south = !strcmp(TZ_AREAS[area], "South America");
+	FILE *f = fopen("/usr/share/zoneinfo/zone.tab", "r");
+	char line[512];
+	while (f && fgets(line, sizeof(line), f) && tz_n < TZ_MAX_CITIES) {
+		if (line[0] == '#') continue;
+		char cc[8], coords[32], name[128];
+		if (sscanf(line, "%7s %31s %127s", cc, coords, name) != 3) continue;
+		if (strncmp(name, dir, dl) || name[dl] != '/') continue;
+		if (split && (strstr(TZ_SOUTH_AMERICA, cc) != NULL) != south) continue;
+		snprintf(tz_raw[tz_n++], sizeof(tz_raw[0]), "%s", name + dl + 1);
+	}
+	if (f) fclose(f);
+	if (!tz_n && !split) {
+		char path[128];
+		snprintf(path, sizeof(path), "/usr/share/zoneinfo/%s", dir);
+		tz_scan(path, "");
+	}
+	qsort(tz_raw, (size_t)tz_n, sizeof(tz_raw[0]), tz_cmp);
+	int kept = 0;	/* (a zone two countries share is listed once) */
+	for (int i = 0; i < tz_n; i++) {
+		if (kept && !strcmp(tz_raw[kept - 1], tz_raw[i])) continue;
+		if (kept != i) memmove(tz_raw[kept], tz_raw[i], sizeof(tz_raw[0]));
+		kept++;
+	}
+	tz_n = kept;
+	for (int i = 0; i < tz_n; i++) {
+		snprintf(tz_shown[i], sizeof(tz_shown[0]), "%s", tz_raw[i]);
+		for (char *c = tz_shown[i]; *c; c++) if (*c == '_') *c = ' ';
+		tz_names[i] = tz_shown[i];
+		if (zone && !strncmp(zone, dir, dl) && zone[dl] == '/' && !strcmp(zone + dl + 1, tz_raw[i])) tz_city = i;
+	}
+}
+
+/* the lists set to the zone the phone has */
+static void tz_from_zone(const char *zone) {
+	if (tz_area >= 0 && tz_city >= 0) {
+		char now[160];
+		snprintf(now, sizeof(now), "%s/%s", TZ_DIRS[tz_area], tz_raw[tz_city]);
+		if (!strcmp(now, zone)) return;	/* (already there) */
+	}
+	if (!zone[0] || !strcmp(zone, "UTC") || !strcmp(zone, "Etc/UTC")) {
+		tz_load(N_TZ_AREAS - 1, zone);
+		return;
+	}
+	int first = -1;
+	for (int i = 0; i < N_TZ_AREAS; i++) {
+		size_t dl = strlen(TZ_DIRS[i]);
+		if (!dl || strncmp(zone, TZ_DIRS[i], dl) || zone[dl] != '/') continue;
+		if (first < 0) first = i;
+		tz_load(i, zone);
+		if (tz_city >= 0) return;	/* (North or South: the one that lists it) */
+	}
+	tz_load(first, zone);	/* an old name, in neither list: the region at least */
+}
+
+/* Weather's degrees: ~/.config/ztmetro/weather "unit = f|c" (none: by the time
+ * zone, Fahrenheit in the United States); ztweatherd reads it at each fetch. */
+static const char *const TEMP_UNITS[] = { "Automatic (by time zone)", "Fahrenheit (\u00b0F)", "Celsius (\u00b0C)" };
+static int temp_unit = -1;
+
+static void temp_path(char *out, size_t size) {
+	const char *home = getenv("HOME");
+	snprintf(out, size, "%s/.config/ztmetro/weather", home ? home : "/tmp");
+}
+
+static void temp_load(void) {
+	char path[512], line[256];
+	temp_path(path, sizeof(path));
+	temp_unit = 0;
+	FILE *f = fopen(path, "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		char *eq = strchr(line, '=');
+		if (!eq) continue;
+		*eq = 0;
+		if (strcmp(trim(line), "unit")) continue;
+		char *v = trim(eq + 1);
+		temp_unit = (v[0] == 'f' || v[0] == 'F') ? 1 : (v[0] == 'c' || v[0] == 'C') ? 2 : 0;
+	}
+	if (f) fclose(f);
+}
+
+static void temp_save(int unit) {
+	char path[512], tmp[520], line[256];
+	temp_path(path, sizeof(path));
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *in = fopen(path, "r"), *out = fopen(tmp, "w");
+	if (!out) { if (in) fclose(in); return; }
+	while (in && fgets(line, sizeof(line), in)) {
+		char key[256];
+		snprintf(key, sizeof(key), "%s", line);
+		char *eq = strchr(key, '=');
+		if (eq) { *eq = 0; if (!strcmp(trim(key), "unit")) continue; }	/* (the other lines kept) */
+		fputs(line, out);
+	}
+	if (in) fclose(in);
+	if (unit == 1) fputs("unit = f\n", out);
+	else if (unit == 2) fputs("unit = c\n", out);
+	fclose(out);
+	rename(tmp, path);
+	temp_unit = unit;
+	/* the weather fetched again in these degrees (its refresh signal) */
+	if (system("pkill -USR1 -x ztweatherd 2>/dev/null") != 0) {}
+}
+
 static void date_ready(int fd, void *data) {
     ssize_t n = read(fd, date_result + date_result_len, sizeof(date_result)-1-date_result_len);
     if (n > 0) {
@@ -3464,7 +3624,10 @@ static void date_ready(int fd, void *data) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq++ = 0;
-        if (!strcmp(line, "Timezone")) snprintf(date_fields[2], sizeof(date_fields[2]), "%s", eq);
+        if (!strcmp(line, "Timezone")) {
+            snprintf(date_fields[2], sizeof(date_fields[2]), "%s", eq);
+            tz_from_zone(eq);
+        }
         else if (!strcmp(line, "Date")) snprintf(date_fields[0], sizeof(date_fields[0]), "%s", eq);
         else if (!strcmp(line, "Time")) snprintf(date_fields[1], sizeof(date_fields[1]), "%s", eq);
         else if (!strcmp(line, "NTP")) date_auto = !strcmp(eq, "yes");
@@ -3528,9 +3691,15 @@ static double draw_date(cairo_t *cr) {
         y = zmc_textbox(cr, y, "Date (YYYY-MM-DD)", date_fields[0], date_focus == 0, ACT_DATE_FIELD, 0);
         y = zmc_textbox(cr, y, "Time (HH:MM)", date_fields[1], date_focus == 1, ACT_DATE_FIELD, 1);
     }
-    y = zmc_textbox(cr, y, "Time zone", date_fields[2], date_focus == 2, ACT_DATE_FIELD, 2);
+    if (tz_area < 0 && date_fields[2][0]) tz_from_zone(date_fields[2]);
+    y = picker(cr, y, "Time zone: region", TZ_AREAS, N_TZ_AREAS, tz_area, ACT_TZ_AREA);
+    if (tz_area >= 0 && tz_n > 0) {
+        y = picker(cr, y, "Time zone: city", tz_names, tz_n, tz_city, ACT_TZ_CITY);
+    }
     y = picker(cr, y, "Display language", LANG_NAMES, 11, date_lang, ACT_DATE_LANG);
     y = picker(cr, y, "Regional formats", DATE_REGIONS, 11, date_selected, ACT_DATE_REGION);
+    if (temp_unit < 0) temp_load();
+    y = picker(cr, y, "Weather temperature", TEMP_UNITS, 3, temp_unit, ACT_TEMP_UNIT);
     y = zmc_textbox(cr, y, "NTP servers", date_fields[3], date_focus == 3, ACT_DATE_FIELD, 3);
     y = zmc_entry(cr, y, "sync now", date_synced ? "Time synchronized" : "Request time from your NTP server",
         ACT_DATE_SYNC, 0);
@@ -4386,6 +4555,7 @@ static bool is_picker(int action) {
 	case ACT_RINGTONE: case ACT_VIBE_PATTERN: case ACT_GLANCE_FROM: case ACT_GLANCE_TO:
 	case ACT_TICKLE_BATTERY: case ACT_TICKLE_CHARGING: case ACT_TICKLE_SAVER:
 	case ACT_DEV_MENU_SPEED: case ACT_APN_AUTH: case ACT_DATE_REGION: case ACT_DATE_LANG:
+	case ACT_TZ_AREA: case ACT_TZ_CITY: case ACT_TEMP_UNIT:
 		return true;
 	}
 	return action >= ACT_QUICK_SLOT && action <= ACT_QUICK_LAST;
@@ -4465,6 +4635,24 @@ static void activate(int action, int arg) {
             static const char *const pools[] = { "us", "uk", "lk", "lk", "in", "de", "fr", "jp", "au", "cn", "" };
             snprintf(date_fields[3], sizeof(date_fields[3]), "%s%spool.ntp.org", pools[arg], pools[arg][0] ? "." : "");
         }
+        break;
+    case ACT_TZ_AREA:
+        if (!date_pipe && arg >= 0 && arg < N_TZ_AREAS && arg != tz_area) {
+            tz_load(arg, NULL);
+            /* UTC is a zone itself; elsewhere, a city is chosen next */
+            if (!TZ_DIRS[arg][0]) snprintf(date_fields[2], sizeof(date_fields[2]), "UTC");
+            snprintf(date_note, sizeof(date_note), "%s", tz_n ? "Now choose a city, then tap save" : "Tap save to apply");
+        }
+        break;
+    case ACT_TZ_CITY:
+        if (!date_pipe && tz_area >= 0 && arg >= 0 && arg < tz_n) {
+            tz_city = arg;
+            snprintf(date_fields[2], sizeof(date_fields[2]), "%s/%s", TZ_DIRS[tz_area], tz_raw[arg]);
+            snprintf(date_note, sizeof(date_note), "Tap save to apply %s", tz_shown[arg]);
+        }
+        break;
+    case ACT_TEMP_UNIT:
+        if (arg >= 0 && arg < 3) temp_save(arg);
         break;
     case ACT_DATE_LANG:
         if (!date_pipe && arg >= 0 && arg < 11 && arg != date_lang) {
