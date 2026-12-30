@@ -1934,6 +1934,34 @@ int main(int argc, char **argv) {
 		send_draft(); puts(note);
 		return strncmp(note, "Test send:", 10) != 0;
 	}
+	if (argc == 4 && !strcmp(argv[1], "--send")) {
+		/* the shell's quick reply: one text to one number, sent and kept as
+		 * Messaging's own are, with no window */
+		char digits[32], flat[2 * MAX_TEXT + 8];
+		if (to_digits(argv[2], digits, sizeof(digits)) != 1 || !argv[3][0] || strlen(argv[3]) > MAX_TEXT) return 1;
+		size_t o = 0;
+		for (const char *c = argv[3]; *c && o + 3 < sizeof(flat); c++) {
+			if (*c == '\n' || *c == '\r' || *c == '\t' || *c == '\\') {
+				flat[o++] = '\\';
+				flat[o++] = *c == '\t' ? 't' : *c == '\\' ? '\\' : 'n';
+			} else {
+				flat[o++] = *c;
+			}
+		}
+		flat[o] = 0;
+		if (dry_run) {
+			fprintf(stderr, "dry-run sms %s: %zu UTF-8 bytes\n", digits, strlen(argv[3]));
+			return 0;
+		}
+		char command[2 * MAX_TEXT + 64];
+		int n = snprintf(command, sizeof(command), "smse %s %s\n", digits, flat);
+		int fd = open(MODEM_CTL, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		bool sent = fd >= 0 && n > 0 && (size_t)n < sizeof(command) && write(fd, command, (size_t)n) == n;
+		if (fd >= 0) close(fd);
+		if (!sent) return 1;
+		message_save_record("out", time(NULL), digits, flat);
+		return 0;
+	}
 	if (argc == 4 && !strcmp(argv[1], "--render")) {
 		/* made-up messages: only for looking at the pages */
 		static const struct { enum state state; int ago; const char *number, *text; } made[] = {

@@ -395,6 +395,29 @@ struct tile {
 	uint32_t next_flip_ms;
 };
 
+/* A Windows 10 folder on Start: a tile ("folder:ID") with tiles inside it,
+ * kept in the tiles file as lines of their own ending "| in ID". */
+#define MAX_FOLDERS	16
+#define FOLDER_MAX	12
+struct folder_member {
+	enum tile_size size;
+	char color_name[16], label[48], icon[72], command[256];
+};
+struct folder {
+	bool used;
+	int n;
+	struct folder_member m[FOLDER_MAX];
+};
+
+#define FOLD_HOLD_MS	900	/* held over a tile this long, it takes its place instead */
+#define FOLD_TAKE_MS	550	/* a press this long on a folder's tile takes it out */
+struct zt_server;
+static bool folder_merge(struct zt_server *server, int from, int onto);
+static void folder_tap(struct zt_server *server, double x, double y, bool held);
+static void folder_close(struct zt_server *server);
+struct osk_key;
+static void folder_name_key(struct zt_server *server, struct osk_key *key);
+
 enum app_uninstall_kind { APP_REMOVE_NONE, APP_REMOVE_SDK, APP_REMOVE_ANDROID, APP_REMOVE_PACKAGE };
 
 /* One line of the app list: an application, or the letter above a group. */
@@ -571,6 +594,7 @@ enum touch_role {
 	ROLE_SHADE,	/* dragging or interacting with the status bar shade / Action Center */
 	ROLE_MENU,	/* while the app list's menu is open */
 	ROLE_BOARD,	/* while the app list's letters are up */
+	ROLE_FOLDER,	/* while a folder is open over Start */
 	ROLE_HYPER,	/* on Hyperscan, the search over everything */
 	ROLE_RETRO,	/* on a ztRetrofit style's home (the DotMatrix launcher) */
 	ROLE_COVER,	/* on landscape Start's cover-flow (or its icon rail) */
@@ -1308,6 +1332,10 @@ struct zt_server {
 	 * as the phone's own, once Start has gone (0: none) */
 	char pending_command[256];
 	pid_t pending_pid;
+	pid_t find_pid;		/* find my phone's ring, while it rings */
+	struct wl_event_source *find_timer;
+	bool find_on;		/* config find_phone */
+	char find_word[64];	/* config find_word */
 	uint32_t loading_since;
 	struct zt_layer loading_text, loading_dot, compiling_text, compiling_bar;
 	bool android_compiling;
@@ -1315,6 +1343,33 @@ struct zt_server {
 	/* rearranging Start: one tile held up, the others standing back */
 	bool editing;
 	int edit;
+	struct folder folders[MAX_FOLDERS];
+	/* one-handed (Windows 10 Mobile's "Start screen slide down"): everything
+	 * between the bars drawn this far down, so the top is in a thumb's reach */
+	bool pic_in_tiles;	/* config start_picture = tiles (w10_full) */
+	bool night_on;		/* config night_light: the light warmer (quick action) */
+	bool quiet_on;		/* config quiet: notifications without a sound, buzz or banner */
+	bool corner_on;		/* Apps Corner (corner_set) */
+	int corner_n;
+	char corner_cmds[16][256];	/* what may start while it is on */
+	/* quick reply: a text answered in its banner's place (qr_open) */
+	bool qr_on;
+	bool folder_naming;	/* the open folder's name is being typed (folder_name) */
+	char folder_name[48];
+	char qr_to[32], qr_who[48], qr_said[200], qr_text[480];
+	struct zt_layer qr_layer;
+	bool reach;		/* asked for */
+	float reach_t;		/* 0..1, on its way */
+	bool reach_scope;	/* drawing the view now (the bars are not moved) */
+	int fold_target;	/* rearranging: the tile the held one would make a folder with, -1 */
+	struct wl_event_source *fold_timer;	/* (fold_held) */
+	uint32_t fold_since;	/* when the held one came over it */
+	int folder_open;	/* the folder tile open over Start, -1 */
+	float folder_t;		/* 0..1: how open */
+	struct zt_layer folder_layer;	/* the open folder, under the status bar to the bottom */
+	double folder_top;	/* where its panel starts in the layer, points */
+	int folder_cols;
+	double folder_cell;
 	float edit_t;
 	struct touch_point *drag_touch;
 	uint32_t reorder_ms;
@@ -1476,6 +1531,10 @@ static void pc_render(struct zt_server *server);
 static void call_end_begin(struct zt_server *server, bool close_after);
 static struct zt_toplevel *call_front(struct zt_server *server);
 static bool ringing_key(struct zt_server *server, uint32_t keycode);
+static bool find_check(struct zt_server *server, const char *text);
+static bool corner_allows(struct zt_server *server, const char *command);
+static void wd_toast(struct zt_server *server, const char *text);
+static void find_stop(struct zt_server *server);
 
 /* In a window on another desktop (scripts/dev/run-nested.sh, any machine),
  * not on a phone's own screen: the machine's backlight, radios, volume and
@@ -2940,15 +2999,24 @@ static void tone_rgb(int k, float rgb[3]);
  * and blended over black, so that is the same as a full-screen black layer
  * and a full-screen multiply drawn last, without the two extra screens of
  * pixels: on the J5's Adreno 306 each costs about 3 ms of a 16.7 ms frame. */
+#define NIGHT_K	3400	/* the night light's colour temperature, Kelvin */
 static void frame_tint(struct zt_server *server) {
 	float k = 1.0f - backlight_darkening(server->shade_brightness);
 	float rgb[3] = { 1.0f, 1.0f, 1.0f };
-	if (server->tone_k > 0 && server->tone_k < 6450) {
+	if (server->night_on) {
+		tone_rgb(NIGHT_K, rgb);	/* (the night light over any sensor's tone) */
+	} else if (server->tone_k > 0 && server->tone_k < 6450) {
 		tone_rgb(server->tone_k, rgb);
 	}
 	for (int i = 0; i < 3; i++) {
 		server->tint[i] = k * rgb[i];
 	}
+}
+
+#define REACH_SWIPE	10	/* points down the nav bar: one-handed */
+#define REACH_SHARE	0.42	/* of the view's height it comes down */
+static double reach_px(struct zt_server *server) {
+	return server->reach_t * (server->height - STATUS_H - NAV_H) * REACH_SHARE;
 }
 
 /* The unit square's way to the screen through `model`: the projection, seen
@@ -2960,6 +3028,14 @@ static void quad_mvp(struct zt_server *server, const float model[16], float mvp[
 		 * skipped, so nothing upright changes by a bit) */
 		mat_mul(framed, server->frame, model);
 		model = framed;
+	}
+	float reached[16];
+	if (server->reach_scope && server->reach_t > 0.001f) {
+		float r[16];
+		mat_identity(r);
+		mat_translate(r, 0, (float)reach_px(server));
+		mat_mul(reached, r, model);
+		model = reached;
 	}
 	float receded[16];
 	if (server->recede_on && server->recede < 0.9999f) {
@@ -4463,6 +4539,17 @@ static void hap(struct zt_server *server, enum hap_kind kind, enum hap_group gro
 	}
 }
 
+static void reach_set(struct zt_server *server, bool on) {
+	if (on && (server->orient != 0 || server->locked || !server->screen_on || desk_on(server))) on = false;
+	if (on == server->reach) return;
+	server->reach = on;
+	animate(server, &server->reach_t, on ? 1.0f : 0.0f, on ? 260 : 200, 0, false);
+	hap(server, HAP_TAP, HG_NAV);
+	wlr_log(WLR_INFO, "one-handed: %s", on ? "down" : "up");
+	damage(server);
+}
+
+
 /* ---- configuration and tiles --------------------------------------------- */
 
 static const struct { const char *name; uint32_t color; } ACCENTS[] = {
@@ -4502,7 +4589,7 @@ static char *trim(char *s) {
  * actions puts one in each of the eight places; `quick` in the config). */
 enum quick {
 	Q_WIFI, Q_DATA, Q_BLUETOOTH, Q_AIRPLANE, Q_ROTATION, Q_FLASHLIGHT, Q_LOCATION,
-	Q_BRIGHTNESS, Q_SETTINGS, Q_VIBRATE, Q_SAVER, Q_NONE, Q_COUNT,
+	Q_BRIGHTNESS, Q_SETTINGS, Q_VIBRATE, Q_SAVER, Q_NIGHT, Q_CAMERA, Q_QUIET, Q_NONE, Q_COUNT,
 };
 static const struct { const char *id, *icon, *label; } QUICK[Q_COUNT] = {
 	{ "wifi", "wifi", "WI-FI" }, { "data", "", "MOBILE DATA" },
@@ -4510,7 +4597,8 @@ static const struct { const char *id, *icon, *label; } QUICK[Q_COUNT] = {
 	{ "rotation", "rotation", "ROTATION LOCK" }, { "flashlight", "flashlight", "FLASHLIGHT" },
 	{ "location", "location", "LOCATION" }, { "brightness", "brightness", "BRIGHTNESS" },
 	{ "settings", "gear", "ALL SETTINGS" }, { "vibrate", "", "VIBRATION" },
-	{ "saver", "", "BATTERY SAVER" }, { "none", "", "" },
+	{ "saver", "", "BATTERY SAVER" }, { "nightlight", "", "NIGHT LIGHT" },
+	{ "camera", "camera", "CAMERA" }, { "quiet", "", "QUIET HOURS" }, { "none", "", "" },
 };
 static const int QUICK_DEFAULT[8] = {
 	Q_WIFI, Q_DATA, Q_BLUETOOTH, Q_AIRPLANE, Q_ROTATION, Q_FLASHLIGHT, Q_BRIGHTNESS, Q_SAVER,
@@ -5084,6 +5172,10 @@ static void load_config(struct zt_server *server) {
 	server->style_config = STYLE_METRO;
 	server->frost_off = false;	/* `frost = 0`: plain bars, no blur work */
 	server->tile_alpha = W10_TILE_ALPHA;
+	server->pic_in_tiles = false;
+	server->night_on = server->quiet_on = false;
+	server->find_on = false;
+	server->find_word[0] = 0;
 	g_style = &server->style;
 	g_palette = &server->dm_palette;
 	server->quad_reveal = 1.0f;
@@ -5122,6 +5214,8 @@ static void load_config(struct zt_server *server) {
 			server->nav_center_icon = n < 0 ? 0 : n > 4 ? 4 : n;
 		} else if (strcmp(key, "accent") == 0) {
 			server->accent = parse_color(server, value);
+		} else if (strcmp(key, "start_picture") == 0) {
+			server->pic_in_tiles = strcmp(value, "tiles") == 0;
 		} else if (strcmp(key, "tile_alpha") == 0) {
 			int a = atoi(value);
 			server->tile_alpha = a >= 20 && a <= 100 ? a / 100.0f : W10_TILE_ALPHA;
@@ -5157,6 +5251,14 @@ static void load_config(struct zt_server *server) {
         } else if (strcmp(key, "media_volume") == 0) {
             int n = atoi(value);
             server->volume = (n < 0 ? 0 : n > 100 ? 100 : n) * VOLUME_MAX / 100;
+        } else if (strcmp(key, "find_phone") == 0) {
+			server->find_on = strcmp(value, "on") == 0;
+        } else if (strcmp(key, "find_word") == 0) {
+			snprintf(server->find_word, sizeof(server->find_word), "%s", value);
+        } else if (strcmp(key, "night_light") == 0) {
+			server->night_on = strcmp(value, "on") == 0;
+        } else if (strcmp(key, "quiet") == 0) {
+			server->quiet_on = strcmp(value, "on") == 0;
         } else if (strcmp(key, "haptics") == 0) {
 			server->haptics_enabled = strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
 		} else if (strcmp(key, "haptic_strength") == 0) {
@@ -5368,7 +5470,12 @@ static bool in_path(const char *command) {
  */
 static void load_builtin_tiles(struct zt_server *server);
 
+static void corner_fill(struct zt_server *server);
 static void load_tiles(struct zt_server *server) {
+	if (server->corner_on) {
+		corner_fill(server);	/* Apps Corner: its apps alone, the file untouched */
+		return;
+	}
 	char path[512];
 	const char *home = getenv("HOME");
 	snprintf(path, sizeof(path), "%s/.config/ztmetro/tiles", home ? home : "");
@@ -5384,10 +5491,24 @@ static void load_tiles(struct zt_server *server) {
 			}
 			char *s = trim(size);
 			/* and its place, written after the command: "| at ROW COL" */
-			int at_r = -1, at_c = -1;
+			int at_r = -1, at_c = -1, in_f = -1;
 			char *bar = strrchr(command, '|');
 			if (bar && sscanf(bar + 1, " at %d %d", &at_r, &at_c) == 2) {
 				*bar = 0;
+			} else if (bar && sscanf(bar + 1, " in %d", &in_f) == 1 && in_f >= 0 && in_f < MAX_FOLDERS) {
+				/* a tile inside a folder: kept with it, not on Start */
+				*bar = 0;
+				struct folder *fo = &server->folders[in_f];
+				if (fo->n < FOLDER_MAX) {
+					struct folder_member *m = &fo->m[fo->n++];
+					m->size = s[0] == 's' ? TILE_SMALL : s[0] == 'w' ? TILE_WIDE : s[0] == 'l' ? TILE_LARGE : TILE_MEDIUM;
+					snprintf(m->color_name, sizeof(m->color_name), "%s", trim(color));
+					snprintf(m->label, sizeof(m->label), "%s", trim(label));
+					snprintf(m->icon, sizeof(m->icon), "%s", trim(icon));
+					snprintf(m->command, sizeof(m->command), "%s", trim(command));
+					fo->used = true;
+				}
+				continue;
 			} else {
 				at_r = at_c = -1;
 			}
@@ -5402,6 +5523,20 @@ static void load_tiles(struct zt_server *server) {
 			}
 		}
 		fclose(f);
+	}
+	/* a folder's tiles whose folder is not on Start: onto Start themselves */
+	for (int id = 0; id < MAX_FOLDERS; id++) {
+		struct folder *fo = &server->folders[id];
+		char want[16];
+		snprintf(want, sizeof(want), "folder:%d", id);
+		bool there = false;
+		for (int i = 0; i < server->n_tiles; i++) there = there || !strcmp(server->tiles[i].command, want);
+		if (fo->used && !there) {
+			for (int k = 0; k < fo->n; k++) {
+				add_tile(server, fo->m[k].size, fo->m[k].color_name, fo->m[k].label, fo->m[k].icon, fo->m[k].command);
+			}
+			memset(fo, 0, sizeof(*fo));
+		}
 	}
 	if (server->n_tiles == 0) {
 		load_builtin_tiles(server);
@@ -5675,8 +5810,19 @@ static void place_tiles(struct zt_server *server) {
 }
 
 /* Start as it is now, into the tiles file. */
+/* "folder:ID": the folder's ID, else -1 */
+static int folder_id(const char *command) {
+	int id;
+	if (strncmp(command, "folder:", 7) != 0 || sscanf(command + 7, "%d", &id) != 1 ||
+			id < 0 || id >= MAX_FOLDERS) {
+		return -1;
+	}
+	return id;
+}
+
 static void save_tiles(struct zt_server *server) {
 	static const char *sizes[] = { "small", "medium", "wide", "large" };
+	if (server->corner_on) return;	/* (Apps Corner's tiles are not Start's) */
 	char path[512], tmp[520];
 	const char *home = getenv("HOME");
 	snprintf(path, sizeof(path), "%s/.config/ztmetro", home ? home : "");
@@ -5699,6 +5845,12 @@ static void save_tiles(struct zt_server *server) {
 		if (strncmp(t->command, "demo:", 5) != 0) {
 			fprintf(f, "%s | %s | %s | %s | %s | at %d %d\n", sizes[t->size], t->color_name, t->label,
 				t->icon, t->command, t->row, t->col);
+			int id = folder_id(t->command);
+			for (int k = 0; id >= 0 && k < server->folders[id].n; k++) {
+				struct folder_member *m = &server->folders[id].m[k];
+				fprintf(f, "%s | %s | %s | %s | %s | in %d\n", sizes[m->size], m->color_name, m->label,
+					m->icon, m->command, id);
+			}
 		}
 	}
 	if (fclose(f) == 0) {
@@ -5990,6 +6142,13 @@ static void wall_land_upload(struct zt_server *server, cairo_surface_t *img) {
 	server->wall_land_w = w;
 }
 
+/* Windows 10's Start picture "full screen" (the default: behind every tile,
+ * the tiles see-through over it), not "in the tiles" (config start_picture =
+ * tiles: each tile a window onto it, as Windows Phone 8.1 has it) */
+static bool w10_full(struct zt_server *server) {
+	return w10_on(server) && !server->pic_in_tiles;
+}
+
 /* A tile's window onto Start's photo: the part of it behind the tile, drawn
  * with the tile's own transform (`m`, before its last scale to w x h), so it
  * leans and turns with the tile. The photo rides at WALL_PARALLAX of the
@@ -6018,7 +6177,7 @@ static void wall_under(struct zt_server *server, const float model[16], double t
 		return;
 	}
 	struct zt_layer *w = &server->wall_layer;
-	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th || w10_on(server)) {
+	if (server->wall_h <= 0 || !w->tex || !w->tw || !w->th || w10_full(server)) {
 		return;
 	}
 	/* The photo is one picture behind all the tiles: a band above the screen
@@ -6046,7 +6205,7 @@ static void wall_under(struct zt_server *server, const float model[16], double t
  * a little darkened so the tiles' white names read on a bright one. */
 static void w10_wall_draw(struct zt_server *server, float page_dx) {
 	struct zt_layer *w = &server->wall_layer;
-	if (!w10_on(server) || server->wall_h <= 0 || !w->tex || !w->tw || !w->th || start_land(server)) {
+	if (!w10_full(server) || server->wall_h <= 0 || !w->tex || !w->tw || !w->th || start_land(server)) {
 		return;
 	}
 	double vw = view_w(server), vh = view_h(server);
@@ -6502,11 +6661,78 @@ static bool android_tile_icon(struct zt_server *server, cairo_t *cr, const struc
 	return true;
 }
 
+/* One tile of a folder's, as a square `side` points across at (x, y): its
+ * colour, its icon (an Android app's own, in colour), and, when `label`, its
+ * name along the bottom. */
+static void folder_mini(struct zt_server *server, cairo_t *cr, const struct folder_member *m,
+		double x, double y, double side, bool label) {
+	uint32_t color = parse_color(server, m->color_name);
+	cairo_set_source_rgb(cr, ((color >> 16) & 0xff) / 255.0, ((color >> 8) & 0xff) / 255.0, (color & 0xff) / 255.0);
+	cairo_rectangle(cr, x, y, side, side);
+	cairo_fill(cr);
+	double cy = label ? y + side * 0.42 : y + side / 2, s = label ? side * 0.44 : side * 0.6;
+	bool drawn = false;
+	if (wd_command(m->command)) {
+		struct tile probe;
+		memset(&probe, 0, sizeof(probe));
+		snprintf(probe.command, sizeof(probe.command), "%s", m->command);
+		char path[512];
+		int pw = (int)ceil(s * server->scale);
+		cairo_surface_t *icon = android_icon_path(server, &probe, path, sizeof(path)) ? android_icon_get(path, pw) : NULL;
+		if (icon && pw > 0) {
+			cairo_save(cr);
+			cairo_translate(cr, x + side / 2 - s / 2, cy - s / 2);
+			cairo_scale(cr, s / pw, s / pw);
+			cairo_set_source_surface(cr, icon, 0, 0);
+			cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+			cairo_paint(cr);
+			cairo_restore(cr);
+			drawn = true;
+		}
+	}
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	if (!drawn) {
+		draw_glyph(server, cr, m->icon, m->label, x + side / 2, cy, s * (m->icon[0] == '@' ? 0.86 : 1.0));
+	}
+	if (label) {
+		draw_text(cr, m->label, FONT_REGULAR, 12, x + 6, y + side - 20, side - 12, 0, false);
+	}
+}
+
+/* A folder's tile: the tiles in it, small, in rows (2 across on a small
+ * tile, 3 on a medium or large one, 6 on a wide one), and its name. */
+static void folder_face(struct zt_server *server, cairo_t *cr, const struct tile *t) {
+	int id = folder_id(t->command);
+	struct folder *fo = &server->folders[id];
+	bool small = t->size == TILE_SMALL;
+	int rows = small ? 2 : 3, cols = small ? 2 : t->size == TILE_WIDE ? 6 : 3;
+	double pad = small ? 6 : 8, gap = small ? 3 : 4, bottom = small ? pad : 28;
+	double side = fmin((t->w - 2 * pad - (cols - 1) * gap) / cols, (t->h - pad - bottom - (rows - 1) * gap) / rows);
+	if (t->size == TILE_WIDE) {
+		rows = 2;
+		side = fmin((t->w - 2 * pad - (cols - 1) * gap) / cols, (t->h - pad - bottom - gap) / 2);
+	}
+	double gx = (t->w - cols * side - (cols - 1) * gap) / 2;
+	for (int k = 0; k < fo->n && k < rows * cols; k++) {
+		folder_mini(server, cr, &fo->m[k], gx + (k % cols) * (side + gap), pad + (k / cols) * (side + gap), side, false);
+	}
+	if (!small) {
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 40, 0, false);
+		/* the chevron of a folder (it opens downward) */
+		cairo_set_line_width(cr, 1.6);
+		cairo_move_to(cr, t->w - 22, t->h - 17);
+		cairo_line_to(cr, t->w - 16, t->h - 11);
+		cairo_line_to(cr, t->w - 10, t->h - 17);
+		cairo_stroke(cr);
+	}
+}
+
 static void draw_tile(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
-	if (w10_on(server) && server->wall_h > 0) {
+	if (w10_full(server) && server->wall_h > 0) {
 		/* W10: the tile's colour, the photo behind showing through it */
 		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
 			(t->color & 0xff) / 255.0, server->tile_alpha);
@@ -6542,6 +6768,8 @@ static void draw_tile(struct zt_server *server, int i) {
 				t->size == TILE_LARGE ? t->h * 0.42 : t->h * 0.62);
 			draw_text(cr, t->label, FONT_REGULAR, 13, 8, t->h - 23, t->w - 16, 0, false);
 		}
+	} else if (folder_id(t->command) >= 0) {
+		folder_face(server, cr, t);
 	} else if (wd_command(t->command) && android_tile_icon(server, cr, t)) {
 		/* (an Android app's own icon, in colour) */
 	} else if (t->size == TILE_SMALL) {
@@ -6675,7 +6903,7 @@ static void draw_tile_back(struct zt_server *server, int i) {
 	struct tile *t = &server->tiles[i];
 	cairo_t *cr;
 	struct zt_buffer *buffer = zt_buffer_create(server, t->w, t->h, &cr);
-	if (w10_on(server) && server->wall_h > 0) {
+	if (w10_full(server) && server->wall_h > 0) {
 		cairo_set_source_rgba(cr, ((t->color >> 16) & 0xff) / 255.0, ((t->color >> 8) & 0xff) / 255.0,
 			(t->color & 0xff) / 255.0, server->tile_alpha);
 	} else if (server->wall_h > 0) {
@@ -8321,6 +8549,7 @@ static void snap(struct zt_server *server, float *value, float to);
 
 /* Start (0) or the list (1), from where the page is, at `v` pages per ms. */
 static void page_go(struct zt_server *server, float to, float v) {
+	if (server->corner_on) to = 0.0f;	/* (Apps Corner: no app list) */
 	if (animating(server, &server->page)) {
 		snap(server, &server->page, server->page);
 	}
@@ -10284,7 +10513,8 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
 		q == Q_FLASHLIGHT ? server->shade_torch : q == Q_BLUETOOTH ? server->shade_bt :
-		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver : q == Q_BRIGHTNESS;
+		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver :
+		q == Q_NIGHT ? server->night_on : q == Q_QUIET ? server->quiet_on : q == Q_BRIGHTNESS;
 	bool desk_q = server->desk_avail && q == Q_FLASHLIGHT;	/* the flashlight's place: Desktop Mode */
 	if (desk_q) {
 		missing = false;
@@ -10346,6 +10576,36 @@ static void shade_tile_draw(struct zt_server *server, cairo_t *cr, int i, double
 		cairo_line_to(cr, 8 + 14, 8 + 14.8);
 		cairo_move_to(cr, 8 + 10.5, 8 + 11.3);
 		cairo_line_to(cr, 8 + 17.5, 8 + 11.3);
+		cairo_stroke(cr);
+	} else if (q == Q_QUIET) {
+		/* a crescent moon */
+		cairo_push_group(cr);
+		cairo_new_path(cr);
+		cairo_arc(cr, 8 + 11, 8 + 11, 9, 0, 2 * M_PI);
+		cairo_fill(cr);
+		cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+		cairo_new_path(cr);
+		cairo_arc(cr, 8 + 16, 8 + 7, 8, 0, 2 * M_PI);
+		cairo_fill(cr);
+		cairo_pop_group_to_source(cr);
+		cairo_paint(cr);
+		cairo_set_source_rgba(cr, ink, ink, ink, missing ? 0.3 : 1.0);
+	} else if (q == Q_NIGHT) {
+		/* a sun, half of it filled: the warmer light */
+		double cx = 8 + 11, cy = 8 + 11;
+		cairo_set_line_width(cr, 1.6);
+		cairo_new_path(cr);
+		cairo_arc(cr, cx, cy, 5.5, 0, 2 * M_PI);
+		cairo_stroke(cr);
+		cairo_new_path(cr);
+		cairo_arc(cr, cx, cy, 5.5, M_PI / 2, 3 * M_PI / 2);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		for (int k = 0; k < 8; k++) {
+			double a = k * M_PI / 4;
+			cairo_move_to(cr, cx + cos(a) * 8, cy + sin(a) * 8);
+			cairo_line_to(cr, cx + cos(a) * 10.5, cy + sin(a) * 10.5);
+		}
 		cairo_stroke(cr);
 	} else if (desk_q) {
 		draw_text(cr, server->desk_mode ? DESK_GLYPH_TABLET : DESK_GLYPH_DESKTOP, DESK_GLYPH_FONT,
@@ -10537,7 +10797,8 @@ static uint64_t shade_tile_sig(struct zt_server *server, int i, double w, double
 	bool on = q == Q_WIFI ? server->shade_wifi : q == Q_AIRPLANE ? server->shade_airplane :
 		q == Q_DATA ? server->cell_data_on : q == Q_VIBRATE ? server->haptics_enabled :
 		q == Q_FLASHLIGHT ? server->shade_torch : q == Q_BLUETOOTH ? server->shade_bt :
-		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver : q == Q_BRIGHTNESS;
+		q == Q_ROTATION ? server->rotation_lock : q == Q_SAVER ? server->saver :
+		q == Q_NIGHT ? server->night_on : q == Q_QUIET ? server->quiet_on : q == Q_BRIGHTNESS;
 	uint64_t s = (uint64_t)q;
 	if (q == Q_FLASHLIGHT && server->desk_avail) {
 		s = s * 31 + 2 + (uint64_t)server->desk_mode;	/* Desktop Mode's tile */
@@ -13179,6 +13440,12 @@ static void launch(struct zt_server *server, const char *command) {
 	int kind = server->lf_src_kind, index = server->lf_src_index;
 	float src[4] = { server->lf_src[0], server->lf_src[1], server->lf_src[2], server->lf_src[3] };
 	server->lf_src_kind = -1;
+	if (!corner_allows(server, command)) {
+		wlr_log(WLR_INFO, "Apps Corner: not starting an app outside it");
+		wd_toast(server, "That app is not in Apps Corner");
+		damage(server);
+		return;
+	}
 	if (wd_launch_blocked(server, command)) {
 		damage(server);
 		return;	/* (Waydroid not ready: said on the banner, see "Waydroid in the background") */
@@ -13241,7 +13508,18 @@ static void launch(struct zt_server *server, const char *command) {
 	lf_begin(server, kind, index, src[0], src[1], src[2], src[3], color, icon, label, server->shown);
 }
 
+static void folder_open_at(struct zt_server *server, int index);
+static void launch_tile_as(struct zt_server *server, int index, const char *command);
 static void launch_tile(struct zt_server *server, int index) {
+	if (folder_id(server->tiles[index].command) >= 0) {
+		folder_open_at(server, index);
+		return;
+	}
+	launch_tile_as(server, index, server->tiles[index].command);
+}
+
+/* `command` started from the tile `index` (its own, or one in its folder) */
+static void launch_tile_as(struct zt_server *server, int index, const char *command) {
 	hap(server, HAP_TAP, HG_TILES);
 	server->tapped = index;
 	server->tapped_item = -1;
@@ -13253,7 +13531,9 @@ static void launch_tile(struct zt_server *server, int index) {
 	server->lf_src[1] = (float)(t->y + area_y(server)) + t->off_y;
 	server->lf_src[2] = (float)t->w;
 	server->lf_src[3] = (float)t->h;
-	launch(server, t->command);
+	char run[sizeof(t->command)];
+	snprintf(run, sizeof(run), "%s", command);
+	launch(server, run);
 }
 
 static void launch_item(struct zt_server *server, int index) {
@@ -13853,7 +14133,7 @@ static void switcher_close(struct zt_server *server) {
 
 /* Holding the Start button: MRU order left-to-right (oldest -> newest, Start at its MRU rank). */
 static void switcher_open(struct zt_server *server) {
-	if (server->switcher) {
+	if (server->switcher || server->corner_on) {
 		return;
 	}
 	if (start_land(server)) {
@@ -15326,6 +15606,132 @@ static void note_reply(struct zt_server *server, int i, bool reply) {
 	launch(server, cmd);
 }
 
+/* ---- quick reply (Windows 10 Mobile: answering a text in its notification) ---
+ *
+ * REPLY on a text's banner, or under it in the action centre, opens a box in
+ * the banner's place with the keyboard: who sent it and what they said, and
+ * what is typed. SEND (or the keyboard's enter) sends it through Messaging
+ * (ztmessages --send, which keeps the record as Messaging's own sends do);
+ * back, or a tap anywhere else, leaves it unsent. */
+#define QR_H		150
+#define QR_SEND_W	72
+
+static void qr_draw(struct zt_server *server) {
+	double W = area_w(server);
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, W, QR_H, &cr);
+	set_rgb(cr, server->accent);
+	cairo_paint(cr);
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	draw_text(cr, server->qr_who, FONT_SEMIBOLD, 15, 16, 10, W - 32, 0, false);
+	draw_text(cr, server->qr_said, FONT_REGULAR, 13, 16, 32, W - 32, 0, false);
+	/* the box, white, and SEND outlined in white beside it */
+	double bx = 12, by = 62, bw = W - 24 - QR_SEND_W - 8, bh = 74;
+	cairo_rectangle(cr, bx, by, bw, bh);
+	cairo_fill(cr);
+	cairo_set_source_rgb(cr, 0, 0, 0);
+	char shown[sizeof(server->qr_text) + 4];
+	snprintf(shown, sizeof(shown), "%s", server->qr_text);
+	double tw = bw - 16;
+	double th = wrap_text(NULL, shown, FONT_REGULAR, 14, 0, 0, tw, false);
+	if (!server->qr_text[0]) {
+		cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
+		draw_text(cr, "Type a reply", FONT_REGULAR, 14, bx + 8, by + 8, tw, 0, false);
+		th = 0;
+	} else {
+		/* (the end of a long one stays in sight: it is cut from the top) */
+		cairo_save(cr);
+		cairo_rectangle(cr, bx, by + 4, bw, bh - 8);
+		cairo_clip(cr);
+		double ty = th > bh - 16 ? by + bh - 8 - th : by + 8;
+		wrap_text(cr, shown, FONT_REGULAR, 14, bx + 8, ty, tw, false);
+		cairo_restore(cr);
+	}
+	cairo_set_source_rgb(cr, 1, 1, 1);
+	double sx = W - 12 - QR_SEND_W;
+	cairo_set_line_width(cr, 2);
+	cairo_rectangle(cr, sx + 1, by + 1, QR_SEND_W - 2, bh - 2);
+	cairo_stroke(cr);
+	double lw = text_width("SEND", FONT_SEMIBOLD, 11);
+	draw_text(cr, "SEND", FONT_SEMIBOLD, 11, sx + (QR_SEND_W - lw) / 2, by + bh / 2 - 8, 0, 0, false);
+	zt_buffer_show(server, &server->qr_layer, buffer, cr, W, QR_H);
+}
+
+static void qr_open(struct zt_server *server, int i) {
+	if (server->corner_on) return;	/* (Apps Corner: no texts from here) */
+	snprintf(server->qr_to, sizeof(server->qr_to), "%s", server->notes[i].reply);
+	snprintf(server->qr_who, sizeof(server->qr_who), "%s", server->notes[i].title);
+	snprintf(server->qr_said, sizeof(server->qr_said), "%s", server->notes[i].text);
+	server->qr_text[0] = 0;
+	server->qr_on = true;
+	note_remove(server, i);
+	qr_draw(server);
+	server->osk_terminal = false;
+	osk_show(server, true);
+	wlr_log(WLR_INFO, "quick reply: open");
+	damage(server);
+}
+
+static void qr_close(struct zt_server *server) {
+	if (!server->qr_on) return;
+	server->qr_on = false;
+	explicit_bzero(server->qr_text, sizeof(server->qr_text));
+	osk_show(server, false);
+	damage(server);
+}
+
+static void qr_send(struct zt_server *server) {
+	if (!server->qr_text[0]) {
+		hap(server, HAP_TAP, HG_SYSTEM);
+		return;	/* nothing typed: the box stays */
+	}
+	run_detached("ztmessages", "--send", server->qr_to, server->qr_text);
+	hap(server, HAP_CLICK, HG_SYSTEM);
+	wlr_log(WLR_INFO, "quick reply: sent (%zu bytes)", strlen(server->qr_text));
+	qr_close(server);
+	wd_toast(server, "Reply sent");
+}
+
+/* a key while the box is open */
+static void qr_key(struct zt_server *server, struct osk_key *key) {
+	size_t len = strlen(server->qr_text);
+	if (key->keycode == KEY_BACKSPACE) {
+		while (len > 0 && ((unsigned char)server->qr_text[len - 1] & 0xc0) == 0x80) len--;
+		server->qr_text[len > 0 ? len - 1 : 0] = 0;
+	} else if (key->keycode == KEY_ENTER) {
+		qr_send(server);
+		return;
+	} else if (key->keycode == KEY_SPACE) {
+		if (len + 1 < sizeof(server->qr_text)) {
+			server->qr_text[len] = ' ';
+			server->qr_text[len + 1] = 0;
+		}
+	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->qr_text)) {
+		/* (the first letter of the reply, and after a full stop, capitalised) */
+		bool cap = len == 0 || (len >= 2 && server->qr_text[len - 1] == ' ' && strchr(".!?", server->qr_text[len - 2]));
+		size_t at = strlen(server->qr_text);
+		strcat(server->qr_text, key->label);
+		if (cap && !key->label[1] && key->label[0] >= 'a' && key->label[0] <= 'z') {
+			server->qr_text[at] = (char)(server->qr_text[at] - 'a' + 'A');
+		}
+	} else {
+		return;
+	}
+	qr_draw(server);
+	damage(server);
+}
+
+/* a finger on the screen while it is open (not on the keyboard or the bar):
+ * SEND sends; the rest of the box does nothing; anywhere else leaves it */
+static void qr_touch(struct zt_server *server, double x, double y) {
+	double W = area_w(server);
+	if (y < QR_H) {
+		if (x >= W - 12 - QR_SEND_W && y >= 62) qr_send(server);
+		return;
+	}
+	qr_close(server);
+}
+
 static void shade_activate(struct zt_server *server, int index) {
 	if (index >= 11 && index <= 13) {
 		/* what is playing: back, play or pause, on */
@@ -15456,6 +15862,30 @@ static void shade_activate(struct zt_server *server, int index) {
 		hap(server, HAP_TAP, HG_SYSTEM);
 		saver_set(server, !server->saver, false);
 		break;
+	case 100 + Q_NIGHT:
+		/* the screen's light warmer (NIGHT_K), kept across a restart */
+		hap(server, HAP_CLICK, HG_SYSTEM);
+		server->night_on = !server->night_on;
+		config_keep_text("night_light", server->night_on ? "on" : "off");
+		wlr_log(WLR_INFO, "night light %s", server->night_on ? "on" : "off");
+		draw_shade(server);
+		damage(server);
+		break;
+	case 100 + Q_CAMERA:
+		hap(server, HAP_TAP, HG_SYSTEM);
+		shade_set_open(server, false);
+		launch_cmd(server, "ztcamera");
+		break;
+	case 100 + Q_QUIET:
+		/* notifications still come into the list, without a sound, a buzz or a banner */
+		hap(server, HAP_CLICK, HG_SYSTEM);
+		server->quiet_on = !server->quiet_on;
+		config_keep_text("quiet", server->quiet_on ? "on" : "off");
+		wlr_log(WLR_INFO, "quiet hours %s", server->quiet_on ? "on" : "off");
+		draw_shade(server);
+		draw_status(server);
+		damage(server);
+		break;
 	case 8: /* CLEAR ALL */
 		server->n_notes = 0;
 		server->notes_dirty = true;
@@ -15484,8 +15914,13 @@ static void shade_activate(struct zt_server *server, int index) {
 		break;
 	default:
 		if (index >= 40 && index - 40 < server->n_notes) {
-			/* a text's REPLY: Messaging's reply, to that number alone */
-			note_reply(server, index - 40, true);
+			/* a text's REPLY: answered in a box at the top (behind the lock:
+			 * Messaging's reply, which asks for the lock first) */
+			if (server->locked) {
+				note_reply(server, index - 40, true);
+			} else {
+				qr_open(server, index - 40);
+			}
 			draw_shade(server);
 			shade_set_open(server, false);
 			damage(server);
@@ -15743,7 +16178,7 @@ static int swipe_decode(struct zt_server *server, int out[3]) {
 
 /* whether a finger drawn from this key may be a swipe */
 static bool swipe_allowed(struct zt_server *server, int index) {
-	if (!server->swipe_on || !server->osk_visible || !osk_sugg_on(server) || server->osk_symbols ||
+	if (!server->swipe_on || server->qr_on || server->folder_naming || !server->osk_visible || !osk_sugg_on(server) || server->osk_symbols ||
 			server->osk_emoji || server->osk_ctrl || server->osk_alt || server->auth_active ||
 			index < 0 || index >= server->n_keys) return false;
 	struct osk_key *key = &server->keys[index];
@@ -16219,7 +16654,7 @@ static void draw_hyper(struct zt_server *server) {
 }
 
 static void hyper_open(struct zt_server *server) {
-	if (server->hyper) {
+	if (server->hyper || server->corner_on) {
 		return;
 	}
 	if (!server->hyper_hits) {
@@ -16373,6 +16808,18 @@ static void osk_activate(struct zt_server *server, int index) {
 		for (int i = 0; i < after_swipe; i++) vkbd_send(server, KEY_BACKSPACE, false);
 		server->key_prefix[0] = 0;
 		server->key_prefix_cap = false;
+		return;
+	}
+	if (server->folder_naming && key->action == ACT_CHAR) {
+		folder_name_key(server, key);
+		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
+		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
+		return;
+	}
+	if (server->qr_on && key->action == ACT_CHAR) {
+		qr_key(server, key);
+		if (server->osk_shift || server->osk_ctrl || server->osk_alt) server->osk_base_dirty = true;
+		server->osk_shift = server->osk_ctrl = server->osk_alt = false;
 		return;
 	}
 	if (server->hyper && key->action == ACT_CHAR) {
@@ -17508,6 +17955,7 @@ static void tile_recolor(struct zt_server *server, int k) {
 }
 
 static void edit_begin(struct zt_server *server, int index) {
+	if (server->corner_on) return;	/* (Apps Corner: Start stays as it is) */
 	if (!server->badge_unpin.tex) {
 		draw_badges(server);
 	}
@@ -17524,6 +17972,7 @@ static void edit_end(struct zt_server *server) {
 	}
 	server->editing = false;
 	server->tile_pick = false;
+	server->fold_target = -1;
 	if (server->edit >= 0 && server->edit < server->n_tiles) {
 		server->tiles[server->edit].held = false;
 	}
@@ -17531,6 +17980,79 @@ static void edit_end(struct zt_server *server) {
 	server->moving = true;
 	animate(server, &server->edit_t, 0.0f, EDIT_MS, 0, false);
 	wlr_log(WLR_INFO, "start: editing done");
+}
+
+/* ---- Apps Corner (Windows 10 Mobile) -----------------------------------------
+ * "corner on" (Settings > applications > Apps Corner): Start has only the apps
+ * chosen there (~/.config/ztmetro/corner, their desktop ids), nothing else
+ * starts, and the app list, search, the switcher and rearranging are out of
+ * reach. Unlocking the phone ends it (with its passcode, when there is one);
+ * Start comes back as it was, from the tiles file, which it never touched. */
+#define CORNER_MAX	16
+
+static void corner_id_of(const struct app_item *it, char *out, size_t size) {
+	const char *base = strrchr(it->desktop_path, '/');
+	base = base ? base + 1 : it->desktop_path;
+	size_t len = strlen(base);
+	if (len > 8 && !strcmp(base + len - 8, ".desktop")) len -= 8;
+	snprintf(out, size, "%.*s", (int)len, base);
+}
+
+/* is `command` one of Apps Corner's (or is Apps Corner off)? */
+static bool corner_allows(struct zt_server *server, const char *command) {
+	if (!server->corner_on) return true;
+	if (!strncmp(command, "ztphone", 7)) return true;	/* (a call can always be made) */
+	for (int i = 0; i < server->corner_n; i++) {
+		if (!strcmp(server->corner_cmds[i], command)) return true;
+	}
+	return false;
+}
+
+/* Start's tiles while it is on: one medium tile for each chosen app */
+static void corner_fill(struct zt_server *server) {
+	char path[512], line[300];
+	snprintf(path, sizeof(path), "%s/.config/ztmetro/corner", getenv("HOME") ? getenv("HOME") : "");
+	FILE *f = fopen(path, "r");
+	server->corner_n = 0;
+	while (f && fgets(line, sizeof(line), f) && server->corner_n < CORNER_MAX) {
+		line[strcspn(line, "\r\n")] = 0;
+		for (int i = 0; line[0] && i < server->n_items; i++) {
+			struct app_item *it = &server->items[i];
+			char id[256];
+			if (it->header || !it->desktop_path[0]) continue;
+			corner_id_of(it, id, sizeof(id));
+			if (strcmp(id, line)) continue;
+			char icon[80];
+			snprintf(icon, sizeof(icon), "@%s", it->key);
+			add_tile(server, TILE_MEDIUM, "accent", it->name, strcmp(it->key, "-") ? icon : "app", it->command);
+			snprintf(server->corner_cmds[server->corner_n++], sizeof(server->corner_cmds[0]), "%s", it->command);
+			break;
+		}
+	}
+	if (f) fclose(f);
+}
+
+static int reload(int signal_number, void *data);
+static void corner_set(struct zt_server *server, bool on) {
+	if (on == server->corner_on) return;
+	if (on) {
+		folder_close(server);
+		edit_end(server);
+		if (server->page > 0.5f) page_go(server, 0.0f, 0.0f);
+		if (server->shown) show_toplevel(server, NULL);	/* Start, in front */
+	}
+	server->corner_on = on;
+	reload(0, server);	/* Start's tiles again: Apps Corner's, or the file's */
+	if (on && server->corner_n == 0) {
+		/* none of its apps is installed now: it does not start */
+		server->corner_on = false;
+		reload(0, server);
+		wd_toast(server, "Apps Corner has no apps to show");
+		return;
+	}
+	server->scroll = 0;
+	wlr_log(WLR_INFO, "Apps Corner %s (%d apps)", on ? "on" : "off", server->corner_n);
+	wd_toast(server, on ? "Apps Corner. To leave it, lock the phone and unlock it." : "Apps Corner is off");
 }
 
 /* 1: the unpin button of the tile being edited is under (x, y); 2: its size
@@ -17556,6 +18078,318 @@ static int badge_at(struct zt_server *server, double x, double y) {
 	double lx = fmax(cx - t->w / 2 * grow + 4, 2) + BADGE / 2.0;	/* (its middle, as drawn) */
 	if (fabs(x - lx) < reach && fabs(y - (cy + t->h / 2 * grow - 4)) < reach) {
 		return 6;	/* its colour */
+	}
+	return 0;
+}
+
+/* ---- folders on Start (Windows 10) -------------------------------------------
+ *
+ * Rearranging, a tile let go over the middle of another makes a folder of the
+ * two (or goes into it, when it is one). A tap on a folder opens it over
+ * Start: its tiles in rows under it, with their names; a tap on one starts
+ * it, a press held on one takes it out onto Start again. A folder left with
+ * one tile gives way to it; unpinned, its tiles come back onto Start. */
+
+static void tile_texture_free(struct zt_server *server, struct tile *t) {
+	GLuint tex[2] = { t->layer.tex, t->back_layer.tex };
+	if ((tex[0] || tex[1]) && gl_begin(server)) {
+		if (tex[0]) glDeleteTextures(1, &tex[0]);
+		if (tex[1]) glDeleteTextures(1, &tex[1]);
+		gl_end(server);
+	}
+	t->layer.tex = t->back_layer.tex = 0;
+}
+
+/* tile `index` out of the array, the rest closing up behind it */
+static void tile_remove(struct zt_server *server, int index) {
+	tile_texture_free(server, &server->tiles[index]);
+	memmove(&server->tiles[index], &server->tiles[index + 1],
+		(size_t)(server->n_tiles - 1 - index) * sizeof(struct tile));
+	server->n_tiles--;
+	memset(&server->tiles[server->n_tiles], 0, sizeof(struct tile));
+	server->tapped = -1;
+}
+
+static void member_of_tile(struct folder_member *m, const struct tile *t) {
+	m->size = t->size;
+	snprintf(m->color_name, sizeof(m->color_name), "%s", t->color_name);
+	snprintf(m->label, sizeof(m->label), "%s", t->label);
+	snprintf(m->icon, sizeof(m->icon), "%s", t->icon);
+	snprintf(m->command, sizeof(m->command), "%s", t->command);
+}
+
+/* the tile `t` becomes the member `m` where it stands (a folder's last one) */
+static void tile_become(struct zt_server *server, struct tile *t, const struct folder_member *m) {
+	t->size = m->size;
+	snprintf(t->color_name, sizeof(t->color_name), "%s", m->color_name);
+	t->color = parse_color(server, m->color_name);
+	snprintf(t->label, sizeof(t->label), "%s", m->label);
+	snprintf(t->icon, sizeof(t->icon), "%s", m->icon);
+	snprintf(t->command, sizeof(t->command), "%s", m->command);
+}
+
+static void editing_drop(struct zt_server *server) {
+	server->editing = false;
+	server->edit = -1;
+	server->drag_touch = NULL;
+	server->fold_target = -1;
+	snap(server, &server->edit_t, 0.0f);
+}
+
+/* `from` let go on `onto`: true when it went into a folder */
+static bool folder_merge(struct zt_server *server, int from, int onto) {
+	if (from < 0 || onto < 0 || from == onto || from >= server->n_tiles || onto >= server->n_tiles ||
+			folder_id(server->tiles[from].command) >= 0 || strncmp(server->tiles[from].command, "demo:", 5) == 0) {
+		return false;
+	}
+	struct tile *dst = &server->tiles[onto];
+	int id = folder_id(dst->command);
+	if (id >= 0 && server->folders[id].n >= FOLDER_MAX) {
+		return false;
+	}
+	if (id < 0) {
+		for (id = 0; id < MAX_FOLDERS && server->folders[id].used; id++) {
+		}
+		if (id == MAX_FOLDERS) {
+			return false;
+		}
+		struct folder *fo = &server->folders[id];
+		memset(fo, 0, sizeof(*fo));
+		fo->used = true;
+		member_of_tile(&fo->m[fo->n++], dst);
+		if (dst->size == TILE_SMALL) dst->size = TILE_MEDIUM;	/* room to show what is in it */
+		snprintf(dst->label, sizeof(dst->label), "Folder");
+		snprintf(dst->icon, sizeof(dst->icon), "folder");
+		snprintf(dst->command, sizeof(dst->command), "folder:%d", id);
+		dst->live = false;
+		dst->flip = 0;
+	}
+	struct folder *fo = &server->folders[id];
+	member_of_tile(&fo->m[fo->n++], &server->tiles[from]);
+	wlr_log(WLR_INFO, "start: '%s' into a folder (%d in it)", server->tiles[from].label, fo->n);
+	tiles_rest(server);
+	tile_remove(server, from);
+	if (onto > from) onto--;
+	editing_drop(server);
+	tiles_replace(server);
+	draw_tile(server, onto);
+	save_tiles(server);
+	hap(server, HAP_CLICK, HG_TILES);
+	return true;
+}
+
+/* The open folder's panel, drawn: the scrim over Start, and under the folder
+ * tile its tiles in rows, each with its name. */
+static void folder_draw(struct zt_server *server) {
+	int index = server->folder_open;
+	if (index < 0 || index >= server->n_tiles) return;
+	struct tile *t = &server->tiles[index];
+	struct folder *fo = &server->folders[folder_id(t->command)];
+	double W = server->width, H = server->height - STATUS_H;
+	double gutter = tile_gutter(server), margin = 2 * gutter;
+	int cols = server->units >= 6 ? 3 : 2;
+	if (desk_on(server)) cols = 4;
+	double cell = (W - 2 * margin - (cols - 1) * gutter) / cols;
+	int rows = (fo->n + cols - 1) / cols;
+	double head = 46, panel_h = head + rows * (cell + gutter) + margin;
+	double below = t->y + t->h - server->scroll + 6;	/* under the folder, in the layer */
+	double floor_y = server->folder_naming ? H - NAV_H - server->osk_h : H - NAV_H;
+	double top = below + panel_h > floor_y ? floor_y - panel_h : below;
+	if (top < 0) top = 0;
+	server->folder_top = top;
+	server->folder_cols = cols;
+	server->folder_cell = cell;
+	cairo_t *cr;
+	struct zt_buffer *buffer = zt_buffer_create(server, W, H, &cr);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+	cairo_paint(cr);
+	bool light = shell_light(server);
+	if (light) cairo_set_source_rgb(cr, 0.93, 0.93, 0.93);
+	else cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
+	cairo_rectangle(cr, 0, top, W, panel_h);
+	cairo_fill(cr);
+	if (server->folder_naming) {
+		/* the name in a box, a caret after it (Windows 10's rename) */
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_rectangle(cr, margin, top + 6, W - 2 * margin, 36);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 0, 0, 0);
+		draw_text(cr, server->folder_name, FONT_SEMILIGHT, 20, margin + 8, top + 10, W - 2 * margin - 16, 0, false);
+		double cx = margin + 8 + text_width(server->folder_name, FONT_SEMILIGHT, 20) + 1;
+		cairo_rectangle(cr, cx, top + 12, 2, 24);
+		cairo_fill(cr);
+	} else {
+		set_rgb(cr, shell_fg_color(server));
+		draw_text(cr, t->label, FONT_SEMILIGHT, 20, margin, top + 10, W - 2 * margin, 0, false);
+	}
+	for (int k = 0; k < fo->n; k++) {
+		double x = margin + (k % cols) * (cell + gutter), y = top + head + (k / cols) * (cell + gutter);
+		folder_mini(server, cr, &fo->m[k], x, y, cell, true);
+	}
+	zt_buffer_show(server, &server->folder_layer, buffer, cr, W, H);
+}
+
+static void folder_open_at(struct zt_server *server, int index) {
+	if (index < 0 || index >= server->n_tiles || folder_id(server->tiles[index].command) < 0) return;
+	hap(server, HAP_TAP, HG_TILES);
+	server->folder_open = index;
+	folder_draw(server);
+	animate(server, &server->folder_t, 1.0f, 180, 0, false);
+	wlr_log(WLR_INFO, "start: folder '%s' open", server->tiles[index].label);
+	damage(server);
+}
+
+/* the name typed so far becomes the folder's (an empty one leaves it as it was) */
+static void folder_name_done(struct zt_server *server) {
+	if (!server->folder_naming) return;
+	server->folder_naming = false;
+	osk_show(server, false);
+	int index = server->folder_open;
+	char *name = server->folder_name;
+	size_t len = strlen(name);
+	while (len > 0 && name[len - 1] == ' ') name[--len] = 0;
+	while (*name == ' ') name++;
+	if (index >= 0 && index < server->n_tiles && *name && strcmp(name, server->tiles[index].label)) {
+		/* (the tiles file's separator stays out of it) */
+		for (char *c = name; *c; c++) if (*c == '|' || *c == '\n') *c = ' ';
+		snprintf(server->tiles[index].label, sizeof(server->tiles[index].label), "%s", name);
+		draw_tile(server, index);
+		save_tiles(server);
+		wlr_log(WLR_INFO, "start: a folder renamed");
+	}
+	if (index >= 0) folder_draw(server);
+	damage(server);
+}
+
+static void folder_name_begin(struct zt_server *server) {
+	int index = server->folder_open;
+	if (index < 0 || server->corner_on) return;
+	snprintf(server->folder_name, sizeof(server->folder_name), "%s", server->tiles[index].label);
+	server->folder_naming = true;
+	server->osk_terminal = false;
+	osk_show(server, true);
+	hap(server, HAP_TAP, HG_TILES);
+	folder_draw(server);
+	damage(server);
+}
+
+static void folder_name_key(struct zt_server *server, struct osk_key *key) {
+	char *name = server->folder_name;
+	size_t len = strlen(name);
+	if (key->keycode == KEY_BACKSPACE) {
+		while (len > 0 && ((unsigned char)name[len - 1] & 0xc0) == 0x80) len--;
+		name[len > 0 ? len - 1 : 0] = 0;
+	} else if (key->keycode == KEY_ENTER) {
+		folder_name_done(server);
+		return;
+	} else if (key->keycode == KEY_SPACE) {
+		if (len + 1 < sizeof(server->folder_name)) {
+			name[len] = ' ';
+			name[len + 1] = 0;
+		}
+	} else if (key->label && key->label[0] && len + strlen(key->label) < sizeof(server->folder_name)) {
+		bool cap = len == 0;
+		strcat(name, key->label);
+		if (cap && !key->label[1] && key->label[0] >= 'a' && key->label[0] <= 'z') {
+			name[0] = (char)(name[0] - 'a' + 'A');
+		}
+	} else {
+		return;
+	}
+	folder_draw(server);
+	damage(server);
+}
+
+static void folder_close(struct zt_server *server) {
+	if (server->folder_open < 0) return;
+	folder_name_done(server);
+	server->folder_open = -1;
+	animate(server, &server->folder_t, 0.0f, 140, 0, false);
+	damage(server);
+}
+
+/* member `k` of the open folder back onto Start */
+static void folder_take_out(struct zt_server *server, int k) {
+	int index = server->folder_open;
+	struct tile *t = &server->tiles[index];
+	int id = folder_id(t->command);
+	struct folder *fo = &server->folders[id];
+	if (k < 0 || k >= fo->n || server->n_tiles >= MAX_TILES) return;
+	struct folder_member m = fo->m[k];
+	memmove(&fo->m[k], &fo->m[k + 1], (size_t)(fo->n - 1 - k) * sizeof(fo->m[0]));
+	fo->n--;
+	wlr_log(WLR_INFO, "start: '%s' out of its folder", m.label);
+	tiles_rest(server);
+	add_tile(server, m.size, m.color_name, m.label, m.icon, m.command);
+	draw_tile(server, server->n_tiles - 1);
+	if (fo->n <= 1) {
+		/* nothing left to hold together: the folder goes, its last tile in its place */
+		if (fo->n == 1) {
+			tile_become(server, t, &fo->m[0]);
+		}
+		memset(fo, 0, sizeof(*fo));
+		server->folder_open = -1;
+		snap(server, &server->folder_t, 0.0f);
+		if (folder_id(t->command) >= 0) {
+			tile_remove(server, index);
+		} else {
+			draw_tile(server, index);
+		}
+	} else {
+		draw_tile(server, index);
+		folder_draw(server);
+	}
+	tiles_replace(server);
+	save_tiles(server);
+	hap(server, HAP_CLICK, HG_TILES);
+}
+
+/* a lift on the open folder: a tile of it starts (held: comes out); anywhere
+ * else closes it */
+static void folder_tap(struct zt_server *server, double x, double y, bool held) {
+	int index = server->folder_open;
+	if (index < 0 || index >= server->n_tiles) return;
+	struct folder *fo = &server->folders[folder_id(server->tiles[index].command)];
+	double gutter = tile_gutter(server), margin = 2 * gutter, cell = server->folder_cell;
+	double py = y - STATUS_H - server->folder_top - 46, px = x - margin;
+	if (server->folder_naming) {
+		if (py < 0 && py >= -46) return;	/* on the box: it stays */
+		folder_name_done(server);	/* anywhere else: the name is kept, nothing else */
+		return;
+	}
+	if (!held && py < 0 && py >= -46) {
+		folder_name_begin(server);	/* the name: type a new one */
+		return;
+	}
+	int k = -1;
+	if (px >= 0 && py >= 0 && cell > 0) {
+		int c = (int)(px / (cell + gutter)), r = (int)(py / (cell + gutter));
+		if (c < server->folder_cols && px - c * (cell + gutter) < cell && py - r * (cell + gutter) < cell) {
+			k = r * server->folder_cols + c;
+		}
+	}
+	if (k < 0 || k >= fo->n) {
+		folder_close(server);
+		return;
+	}
+	if (held) {
+		folder_take_out(server, k);
+		return;
+	}
+	char command[256];
+	snprintf(command, sizeof(command), "%s", fo->m[k].command);
+	server->folder_open = -1;
+	snap(server, &server->folder_t, 0.0f);
+	launch_tile_as(server, index, command);
+}
+
+/* held still over a tile for FOLD_HOLD_MS: not a folder after all, it moves there */
+static void tile_drag(struct zt_server *server, struct touch_point *p);
+static int fold_held(void *data) {
+	struct zt_server *server = data;
+	struct touch_point *p = server->drag_touch;
+	if (server->editing && p && p->used && p->dragging && server->fold_target >= 0) {
+		tile_drag(server, p);
 	}
 	return 0;
 }
@@ -17590,6 +18424,34 @@ static void tile_drag(struct zt_server *server, struct touch_point *p) {
 	c = c < 0 ? 0 : c + cw > server->units ? server->units - cw : c;
 	r = r < 0 ? 0 : r > TILE_ROWS - 4 ? TILE_ROWS - 4 : r;
 	uint32_t now = now_ms();
+	/* Its middle over another tile (not a folder over anything): let go
+	 * there, the two make a folder (Windows 10). The others stay where they
+	 * are meanwhile; held there FOLD_HOLD_MS, it takes that one's place as
+	 * before (fold_timer, for a finger held still). Over a free place, the
+	 * others make room at once. */
+	int target = -1;
+	if (folder_id(t->command) < 0) {
+		double mx = left + t->w / 2, my = top + t->h / 2;
+		for (int j = 0; j < server->n_tiles; j++) {
+			struct tile *o = &server->tiles[j];
+			if (j != server->edit && mx >= o->x && mx < o->x + o->w && my >= o->y && my < o->y + o->h) {
+				target = j;
+			}
+		}
+	}
+	if (target != server->fold_target) {
+		server->fold_target = target;
+		server->fold_since = now;
+		if (target >= 0) {
+			hap(server, HAP_TICK, HG_TILES);
+			if (!server->fold_timer) server->fold_timer = wl_event_loop_add_timer(server->loop, fold_held, server);
+			wl_event_source_timer_update(server->fold_timer, FOLD_HOLD_MS + 20);
+		}
+	}
+	if (target >= 0 && now - server->fold_since < FOLD_HOLD_MS) {
+		damage(server);
+		return;
+	}
 	if ((r != t->row || c != t->col) && now - server->reorder_ms > 120) {
 		server->reorder_ms = now;
 		tiles_rest(server);
@@ -17624,6 +18486,9 @@ static void tile_resize(struct zt_server *server, int index) {
 	tiles_replace(server);
 	t->off_x = t->off_y = 0;	/* it changes shape where it stands */
 	draw_tile(server, index);
+	if (t->size != TILE_SMALL && t->live) {
+		draw_tile_back(server, index);	/* its other face too, at the new size (not stretched) */
+	}
 	save_tiles(server);
 	hap(server, HAP_CLICK, HG_TILES);
 }
@@ -17631,6 +18496,22 @@ static void tile_resize(struct zt_server *server, int index) {
 static void tile_unpin(struct zt_server *server, int index) {
 	wlr_log(WLR_INFO, "start: unpinned '%s'", server->tiles[index].label);
 	tiles_rest(server);
+	int fid = folder_id(server->tiles[index].command);
+	if (fid >= 0) {
+		/* a folder: what was in it comes back onto Start */
+		struct folder fo = server->folders[fid];
+		memset(&server->folders[fid], 0, sizeof(server->folders[fid]));
+		tile_remove(server, index);
+		for (int k = 0; k < fo.n; k++) {
+			add_tile(server, fo.m[k].size, fo.m[k].color_name, fo.m[k].label, fo.m[k].icon, fo.m[k].command);
+			draw_tile(server, server->n_tiles - 1);
+		}
+		editing_drop(server);
+		tiles_replace(server);
+		save_tiles(server);
+		hap(server, HAP_CLICK, HG_TILES);
+		return;
+	}
 	GLuint tex = server->tiles[index].layer.tex;
 	if (tex && gl_begin(server)) {
 		glDeleteTextures(1, &tex);
@@ -17741,6 +18622,10 @@ static void nav_activate(struct zt_server *server, int index) {
 		switcher_close(server);	/* any button: back to where we were */
 		return;
 	}
+	if (server->qr_on) {
+		qr_close(server);	/* any button: the reply goes unsent */
+		if (index == NAV_BACK) return;
+	}
 	if (index == NAV_SEARCH && server->osk_visible) {
 		wlr_log(WLR_INFO, "nav: search while the keyboard is up (keyboard dismissed)");
 		osk_show(server, false);
@@ -17754,6 +18639,7 @@ static void nav_activate(struct zt_server *server, int index) {
 	}
 	if (index == NAV_START) {
 		wlr_log(WLR_INFO, "nav: start");
+		folder_close(server);
 		if (server->shown) {
 			show_toplevel(server, NULL);
 		} else if (retro_on(server)) {
@@ -17784,6 +18670,8 @@ static void nav_activate(struct zt_server *server, int index) {
 			damage(server);
 		} else if (server->menu_open) {
 			menu_hide(server);
+		} else if (server->folder_open >= 0) {
+			folder_close(server);
 		} else if (server->board_state) {
 			board_close(server);	/* no scroll */
 		} else if (server->searching) {
@@ -18247,6 +19135,14 @@ static void note_add_from(struct zt_server *server, const char *who, const char 
 		server->n_notes++;
 	}
 	wlr_log(WLR_INFO, "notification from %s", app);	/* (never who or what: a log is kept) */
+	if (server->quiet_on) {
+		/* quiet hours: into the list and onto the lock, nothing else */
+		if (server->width == 0) return;
+		shade_notes_changed(server);
+		lock_notes_changed(server);
+		damage(server);
+		return;
+	}
 	ui_sound(server, UIS_NOTIFY);
 	if (server->width == 0) {
 		return;	/* no screen yet: it is in the list when there is one */
@@ -19187,6 +20083,12 @@ static void screen_set(struct zt_server *server, bool on) {
 		}
 	}
 	wlr_log(WLR_INFO, "screen %s", on ? "on" : "off");
+	if (!on && server->reach) {
+		server->reach = false;
+		snap(server, &server->reach_t, 0.0f);
+	}
+	if (!on) qr_close(server);	/* (an unsent reply is not left behind the lock) */
+	if (!on) folder_close(server);
 	if (glance) {
 		glance_start(server, glance_night);
 	}
@@ -19975,6 +20877,7 @@ static void lock_open(struct zt_server *server) {
 		run_detached("ztos-waydroid-power", "sync", NULL, NULL);
 	}
 	wlr_log(WLR_INFO, "unlocked");
+	if (server->corner_on) corner_set(server, false);	/* (the way out of Apps Corner) */
 }
 
 /* ---- the passcode over the lock (zrn-passcoded; passcoded/LOCKSCREEN-SPEC.md) ----
@@ -20478,7 +21381,19 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		screen_set(server, false);
 		return;
 	}
+	if (server->find_pid > 0) {
+		find_stop(server);	/* found: a touch stops the ring */
+		return;
+	}
 	phys_to_view(server, px, py, &x, &y);
+	if (server->reach_t > 0.001f && server->orient == 0) {
+		/* one-handed: the empty top puts it back; below it, what is drawn there */
+		if (py >= STATUS_H && py < STATUS_H + reach_px(server)) {
+			reach_set(server, false);
+			return;
+		}
+		y -= reach_px(server);
+	}
 	if (server->boot_logo_stage) {
 		server->boot_logo_stage = 0;
 		server->start_t = 1.0f;
@@ -20670,12 +21585,22 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 		p->role = ROLE_NONE;
 		return;
 	}
+	if (server->qr_on && in_area && py < server->height - NAV_H &&
+			!(server->osk_visible && y >= osk_top(server))) {
+		qr_touch(server, x - area_x(server), y);
+		p->role = ROLE_NONE;
+		return;
+	}
 	if (server->toast_y > 0.5f && y < TOAST_H && in_area) {
 		/* a finger on a notification's banner puts it away, and opens it
 		 * if its sender can (behind the lock, it stays in the list) */
 		if (!g_sys_toast[0] && !server->locked && server->n_notes > 0 && server->notes[0].reply[0]) {
-			/* a text: REPLY answers it, the rest opens its conversation */
-			note_reply(server, 0, x - area_x(server) >= area_w(server) - 12 - TOAST_REPLY_W - 8);
+			/* a text: REPLY answers it there and then, the rest opens its conversation */
+			if (x - area_x(server) >= area_w(server) - 12 - TOAST_REPLY_W - 8) {
+				qr_open(server, 0);
+			} else {
+				note_reply(server, 0, false);
+			}
 		} else if (!g_sys_toast[0] && !server->locked && server->n_notes > 0) {
 			note_open(server, 0);	/* (one that opens nothing just goes) */
 		}
@@ -20944,6 +21869,10 @@ static void touch_begin(struct zt_server *server, int32_t id, double px, double 
 			p->role = ROLE_BOARD;	/* the letters take every finger */
 			return;
 		}
+		if (server->folder_open >= 0) {
+			p->role = ROLE_FOLDER;	/* the open folder takes every finger */
+			return;
+		}
 		if (!server->start_back && server->start_t > 0.01f) {
 			return;	/* Start is on its way out */
 		}
@@ -21091,6 +22020,7 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 	}
 	double x, y;
 	phys_to_view(server, px, py, &x, &y);
+	if (server->reach_t > 0.001f && server->orient == 0) y -= reach_px(server);
 	p->x = x;
 	p->y = y;
 	p->px = px;
@@ -21377,7 +22307,7 @@ static void touch_update(struct zt_server *server, int32_t id, double px, double
 			/* across: Start and the app list change places; up and down:
 			 * whichever is in front scrolls. From here, not from where the
 			 * finger first touched: nothing jumps as the drag begins. */
-			int axis = server->editing || server->n_items == 0 ? 2 : drag_axis(x - p->x0, y - p->y0);
+			int axis = server->editing || server->n_items == 0 || server->corner_on ? 2 : drag_axis(x - p->x0, y - p->y0);
 			if (start_land(server) && !p->on_list) {
 				/* Landscape Start scrolls across, and the list is reached by
 				 * its arrow: a stroke more across than not scrolls (axis 2),
@@ -21523,6 +22453,10 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 	struct touch_point *p = touch_find(server, id, false);
 	if (!p) {
 		return;
+	}
+	if (server->reach && !cancelled && !p->moved && p->role != ROLE_NAV && p->role != ROLE_KEY &&
+			p->role != ROLE_CURSOR && p->role != ROLE_SHADE) {
+		reach_set(server, false);	/* a tap on something: the screen comes back up (Windows 10 Mobile) */
 	}
 	switch (p->role) {
 	case ROLE_POWEROFF: {
@@ -21840,7 +22774,12 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 				server->tiles[server->edit].held = false;	/* it settles into its place */
 				server->moving = true;
 				damage(server);
-				if (p->moved) {
+				int onto = server->fold_target;
+				server->fold_target = -1;
+				if (p->moved && onto >= 0 && (uint32_t)(now_ms() - server->fold_since) < FOLD_HOLD_MS &&
+						folder_merge(server, server->edit, onto)) {
+					/* (made a folder, or went into one) */
+				} else if (p->moved) {
 					save_tiles(server);
 				} else if (!p->long_pressed && !cancelled) {
 					edit_end(server);	/* a tap on it: done */
@@ -21900,6 +22839,11 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 			board_tap(server, p->x, p->y);
 		}
 		break;
+	case ROLE_FOLDER:
+		if (!cancelled && !p->moved) {
+			folder_tap(server, p->x, p->y, (uint32_t)(now_ms() - p->down_ms) >= FOLD_TAKE_MS);
+		}
+		break;
 	case ROLE_MENU:
 		if (p->long_pressed) {
 			break;	/* the finger that opened it, lifting */
@@ -21944,8 +22888,17 @@ static void touch_end(struct zt_server *server, int32_t id, uint32_t time, bool 
 		wl_event_source_timer_update(server->long_press_timer, 0);
 		server->nav_pressed = -1;
 		draw_nav(server);
+		if (!cancelled && p->moved && !p->long_pressed && p->py - p->py0 > REACH_SWIPE &&
+				fabs(p->px - p->px0) < p->py - p->py0) {
+			/* a swipe down on the bar: one-handed, or back from it */
+			reach_set(server, !server->reach);
+			break;
+		}
 		if (cancelled || p->moved || p->long_pressed) {
 			break;
+		}
+		if (server->reach) {
+			reach_set(server, false);	/* (a button: the screen comes back up first) */
 		}
 		nav_activate(server, p->index);
 		break;
@@ -23329,6 +24282,9 @@ static void ctl_command(struct zt_server *server, char *line) {
 			*text++ = 0;
 			bool phone = num[0] && strlen(num) < sizeof(server->notes[0].reply) &&
 				strspn(num + (num[0] == '+'), "0123456789") == strlen(num + (num[0] == '+')) && num[num[0] == '+'];
+			if (find_check(server, text)) {
+				return;	/* find my phone's word: it rings, and the text is not shown */
+			}
 			note_add_from(server, "", app, title, text);
 			/* (the title as it was kept, cut to its place) */
 			if (phone && server->n_notes > 0 &&
@@ -23445,6 +24401,10 @@ static void ctl_command(struct zt_server *server, char *line) {
 			if (server->shade_open || server->shade_h > 0) shade_bright_bake(server);	/* W10's slider */
 			damage(server);
 		}
+	} else if (strcmp(line, "corner on") == 0) {
+		/* Settings > Apps Corner's start (only while unlocked: it is the
+		 * owner's to start; leaving it is unlocking) */
+		if (!server->locked) corner_set(server, true);
 	} else if (sscanf(line, "tone %d", &id) == 1) {
 		/* colour temperature in Kelvin; 6500 is none */
 		server->tone_k = id;
@@ -23748,9 +24708,97 @@ static bool hardware_nav_keys(void) {
 	return back && home;
 }
 
+/* ---- find my phone ------------------------------------------------------------
+ * Settings > find my phone: a text that is the word set there (any case, and
+ * nothing else in it) rings the phone for FIND_MS at full volume, silent or
+ * not, and lights the screen with a banner; a touch or a key stops it. The
+ * text itself is not kept as a notification (the word stays the owner's). */
+#define FIND_MS		60000
+
+static int find_timeout(void *data);
+static void find_stop(struct zt_server *server) {
+	if (server->find_pid <= 0) return;
+	kill(-server->find_pid, SIGTERM);
+	kill(server->find_pid, SIGTERM);
+	server->find_pid = 0;
+	if (server->find_timer) wl_event_source_timer_update(server->find_timer, 0);
+	/* the speaker back to the media volume it had */
+	char percent[16];
+	snprintf(percent, sizeof(percent), "%d%%", server->volume * 100 / VOLUME_MAX);
+	run_detached("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", percent);
+	wlr_log(WLR_INFO, "find my phone: stopped");
+	wl_event_source_timer_update(server->toast_timer, 1);
+}
+
+static int find_timeout(void *data) {
+	find_stop(data);
+	return 0;
+}
+
+static void find_ring(struct zt_server *server) {
+	if (server->find_pid > 0) return;
+	char tone[80] = "Nokia-Tune.wav", line[80], path[512];
+	snprintf(path, sizeof(path), "%s/.config/ztmetro/ringtone", getenv("HOME") ? getenv("HOME") : "");
+	FILE *f = fopen(path, "r");
+	if (f && fgets(line, sizeof(line), f)) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (line[0] && strspn(line, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == strlen(line))
+			snprintf(tone, sizeof(tone), "%s", line);
+	}
+	if (f) fclose(f);
+	char file[600];
+	snprintf(file, sizeof(file), "/usr/local/share/sounds/ztos/phone/%s", tone);
+	if (access(file, R_OK) != 0) {
+		snprintf(file, sizeof(file), "/usr/local/share/sounds/ztos/phone/Nokia-Tune.wav");
+	}
+	run_detached("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "100%");
+	pid_t pid = vfork();	/* (not fork: see launch_core) */
+	if (pid == 0) {
+		setsid();
+		signal(SIGCHLD, SIG_DFL);
+		int null = open("/dev/null", O_RDWR);
+		if (null >= 0) {
+			dup2(null, 1);
+			dup2(null, 2);
+		}
+		close_inherited();
+		/* the tone over and over, until it is stopped (or FIND_MS) */
+		execlp("sh", "sh", "-c", "while :; do pw-play --volume 1.0 \"$0\" || sleep 1; done", file, (char *)NULL);
+		_exit(127);
+	}
+	if (pid < 0) return;
+	server->find_pid = pid;
+	if (!server->find_timer) server->find_timer = wl_event_loop_add_timer(server->loop, find_timeout, server);
+	wl_event_source_timer_update(server->find_timer, FIND_MS);
+	wlr_log(WLR_INFO, "find my phone: ringing");
+	if (!server->screen_on) screen_set(server, true);
+	activity(server);
+	hap(server, HAP_HEAVY, HG_SYSTEM);
+	snprintf(g_sys_toast, sizeof(g_sys_toast), "Someone is looking for this phone. Touch the screen to stop the ring.");
+	draw_toast(server);
+	animate(server, &server->toast_y, 1.0f, 300, 0, false);
+	wl_event_source_timer_update(server->toast_timer, FIND_MS);
+	damage(server);
+}
+
+/* a text that came in: true when it was the word (it rings, and is not kept) */
+static bool find_check(struct zt_server *server, const char *text) {
+	if (!server->find_on || strlen(server->find_word) < 4) return false;
+	while (*text == ' ' || *text == '\t') text++;
+	size_t n = strlen(text);
+	while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == '\t' || text[n - 1] == '\n' || text[n - 1] == '.')) n--;
+	if (n != strlen(server->find_word) || strncasecmp(text, server->find_word, n) != 0) return false;
+	find_ring(server);
+	return true;
+}
+
 /* A press of power or volume down while a call rings (see keyboard_handle_key):
  * passed to ztphone, true if taken */
 static bool ringing_key(struct zt_server *server, uint32_t keycode) {
+	if (server->find_pid > 0 && (keycode == KEY_POWER || keycode == KEY_VOLUMEDOWN || keycode == KEY_VOLUMEUP)) {
+		find_stop(server);	/* found: any key stops the ring */
+		return true;
+	}
 	/* An alarm ringing in front: power or either volume key snoozes it (the
 	 * timer: stops it), told to ztalarmd, which takes the ring away */
 	struct zt_toplevel *af = server->alarm_ringing ? call_front(server) : NULL;
@@ -27702,6 +28750,7 @@ static void render_frame(struct zt_server *server) {
 			fminf(1.0f, server->shade_h / (float)SHADE_MAX_H) : 0.0f;
 		server->recede = 1.0f - (1.0f - server->shade_scale) * shade_p;
 		server->recede_on = shade_p > 0.0f;
+		server->reach_scope = server->orient == 0;
 		float clear_k = 1.0f - server->shade_dim * shade_p;
 		glClearColor(ar[0] * server->tint[0] * clear_k,
 			ar[1] * server->tint[1] * clear_k, ar[2] * server->tint[2] * clear_k, 1);
@@ -27712,6 +28761,7 @@ static void render_frame(struct zt_server *server) {
 			fminf(1.0f, server->shade_h / (float)SHADE_MAX_H) : 0.0f;
 		server->recede = 1.0f - (1.0f - server->shade_scale) * shade_p;
 		server->recede_on = shade_p > 0.0f;
+		server->reach_scope = server->orient == 0;
 		float clear_k = 1.0f - server->shade_dim * shade_p;
 		glClearColor(((clear >> 16) & 0xff) / 255.0f * server->tint[0] * clear_k,
 			((clear >> 8) & 0xff) / 255.0f * server->tint[1] * clear_k, (clear & 0xff) / 255.0f * server->tint[2] * clear_k, 1);
@@ -27862,7 +28912,7 @@ static void render_frame(struct zt_server *server) {
 		!server->lf_on && !bd_start && !desk_on(server);	/* (opening with the flip, Start shows round it) */
 	bool switcher_covers = server->switch_t > 0.001f && !server->lf_on && !desk_on(server);
 	server->plane_surface = NULL;
-	if (app && app->mapped && !dm_lock) {
+	if (app && app->mapped && !dm_lock && server->reach_t < 0.001f) {
 		app_origin(app, &draw.ox, &draw.oy);
 		double gdx;
 		draw.fit = app_draw_fit(server, app, &gdx);
@@ -28006,6 +29056,8 @@ static void render_frame(struct zt_server *server) {
 				/* rearranging: the one held comes forward, the others stand back */
 				if (i == server->edit) {
 					grow = 1.0f + 0.06f * server->edit_t;
+				} else if (i == server->fold_target) {
+					grow = 1.0f + 0.04f * server->edit_t;	/* the folder it would make */
 				} else {
 					grow = 1.0f - 0.08f * server->edit_t;
 					dim = 1.0f - 0.45f * server->edit_t;
@@ -28064,6 +29116,9 @@ static void render_frame(struct zt_server *server) {
 			if (server->tile_pick && server->tile_pick_layer.tex) {
 				layer_draw(server, &server->tile_pick_layer, page_dx, (float)pick_top(server), a);
 			}
+		}
+		if (server->folder_t > 0.01f && server->folder_layer.tex) {
+			layer_draw(server, &server->folder_layer, page_dx, (float)STATUS_H, server->folder_t);
 		}
 
 		if (server->n_items > 0 && server->round_arrow.tex && server->page < 0.999f &&
@@ -28537,6 +29592,7 @@ static void render_frame(struct zt_server *server) {
 	}
 	view_end(server);	/* (the logo, the bars and the lock are on the glass) */
 	server->recede_on = false;	/* (the bars and the action centre stay where they are) */
+	server->reach_scope = false;
 	if (server->rot_phase == ROT_SNAP) {
 		if (!server->rot_snap_early) {
 			rot_snapshot(server, output);	/* what is between the bars now, for the turn */
@@ -28818,6 +29874,9 @@ static void render_frame(struct zt_server *server) {
 	}
 	if (server->toast_y > 0.02f && server->toast_layer.tex) {
 		layer_draw_swivel(server, &server->toast_layer, server->toast_y);
+	}
+	if (server->qr_on && server->qr_layer.tex) {
+		layer_draw(server, &server->qr_layer, area_x(server), 0, 1.0f);
 	}
 	if (server->dialog_y > 1.0f - (float)server->dialog_h && server->dialog_layer.tex) {
 		float t = (server->dialog_y + (float)server->dialog_h) / (float)server->dialog_h;
@@ -29432,6 +30491,10 @@ static int reload(int signal_number, void *data) {
 	server->edit = -1;
 	server->drag_touch = NULL;
 	server->edit_t = 0;
+	server->fold_target = -1;
+	server->folder_open = -1;
+	server->folder_t = 0;
+	memset(server->folders, 0, sizeof(server->folders));	/* (read again with the tiles) */
 	load_tiles(server);
 	for (int i = 0; old_tiles && i < server->n_tiles; i++) {
 		char key[128], old_key[128];
@@ -29660,6 +30723,88 @@ static int render_to_files(struct zt_server *server, const char *dir) {
 		g_dump_name = "android-tiles";
 		zt_buffer_show(server, &server->glance_layer, ab, acr, 4 * cell + 2 * cell * 2 + 8 * 5 + 4 * cell, 4 * cell + 16);
 	}
+	if (getenv("ZT_QR_TEST")) {
+		/* the quick reply's box, with something typed (made up) */
+		snprintf(server->qr_who, sizeof(server->qr_who), "Alex");
+		snprintf(server->qr_said, sizeof(server->qr_said), "Are you coming to the office today?");
+		snprintf(server->qr_text, sizeof(server->qr_text), "Yes, around ten");
+		g_dump_name = "quick-reply";
+		qr_draw(server);
+		server->qr_text[0] = 0;
+	}
+	if (getenv("ZT_QUICK_TEST")) {
+		/* the new quick actions in the action centre's first places */
+		server->quick[0] = Q_NIGHT;
+		server->quick[1] = Q_CAMERA;
+		server->quick[2] = Q_QUIET;
+		server->quick[3] = Q_SAVER;
+		server->night_on = true;
+		server->quiet_on = true;
+	}
+	if (getenv("ZT_FOLDER_TEST")) {
+		/* a folder's tile in each size, and the folder open (nothing saved) */
+		static const char *names[6][2] = { { "Phone", "phone" }, { "People", "people" }, { "Mail", "mail" },
+			{ "Music", "music" }, { "Camera", "camera" }, { "Maps", "map" } };
+		static const char *colors[6] = { "accent", "accent", "cobalt", "orange", "accent", "emerald" };
+		struct folder *fo = &server->folders[MAX_FOLDERS - 1];
+		struct folder keep = *fo;
+		memset(fo, 0, sizeof(*fo));
+		fo->used = true;
+		for (int k = 0; k < 6; k++) {
+			struct folder_member *m = &fo->m[fo->n++];
+			m->size = TILE_MEDIUM;
+			snprintf(m->color_name, sizeof(m->color_name), "%s", colors[k]);
+			snprintf(m->label, sizeof(m->label), "%s", names[k][0]);
+			snprintf(m->icon, sizeof(m->icon), "%s", names[k][1]);
+			snprintf(m->command, sizeof(m->command), "true");
+		}
+		static const enum tile_size sizes[4] = { TILE_SMALL, TILE_MEDIUM, TILE_WIDE, TILE_LARGE };
+		double cell = 70, x = 8;
+		cairo_t *fcr;
+		double fw = 4 * cell + 2 * cell * 2 + 8 * 5 + 4 * cell;
+		struct zt_buffer *fb = zt_buffer_create(server, fw, 4 * cell + 16, &fcr);
+		cairo_set_source_rgb(fcr, 0.1, 0.1, 0.1);
+		cairo_paint(fcr);
+		for (int k = 0; k < 4; k++) {
+			struct tile t;
+			memset(&t, 0, sizeof(t));
+			t.size = sizes[k];
+			t.w = tile_cw(t.size) * cell;
+			t.h = tile_ch(t.size) * cell;
+			snprintf(t.command, sizeof(t.command), "folder:%d", MAX_FOLDERS - 1);
+			snprintf(t.label, sizeof(t.label), "Folder");
+			cairo_save(fcr);
+			cairo_translate(fcr, x, 8);
+			set_rgb(fcr, server->accent);
+			cairo_rectangle(fcr, 0, 0, t.w, t.h);
+			cairo_fill(fcr);
+			folder_face(server, fcr, &t);
+			cairo_restore(fcr);
+			x += t.w + 8;
+		}
+		g_dump_name = "folder-tiles";
+		zt_buffer_show(server, &server->glance_layer, fb, fcr, fw, 4 * cell + 16);
+		if (server->n_tiles < MAX_TILES) {
+			int n0 = server->n_tiles;
+			add_tile(server, TILE_MEDIUM, "accent", "Folder", "folder", "folder:15");
+			struct tile *t = &server->tiles[n0];
+			t->x = 2 * tile_gutter(server);
+			t->y = 240;
+			t->w = t->h = 2 * cell;
+			server->folder_open = n0;
+			g_dump_name = "folder-open";
+			folder_draw(server);
+			server->folder_naming = true;
+			snprintf(server->folder_name, sizeof(server->folder_name), "Games");
+			g_dump_name = "folder-naming";
+			folder_draw(server);
+			server->folder_naming = false;
+			server->folder_open = -1;
+			server->n_tiles = n0;
+			memset(&server->tiles[n0], 0, sizeof(server->tiles[n0]));
+		}
+		*fo = keep;
+	}
 	g_dump_name = "glance";
 	glance_draw(server);
 	g_dump_name = "poweroff-restart";
@@ -29794,6 +30939,8 @@ int main(int argc, char *argv[]) {
 	server.ctl_fd = -1;
     server.auth_fd = -1;
 	server.tapped = -1;
+	server.fold_target = -1;
+	server.folder_open = -1;
 	server.tapped_item = -1;
 	server.edit = -1;
 	server.menu_item = -1;

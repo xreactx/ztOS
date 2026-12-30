@@ -90,6 +90,9 @@ enum page {
 	PAGE_WALLGET,	/* background photos from open collections: wallget.h */
 	PAGE_DROIDLOOM,	/* Droidloom Android runtime on/off, status and restart */
 	PAGE_UPDATE,	/* phone update: ztos-update's state, check and install */
+	PAGE_CORNER,	/* Apps Corner: the apps someone else may use, and starting it */
+	PAGE_FIND,	/* find my phone: the word a text rings it with */
+	PAGE_STORAGE,	/* storage sense: what uses the space, and clearing what is temporary */
 };
 
 enum action {
@@ -98,7 +101,8 @@ enum action {
 	ACT_PC_TOGGLE = 800, ACT_PC_CHANGE, ACT_PC_KEY, ACT_PC_BOX, ACT_PC_SUBMIT, ACT_PC_KIND, ACT_PC_ARCHIVE,
 	ACT_PC_KEY_DONE, ACT_PC_KEY_SAVE,
 	ACT_RINGTONE = 700,
-	ACT_APP_SELECT = 600, ACT_APP_BACKGROUND, ACT_APP_BATCH,
+	ACT_APP_SELECT = 600, ACT_APP_BACKGROUND, ACT_APP_BATCH, ACT_CORNER_APP, ACT_CORNER_START,
+	ACT_FIND_TOGGLE, ACT_FIND_WORD, ACT_FIND_SAVE, ACT_STORAGE_CLEAN,
 	ACT_DATE_AUTO = 500, ACT_DATE_FIELD, ACT_DATE_REGION, ACT_DATE_SAVE, ACT_DATE_SYNC, ACT_DATE_LANG,
 	ACT_NONE = 0,
 	ACT_OPEN_PAGE,
@@ -153,6 +157,7 @@ enum action {
 	ACT_KEY_SOUND,
 	ACT_AUTOCORRECT,	/* the keyboard fixes a slip as a word ends */
 	ACT_SWIPE,		/* a finger drawn over the letters types a word */
+	ACT_PIC_TILES,		/* W10: Start's picture in the tiles, not behind them */
 	ACT_MOBILE_DATA,
 	ACT_ROAMING,
 	ACT_NETWORK_MODE,
@@ -213,10 +218,12 @@ static const struct { const char *key, *title, *about; } HAPTIC_GROUPS[] = {
 
 /* The quick actions there are, as the shell names them in `quick`. */
 static const char *const QUICK_IDS[] = { "wifi", "data", "bluetooth", "airplane", "rotation",
-	"flashlight", "location", "brightness", "settings", "vibrate", "none" };
+	"flashlight", "location", "brightness", "settings", "vibrate", "saver", "nightlight", "camera",
+	"quiet", "none" };
 static const char *const QUICK_NAMES[] = { "Wi-Fi", "Mobile data", "Bluetooth", "Airplane mode",
-	"Rotation lock", "Flashlight", "Location", "Brightness", "All settings", "Vibration", "(empty)" };
-#define N_QUICK 11
+	"Rotation lock", "Flashlight", "Location", "Brightness", "All settings", "Vibration",
+	"Battery saver", "Night light", "Camera", "Quiet hours", "(empty)" };
+#define N_QUICK 15
 
 struct network {
 	char ssid[64];
@@ -278,6 +285,9 @@ static struct {
 	bool key_sound;
 	bool autocorrect;	/* config `autocorrect`: the shell's keyboard mends typos */
 	bool swipe;		/* config `swipe`: swipe typing */
+	bool pic_in_tiles;	/* config `start_picture = tiles` (W10: else full screen) */
+	bool find_on;		/* config `find_phone`: a text with find_word rings the phone */
+	char find_word[64];	/* config `find_word` */
 	int media_vol;
 	int ring_vol;
 	bool vibrate_ring;
@@ -722,6 +732,12 @@ static void config_load(void) {
             app.key_sound = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
         } else if (strcmp(key, "swipe") == 0) {
             app.swipe = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
+        } else if (strcmp(key, "start_picture") == 0) {
+            app.pic_in_tiles = strcmp(val, "tiles") == 0;
+        } else if (strcmp(key, "find_phone") == 0) {
+            app.find_on = strcmp(val, "on") == 0;
+        } else if (strcmp(key, "find_word") == 0) {
+            snprintf(app.find_word, sizeof(app.find_word), "%s", val);
         } else if (strcmp(key, "autocorrect") == 0) {
             app.autocorrect = strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
         } else if (strcmp(key, "ring_volume") == 0) {
@@ -1228,7 +1244,7 @@ static void auto_load(void) {
 
 static void config_save(void) {
 	static const int timeouts[] = { 30, 60, 180, 300, 0 };
-	enum { N_KEYS = 31 + N_HAPTIC_GROUPS };
+	enum { N_KEYS = 34 + N_HAPTIC_GROUPS };
 	struct { const char *key; char value[300]; bool written; } keys[N_KEYS] = {
 		{ .key = "accent" }, { .key = "columns" }, { .key = "haptics" },
 		{ .key = "brightness" }, { .key = "timeout" }, { .key = "demo_tiles" },
@@ -1283,6 +1299,12 @@ static void config_save(void) {
 	snprintf(keys[28 + N_HAPTIC_GROUPS].value, 32, "%s", app.glance ? "on" : "off");
 	keys[30 + N_HAPTIC_GROUPS].key = "swipe";
 	snprintf(keys[30 + N_HAPTIC_GROUPS].value, 32, "%s", app.swipe ? "on" : "off");
+	keys[31 + N_HAPTIC_GROUPS].key = "start_picture";
+	snprintf(keys[31 + N_HAPTIC_GROUPS].value, 32, "%s", app.pic_in_tiles ? "tiles" : "full");
+	keys[32 + N_HAPTIC_GROUPS].key = "find_phone";
+	snprintf(keys[32 + N_HAPTIC_GROUPS].value, 32, "%s", app.find_on ? "on" : "off");
+	keys[33 + N_HAPTIC_GROUPS].key = "find_word";
+	snprintf(keys[33 + N_HAPTIC_GROUPS].value, 80, "%s", app.find_word);
 	keys[27 + N_HAPTIC_GROUPS].key = "autocorrect";
 	snprintf(keys[27 + N_HAPTIC_GROUPS].value, 32, "%s", app.autocorrect ? "on" : "off");
 	snprintf(keys[0].value, 32, "%s", ACCENTS[app.accent].name);
@@ -1652,6 +1674,8 @@ static double draw_main(cairo_t *cr) {
 	y = zmc_entry(cr, y, "display", detail, ACT_OPEN_PAGE, PAGE_DISPLAY);
 	y = zmc_entry(cr, y, "touch", touch_summary(detail, sizeof(detail)), ACT_OPEN_PAGE, PAGE_TOUCH);
 	y = zmc_entry(cr, y, "passcode", pc_summary(), ACT_OPEN_PAGE, PAGE_PASSCODE);
+	y = zmc_entry(cr, y, "find my phone", app.find_on && strlen(app.find_word) >= 4 ? "on: a text with your word rings it" :
+		"off", ACT_OPEN_PAGE, PAGE_FIND);
 
 	wifi_summary(wifi, sizeof(wifi));
 	y = zmc_entry(cr, y, "Wi-Fi", wifi, ACT_OPEN_PAGE, PAGE_WIFI);
@@ -1688,6 +1712,7 @@ static double draw_main(cairo_t *cr) {
 	snprintf(detail, sizeof(detail), "%d%%, %s", bat,
 		saver_marked() ? "battery saver on" : "profiles, boost, sleep");
 	y = zmc_entry(cr, y, "power management", detail, ACT_OPEN_PAGE, PAGE_POWER);
+	y = zmc_entry(cr, y, "storage sense", "what uses the phone's space, and cleaning up", ACT_OPEN_PAGE, PAGE_STORAGE);
 
 	const struct hw_info *hw = hw_info();
 	snprintf(detail, sizeof(detail), "%s%s%d cores, %s", hw->soc_short, hw->soc_short[0] ? ", " : "", hw->cores, app.cpu_gov);
@@ -1852,11 +1877,241 @@ static double draw_app_detail(cairo_t *cr) {
 	return y;
 }
 
+/* ---- storage sense (Windows 10 Mobile) ---------------------------------------
+ * What uses the phone's space: the home folders, Android, what is only
+ * temporary (thumbnails, pip's downloads, the App Store's finished builds),
+ * the rest of the caches, and the system with its apps (what is left). Sizes
+ * come from du, off the drawing thread; clean up removes the temporary ones. */
+enum { ST_PICTURES, ST_MUSIC, ST_VIDEOS, ST_DOCS, ST_ANDROID, ST_TEMP, ST_CACHE, ST_N };
+static const char *const ST_NAMES[ST_N] = { "Pictures", "Music", "Videos", "Documents + downloads",
+	"Android apps", "Temporary files", "Other app data" };
+static long long st_kb[ST_N];
+static bool st_known, st_cleaning;
+static FILE *st_pipe;
+static char st_buf[4096];
+static size_t st_len;
+
+#define ST_DU "cd \"$HOME\" 2>/dev/null || exit 0; " \
+	"for d in Pictures Music Videos Documents Downloads .local/share/waydroid .cache " \
+	".cache/thumbnails .cache/pip .cache/ztstore/build; do " \
+	"[ -e \"$d\" ] && du -sk \"$d\" 2>/dev/null; done"
+/* only what is made again by itself; the App Store's builds not while one runs */
+#define ST_CLEAN "[ -n \"$HOME\" ] && [ -d \"$HOME/.cache\" ] && " \
+	"rm -rf -- \"$HOME/.cache/thumbnails\" \"$HOME/.cache/pip\"; " \
+	"[ -n \"$HOME\" ] && [ -d \"$HOME/.cache/ztstore\" ] && ! pgrep -x makepkg >/dev/null && " \
+	"rm -rf -- \"$HOME/.cache/ztstore/build\"; "
+
+static void st_ready(int fd, void *data) {
+	(void)data;
+	ssize_t n = read(fd, st_buf + st_len, sizeof(st_buf) - 1 - st_len);
+	if (n > 0) {
+		st_len += (size_t)n;
+		if (st_len < sizeof(st_buf) - 1) return;
+	}
+	zmc_watch_fd(fd, NULL, NULL);
+	pclose(st_pipe);
+	st_pipe = NULL;
+	st_buf[st_len] = 0;
+	memset(st_kb, 0, sizeof(st_kb));
+	long long cache = 0, temp = 0;
+	for (char *line = strtok(st_buf, "\n"); line; line = strtok(NULL, "\n")) {
+		long long kb = 0;
+		char name[200];
+		if (sscanf(line, "%lld %199[^\n]", &kb, name) != 2) continue;
+		if (!strcmp(name, "Pictures")) st_kb[ST_PICTURES] = kb;
+		else if (!strcmp(name, "Music")) st_kb[ST_MUSIC] = kb;
+		else if (!strcmp(name, "Videos")) st_kb[ST_VIDEOS] = kb;
+		else if (!strcmp(name, "Documents") || !strcmp(name, "Downloads")) st_kb[ST_DOCS] += kb;
+		else if (!strcmp(name, ".local/share/waydroid")) st_kb[ST_ANDROID] = kb;
+		else if (!strcmp(name, ".cache")) cache = kb;
+		else temp += kb;
+	}
+	st_kb[ST_TEMP] = temp;
+	st_kb[ST_CACHE] = cache > temp ? cache - temp : 0;
+	st_known = true;
+	st_cleaning = false;
+	zmc_busy(false);
+	zmc_redraw();
+}
+
+static void st_refresh(const char *first) {
+	if (st_pipe) return;
+	char command[1024];
+	snprintf(command, sizeof(command), "%s%s", first ? first : "", ST_DU);
+	st_pipe = popen(command, "r");
+	if (!st_pipe) return;
+	st_len = 0;
+	zmc_watch_fd(fileno(st_pipe), st_ready, NULL);
+	zmc_busy(true);
+}
+
+static void st_size(char *out, size_t size, long long kb) {
+	if (kb >= 1024LL * 1024) snprintf(out, size, "%.1f GB", kb / (1024.0 * 1024));
+	else if (kb >= 1024) snprintf(out, size, "%.0f MB", kb / 1024.0);
+	else snprintf(out, size, "%lld KB", kb);
+}
+
+static double draw_storage(cairo_t *cr) {
+	double y = zmc_header(cr, "storage sense");
+	struct statvfs fs;
+	long long total = 0, avail = 0;
+	if (statvfs("/", &fs) == 0) {
+		total = (long long)fs.f_blocks * (long long)fs.f_frsize / 1024;
+		avail = (long long)fs.f_bavail * (long long)fs.f_frsize / 1024;
+	}
+	long long used = total - avail;
+	char a[32], b[32], line[160];
+	st_size(a, sizeof(a), used);
+	st_size(b, sizeof(b), total);
+	zmc_fg(cr);
+	snprintf(line, sizeof(line), "%s used of %s", a, b);
+	y += zmc_text(cr, line, FONT_SEMILIGHT, 22, MARGIN, y, zmc.width - 2 * MARGIN) + 8;
+	/* the whole of it: used in the accent, free in grey */
+	double bw = zmc.width - 2 * MARGIN;
+	cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+	cairo_rectangle(cr, MARGIN, y, bw, 10);
+	cairo_fill(cr);
+	zmc_accent(cr);
+	cairo_rectangle(cr, MARGIN, y, total > 0 ? bw * (double)used / total : 0, 10);
+	cairo_fill(cr);
+	y += 18;
+	st_size(a, sizeof(a), avail);
+	snprintf(line, sizeof(line), "%s free", a);
+	cairo_set_source_rgb(cr, .6, .6, .6);
+	y += zmc_text(cr, line, FONT_REGULAR, 13, MARGIN, y, 0) + 22;
+	if (!st_known) {
+		if (!st_pipe) st_refresh(NULL);
+		cairo_set_source_rgb(cr, .6, .6, .6);
+		return y + zmc_text(cr, st_cleaning ? "Cleaning up\u2026" : "Adding it up\u2026", FONT_REGULAR, 14,
+			MARGIN, y, zmc.width - 2 * MARGIN) + 20;
+	}
+	long long counted = 0;
+	for (int k = 0; k < ST_N; k++) counted += st_kb[k];
+	long long rows[ST_N + 1];
+	memcpy(rows, st_kb, sizeof(st_kb));
+	rows[ST_N] = used > counted ? used - counted : 0;	/* the system and its apps: the rest */
+	for (int k = 0; k <= ST_N; k++) {
+		zmc_fg(cr);
+		zmc_text_line(cr, k < ST_N ? ST_NAMES[k] : "System and apps", FONT_SEMILIGHT, 20, MARGIN, y, bw - 90);
+		st_size(a, sizeof(a), rows[k]);
+		double tw = zmc_text_width(a, FONT_REGULAR, 14);
+		cairo_set_source_rgb(cr, .6, .6, .6);
+		zmc_text(cr, a, FONT_REGULAR, 14, MARGIN + bw - tw, y + 6, 0);
+		cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+		cairo_rectangle(cr, MARGIN, y + 34, bw, 4);
+		cairo_fill(cr);
+		zmc_accent(cr);
+		double f = used > 0 ? (double)rows[k] / used : 0;
+		cairo_rectangle(cr, MARGIN, y + 34, bw * (f > 1 ? 1 : f), 4);
+		cairo_fill(cr);
+		y += 54;
+	}
+	st_size(a, sizeof(a), st_kb[ST_TEMP]);
+	snprintf(line, sizeof(line), st_kb[ST_TEMP] > 0 ? "frees about %s" : "nothing to clear now", a);
+	y = zmc_entry(cr, y + 8, "clean up temporary files", line, ACT_STORAGE_CLEAN, 0);
+	return y + 20;
+}
+
+/* ---- find my phone -------------------------------------------------------------
+ * A text that is the word set here (any case, nothing else in it) rings the
+ * phone at full volume for a minute, through silent; the screen coming on, or
+ * the power key, stops it. The shell does it (config find_phone, find_word). */
+static int find_focus = -1;
+static char find_edit[64];
+static double draw_find(cairo_t *cr) {
+	double y = zmc_header(cr, "find my phone");
+	y = zmc_switch(cr, y, "Ring it with a text", app.find_on, ACT_FIND_TOGGLE);
+	cairo_set_source_rgb(cr, .6, .6, .6);
+	y += zmc_text(cr, "From any phone, text the word below to this one. It rings at full volume for a minute, "
+		"even when it is silent. Touch its screen or press a key to stop it.", FONT_REGULAR, 14, MARGIN, y,
+		zmc.width - 2 * MARGIN) + 18;
+	y = zmc_textbox(cr, y, "Secret word (4 letters or more, no spaces)", find_focus == 0 ? find_edit : app.find_word,
+		find_focus == 0, ACT_FIND_WORD, 0);
+	if (find_focus == 0) y = zmc_entry(cr, y, "save", strlen(find_edit) >= 4 ? "keep this word" : "at least 4 letters",
+		ACT_FIND_SAVE, 0);
+	return y + 20;
+}
+
+/* ---- Apps Corner (Windows 10 Mobile) ----------------------------------------
+ * The apps chosen here (their desktop ids, one a line in
+ * ~/.config/ztmetro/corner) are all Start has while it is on: nothing else
+ * starts, the app list and the settings are out of reach. The shell starts it
+ * on "corner on"; unlocking the phone (with its passcode, if it has one) ends it. */
+#define CORNER_MAX 16
+static char corner_ids[CORNER_MAX][256];
+static int corner_n = -1;
+
+static void corner_path(char *out, size_t size) {
+	snprintf(out, size, "%s/.config/ztmetro/corner", getenv("HOME") ? getenv("HOME") : "");
+}
+
+static void corner_load(void) {
+	char path[512], line[300];
+	corner_path(path, sizeof(path));
+	corner_n = 0;
+	FILE *f = fopen(path, "r");
+	while (f && fgets(line, sizeof(line), f) && corner_n < CORNER_MAX) {
+		line[strcspn(line, "\r\n")] = 0;
+		if (line[0]) snprintf(corner_ids[corner_n++], sizeof(corner_ids[0]), "%s", line);
+	}
+	if (f) fclose(f);
+}
+
+static bool corner_has(const char *id) {
+	for (int i = 0; i < corner_n; i++) if (!strcmp(corner_ids[i], id)) return true;
+	return false;
+}
+
+static void corner_save(void) {
+	char path[512], tmp[520];
+	corner_path(path, sizeof(path));
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return;
+	for (int i = 0; i < corner_n; i++) fprintf(f, "%s\n", corner_ids[i]);
+	if (fclose(f) == 0) rename(tmp, path);
+}
+
+static double draw_corner(cairo_t *cr) {
+	double y = zmc_header(cr, "Apps Corner");
+	if (corner_n < 0) corner_load();
+	static bool listed;
+	if (!installed_count && !listed) { listed = true; installed_load(); }
+	cairo_set_source_rgb(cr, .6, .6, .6);
+	y += zmc_text(cr, "Hand the phone to someone with only these apps on Start. To leave Apps Corner, "
+		"lock the phone and unlock it. Set a passcode, so that only you can.",
+		FONT_REGULAR, 14, MARGIN, y, zmc.width - 2 * MARGIN) + 16;
+	y = zmc_entry(cr, y, "start Apps Corner", corner_n ? (corner_n == 1 ? "with 1 app" : "with the apps below")
+		: "choose at least one app first", ACT_CORNER_START, 0);
+	if (!installed_count) {
+		return y + zmc_text(cr, "The app list is still being prepared.", FONT_REGULAR, 14, MARGIN, y,
+			zmc.width - 2 * MARGIN);
+	}
+	int end = installed_batch + SETTINGS_APPS_BATCH;
+	if (end > installed_count) end = installed_count;
+	if (installed_batch) y = zmc_entry(cr, y, "previous apps", "", ACT_APP_BATCH, -1);
+	for (int i = installed_batch; i < end; i++) {
+		struct settings_app *a = &installed_apps[i];
+		bool in = corner_has(a->id);
+		installed_draw_icon(cr, a, y);
+		zmc_fg(cr);
+		zmc_text_line(cr, a->name, FONT_SEMILIGHT, 22, MARGIN + 52, y, zmc.width - 2 * MARGIN - 52 - 64);
+		cairo_set_source_rgb(cr, .6, .6, .6);
+		zmc_text_line(cr, in ? "In Apps Corner" : "", FONT_REGULAR, 12, MARGIN + 52, y + 30, zmc.width - 2 * MARGIN - 52);
+		zmc_toggle(cr, zmc.width - MARGIN - 54, y + 10, in);
+		zmc_add_hit(0, y - 2, zmc.width, 57, ACT_CORNER_APP, i);
+		y += 59;
+	}
+	if (end < installed_count) y = zmc_entry(cr, y, "more apps", "", ACT_APP_BATCH, 1);
+	return y + 20;
+}
+
 /* The hub's second tab: what belongs to the system's own programs. */
 static double draw_apps(cairo_t *cr) {
 	double y = zmc_pivot_next(cr, "applications", "system", ACT_OPEN_PAGE, PAGE_MAIN);
 	char detail[128];
 	y = zmc_entry(cr, y, "apps", "choose apps that run in the background", ACT_OPEN_PAGE, PAGE_INSTALLED_APPS);
+	y = zmc_entry(cr, y, "Apps Corner", "only the apps you choose, for someone else", ACT_OPEN_PAGE, PAGE_CORNER);
 	droidloom_load();
 	if (app.dl_installed) {
 		droidloom_summary(detail, sizeof(detail));
@@ -2602,6 +2857,9 @@ static double draw_theme(cairo_t *cr) {
 		y += 62;
 		zmc_slider(cr, MARGIN, y, zmc.width - 2 * MARGIN, 100 - app.tile_alpha, "Tile transparency", ACT_TILE_CLEAR);
 		y += 4;
+		/* Windows 10's choice: the picture full screen behind the tiles, or in them */
+		y += 56;
+		y = zmc_switch(cr, y, "Show the picture inside the tiles", app.pic_in_tiles, ACT_PIC_TILES) - 60;
 	}
 	return draw_wall_row(cr, y + 60);	/* under the style row (36 high, 24 below) */
 }
@@ -3281,6 +3539,7 @@ static double draw_date(cairo_t *cr) {
     return y+20;
 }
 
+static void activate(int action, int arg);
 static void typed(const char *text) {
 	if (zmc.page == PAGE_PASSCODE_ENTRY && pc.typing) { pc_type(text); return; }
     if (zmc.page == PAGE_DATE && date_focus >= 0 && !date_pipe) {
@@ -3302,6 +3561,18 @@ static void typed(const char *text) {
 		} else if (len < 63 && text[0] >= ' ') {
 			wifi_password[len] = text[0];
 			wifi_password[len + 1] = 0;
+		}
+		return;
+	}
+	if (zmc.page == PAGE_FIND && find_focus == 0) {
+		size_t len = strlen(find_edit);
+		if (text[0] == '\b') {
+			if (len) find_edit[len - 1] = 0;
+		} else if (text[0] == '\n') {
+			activate(ACT_FIND_SAVE, 0);
+		} else if (len + 1 < sizeof(find_edit) && text[0] > ' ' && text[0] < 127) {
+			find_edit[len] = text[0];
+			find_edit[len + 1] = 0;
 		}
 		return;
 	}
@@ -4095,6 +4366,9 @@ static double render_page_content(cairo_t *cr, int p) {
 	case PAGE_ABOUT: return draw_about(cr);
 	case PAGE_HAPTICS: return draw_haptics(cr);
 	case PAGE_QUICK: return draw_quick(cr);
+	case PAGE_CORNER: return draw_corner(cr);
+	case PAGE_FIND: return draw_find(cr);
+	case PAGE_STORAGE: return draw_storage(cr);
 	case PAGE_APN: return draw_apn(cr);
 	case PAGE_WIFI_JOIN: return draw_wifi_join(cr);
 	case PAGE_WIFI_NET: return draw_wifi_net(cr);
@@ -4212,6 +4486,51 @@ static void activate(int action, int arg) {
 			zmc_go(PAGE_APP_DETAIL, 1);
 		}
 		break;
+	case ACT_CORNER_APP:
+		if (arg >= 0 && arg < installed_count) {
+			const char *id = installed_apps[arg].id;
+			int k = -1;
+			for (int i = 0; i < corner_n; i++) if (!strcmp(corner_ids[i], id)) k = i;
+			if (k >= 0) {
+				memmove(corner_ids[k], corner_ids[k + 1], (size_t)(corner_n - 1 - k) * sizeof(corner_ids[0]));
+				corner_n--;
+			} else if (corner_n < CORNER_MAX) {
+				snprintf(corner_ids[corner_n++], sizeof(corner_ids[0]), "%s", id);
+			}
+			corner_save();
+		}
+		break;
+	case ACT_STORAGE_CLEAN:
+		if (st_known && st_kb[ST_TEMP] > 0 && !st_pipe) {
+			st_known = false;
+			st_cleaning = true;
+			st_refresh(ST_CLEAN);
+		}
+		break;
+	case ACT_FIND_TOGGLE:
+		app.find_on = !app.find_on;
+		config_save();
+		break;
+	case ACT_FIND_WORD:
+		find_focus = 0;
+		snprintf(find_edit, sizeof(find_edit), "%s", app.find_word);
+		zmc_keyboard(true);
+		break;
+	case ACT_FIND_SAVE:
+		if (strlen(find_edit) >= 4) {
+			snprintf(app.find_word, sizeof(app.find_word), "%s", find_edit);
+			find_focus = -1;
+			zmc_keyboard(false);
+			config_save();
+		}
+		break;
+	case ACT_CORNER_START:
+		if (corner_n > 0) {
+			char ctl[256];
+			corner_save();
+			pipe_tell(runtime_file(ctl, sizeof(ctl), "ztmetro.ctl"), "corner on\n");
+		}
+		break;
 	case ACT_APP_BATCH:
 		zmc_turn(arg);
 		installed_batch += arg * SETTINGS_APPS_BATCH;
@@ -4234,7 +4553,9 @@ static void activate(int action, int arg) {
 		}
 		break;
 	case ACT_OPEN_PAGE:
-		if (arg == PAGE_INSTALLED_APPS) installed_load();
+		if (arg == PAGE_INSTALLED_APPS || arg == PAGE_CORNER) installed_load();
+		if (arg == PAGE_CORNER) corner_load();
+		if (arg == PAGE_STORAGE) { st_known = false; st_refresh(NULL); }
 		if (arg == PAGE_MAIN || arg == PAGE_APPS) {
 			hub_tab = arg;	/* where back returns to from a page under it */
 		}
@@ -4713,6 +5034,10 @@ static void activate(int action, int arg) {
 		app.swipe = !app.swipe;
 		config_save();
 		break;
+	case ACT_PIC_TILES:
+		app.pic_in_tiles = !app.pic_in_tiles;
+		config_save();
+		break;
 	case ACT_AUTOCORRECT:
 		app.autocorrect = !app.autocorrect;
 		config_save();	/* (the shell takes it on its reload) */
@@ -5057,6 +5382,7 @@ static bool back(void) {
 		return true;
 	}
 	if (zmc.page == PAGE_DATE) { date_focus = -1; zmc_keyboard(false); }
+	if (zmc.page == PAGE_FIND && find_focus >= 0) { find_focus = -1; zmc_keyboard(false); }
 	if (zmc.page == PAGE_APN) {
 		apn_focus = -1;
 		zmc_keyboard(false);
@@ -5181,7 +5507,7 @@ static const struct { const char *name; enum page page; } pages[] = {
 	{ "wifi", PAGE_WIFI }, { "bluetooth", PAGE_BLUETOOTH }, { "mobile", PAGE_MOBILE }, { "audio", PAGE_AUDIO },
 	{ "battery", PAGE_BATTERY }, { "cpu", PAGE_CPU }, { "vm", PAGE_VM },
 	{ "gpu", PAGE_GPU }, { "keyboard", PAGE_KEYBOARD }, { "about", PAGE_ABOUT },
-	{ "perf", PAGE_PERF }, { "power", PAGE_POWER }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET },
+	{ "perf", PAGE_PERF }, { "power", PAGE_POWER }, { "boost", PAGE_BOOST }, { "dev", PAGE_DEV }, { "haptics", PAGE_HAPTICS }, { "quick", PAGE_QUICK }, { "corner", PAGE_CORNER }, { "find", PAGE_FIND }, { "storage", PAGE_STORAGE }, { "apn", PAGE_APN }, { "wifijoin", PAGE_WIFI_JOIN }, { "wifinet", PAGE_WIFI_NET },
 	{ "passcode", PAGE_PASSCODE }, { "passcode-entry", PAGE_PASSCODE_ENTRY }, { "passcode-key", PAGE_PASSCODE_KEY }, { "touch", PAGE_TOUCH },
 	{ "droidloom", PAGE_DROIDLOOM }, { "update", PAGE_UPDATE },
 };
