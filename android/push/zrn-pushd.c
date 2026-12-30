@@ -394,6 +394,7 @@ static void status_write(void)
 static char android_id[24], security_token[24];
 static struct timer identity_timer;
 static bool identity_running;
+static int failures;	/* asks in a row that microG did not answer */
 static void mcs_connect_soon(long ms);
 static void mcs_drop(const char *why, bool now);
 static void hold_release_soon(int seconds);
@@ -454,7 +455,6 @@ static void identity_done(struct child *c, int status, const char *out)
 	identity_running = false;
 	hold_release_soon(5);	/* the helper may have thawed Android to ask */
 	char aid[24], tok[24];
-	static int failures;
 	if (status || !identity_parse(out, aid, tok)) {
 		/* Android may be booting: soon at first, then every 10 minutes */
 		int minutes = ++failures < 5 ? 1 : 10;
@@ -489,8 +489,34 @@ static void identity_done(struct child *c, int status, const char *out)
 
 /* The root helper reads it from microG's settings provider and, on the way,
  * keeps microG's own MCS connection off. */
+/* The screen, as zrnperfd last heard it from the shell: off only when it says so. */
+static bool screen_off(void)
+{
+	FILE *f = fopen("/run/zrnperfd.status", "r");
+	char line[64];
+	bool off = false;
+	if (!f)
+		return false;
+	while (fgets(line, sizeof(line), f))
+		if (!strncmp(line, "screen=", 7)) {
+			off = !strncmp(line + 7, "off", 3);
+			break;
+		}
+	fclose(f);
+	return off;
+}
+
 static void identity_refresh(void)
 {
+	if (identity_running)
+		return;
+	/* Asking thaws Android. With no identity yet and the screen off, that would
+	 * wake it all night for an answer that is not coming: look again later, and
+	 * only ask once someone is using the phone. */
+	if (!identity_known() && failures >= 5 && screen_off()) {
+		timer_arm(&identity_timer, 10 * 60 * 1000L);
+		return;
+	}
 	if (identity_running)
 		return;
 	char *argv[] = { "/usr/bin/sudo", "-n", RECOVER, "microg", NULL };
