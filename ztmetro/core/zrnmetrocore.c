@@ -452,9 +452,15 @@ void zmc_set_rgb(cairo_t *cr, uint32_t color) {
  * set of font options for every line of every page was most of the time a
  * page took to draw. Each caller gets it with a reference of its own and
  * gives that back, as it would a new one. */
+/* It is shared with the page turn's thread (bg_draw), which draws the next
+ * page meanwhile: held under the list's lock from steady_layout until
+ * steady_done. Messaging measured its reply box straight after a first text
+ * started the turn to the conversation, on the same layout as the thread,
+ * and crashed (2026-12-31). */
 static PangoLayout *steady_layout(cairo_t *cr) {
 	static PangoContext *context;
 	static PangoLayout *layout;
+	zmc_list_lock(true);
 	if (!context) {
 		context = pango_font_map_create_context(pango_cairo_font_map_get_default());
 		cairo_font_options_t *options = cairo_font_options_create();
@@ -474,6 +480,11 @@ static PangoLayout *steady_layout(cairo_t *cr) {
 	pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
 	pango_layout_set_attributes(layout, NULL);
 	return g_object_ref(layout);
+}
+
+static void steady_done(PangoLayout *layout) {
+	g_object_unref(layout);
+	zmc_list_lock(false);
 }
 
 /* A font by name and size, parsed once. */
@@ -511,7 +522,7 @@ double zmc_text(cairo_t *cr, const char *s, const char *font, double size,
 	pango_cairo_show_layout(cr, layout);
 	int px_w, px_h;
 	pango_layout_get_pixel_size(layout, &px_w, &px_h);
-	g_object_unref(layout);
+	steady_done(layout);
 	return px_h;
 }
 
@@ -528,7 +539,7 @@ void zmc_text_line(cairo_t *cr, const char *s, const char *font, double size, do
 	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
 	cairo_move_to(cr, x, y);
 	pango_cairo_show_layout(cr, layout);
-	g_object_unref(layout);
+	steady_done(layout);
 }
 
 bool zmc_perflog(void) {
@@ -573,7 +584,7 @@ static int pivot_title_width(cairo_t *cr, const char *text) {
 	int w, h;
 	pango_layout_get_pixel_size(layout, &w, &h);
 	pango_font_description_free(desc);
-	g_object_unref(layout);
+	steady_done(layout);
 	return w;
 }
 
@@ -655,7 +666,7 @@ static double w10_header(cairo_t *cr, const char *title, const char *next, int a
 		int w, h;
 		pango_layout_get_pixel_size(layout, &w, &h);
 		pango_font_description_free(desc);
-		g_object_unref(layout);
+		steady_done(layout);
 		cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
 		zmc_text(cr, next, FONT_SEMILIGHT, W10_TITLE_PT, MARGIN - 1 + w + 14, ty, 0);
 		if (action) {
@@ -4122,6 +4133,7 @@ double zmc_text_width(const char *s, const char *font, double size) {
 	}
 	cairo_surface_t *scratch = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
 	cairo_t *cr = cairo_create(scratch);
+	zmc_list_lock(true);	/* (the fonts are the page turn's thread's too: see steady_layout) */
 	PangoLayout *layout = pango_cairo_create_layout(cr);
 	PangoFontDescription *desc = pango_font_description_from_string(font);
 	int w, h;
@@ -4131,6 +4143,7 @@ double zmc_text_width(const char *s, const char *font, double size) {
 	pango_layout_get_pixel_size(layout, &w, &h);
 	pango_font_description_free(desc);
 	g_object_unref(layout);
+	zmc_list_lock(false);
 	cairo_destroy(cr);
 	cairo_surface_destroy(scratch);
 	return w;
