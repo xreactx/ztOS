@@ -349,7 +349,27 @@ static bool stream_failed(const char *what, int err) {
 	return false;
 }
 
+static bool stream_start_with(Size size, StreamRole role, unsigned count);
+
+/* Full-size frames are 65 MB each: as many as there is room for in the
+ * camera's memory (the CMA heap, 272 MB on the 6T: 6 do not fit, 4 do), down
+ * to 3. */
 bool stream_start(Size size, StreamRole role) {
+	unsigned want = role == StreamRole::StillCapture ? 4 : LC_BUFS;
+	for (unsigned count = want; count >= 3; count--) {
+		if (count < want) {
+			fprintf(stderr, "ztcamera: %ux%u with %u frames\n", size.width, size.height, count);
+		}
+		if (stream_start_with(size, role, count)) {
+			return true;
+		}
+		stream_stop();
+		if (count == want && want > 4) count = 5;	/* (straight on to 4) */
+	}
+	return false;
+}
+
+static bool stream_start_with(Size size, StreamRole role, unsigned count) {
 	s.config = s.camera->generateConfiguration({ role });
 	if (!s.config || s.config->empty()) {
 		return stream_failed("no configuration", 0);
@@ -357,7 +377,7 @@ bool stream_start(Size size, StreamRole role) {
 	StreamConfiguration &c = s.config->at(0);
 	c.size = size;
 	c.pixelFormat = formats::XRGB8888;
-	c.bufferCount = role == StreamRole::StillCapture ? 4 : LC_BUFS;
+	c.bufferCount = count;
 	if (s.config->validate() == CameraConfiguration::Invalid) {
 		return stream_failed("configuration invalid", 0);
 	}
@@ -465,7 +485,14 @@ bool lc_open(bool front) {
 	if (s.lens >= 0 && s.fixed >= 0) {
 		lens_move(s.fixed);
 	}
-	if (!stream_start(view_size(), StreamRole::Viewfinder)) {
+	/* (the last camera's frames can take a moment to be given back) */
+	bool started = false;
+	for (int tries = 0; tries < 4 && !started; tries++) {
+		if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		started = stream_start(view_size(), StreamRole::Viewfinder) ||
+			(view_size() != VIEW && stream_start(VIEW, StreamRole::Viewfinder));
+	}
+	if (!started) {
 		lc_close();
 		return false;
 	}

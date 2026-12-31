@@ -397,12 +397,17 @@ static const struct lc_frame *lc_now;
 static void *lc_images[LC_BUFS];
 
 static void lc_forget(void) {
+	bool any = false;
 	for (int i = 0; i < LC_BUFS; i++) {
 		if (lc_images[i]) {
 			zmg_dmabuf_free(lc_images[i]);
 			lc_images[i] = NULL;
+			any = true;
 		}
 	}
+	/* (the GPU lets go of the frames only once it is done with them: until
+	 * then the camera's memory is still full, and the next camera gets none) */
+	if (any) zmg_finish();
 	lc_now = NULL;
 }
 

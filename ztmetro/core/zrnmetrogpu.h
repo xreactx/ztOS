@@ -32,6 +32,8 @@ void zmg_surface(cairo_surface_t *source, unsigned revision,
 void *zmg_dmabuf_import(int w, int h, uint32_t fourcc, uint64_t modifier, int planes,
 		const int *fds, const uint32_t *offsets, const uint32_t *strides);
 void zmg_dmabuf_free(void *image);
+/* Waits for the GPU to be done, so that what it was given back is free. */
+void zmg_finish(void);
 /* the whole image over the four corners (points), as zmg_surface */
 void zmg_dmabuf_draw(void *image, const struct zmg_vertex corners[4], float alpha);
 /* A small texture updated whole, again and again, without going through the

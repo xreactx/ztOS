@@ -532,6 +532,10 @@ void zmg_dmabuf_free(void *image) {
 	free(e);
 }
 
+void zmg_finish(void) {
+	if (gpu.ready) glFinish();
+}
+
 void zmg_dmabuf_draw(void *image, const struct zmg_vertex c[4], float alpha) {
 	struct external *e = image;
 	if (!e || !gpu.ready || alpha <= 0.001) return;

@@ -6919,7 +6919,30 @@ static void draw_tile_back(struct zt_server *server, int i) {
 	t->back_x = 8;
 	t->back_y = 8;
 	t->back_w = t->w - 16;
-	if (t->live_image[0]) {
+	/* a picture and nothing to read over it (Photos' tile): the whole back
+	 * is the picture, the caption on a shade along its foot */
+	bool photo = t->live_image[0] && !t->live_value[0] && !t->live_lines[0][0];
+	if (photo) {
+		int pw = (int)ceil(t->w * server->scale), ph = (int)ceil(t->h * server->scale);
+		struct stat st;
+		cairo_surface_t *art = stat(t->live_image, &st) == 0 && st.st_size < (4 << 20) ?
+			image_cover(t->live_image, pw, ph) : NULL;
+		if (art) {
+			cairo_save(cr);
+			cairo_scale(cr, 1.0 / server->scale, 1.0 / server->scale);
+			cairo_set_source_surface(cr, art, 0, 0);
+			cairo_paint(cr);
+			cairo_restore(cr);
+			cairo_surface_destroy(art);
+			cairo_pattern_t *shade = cairo_pattern_create_linear(0, t->h - 44, 0, t->h);
+			cairo_pattern_add_color_stop_rgba(shade, 0, 0, 0, 0, 0);
+			cairo_pattern_add_color_stop_rgba(shade, 1, 0, 0, 0, 0.5);
+			cairo_set_source(cr, shade);
+			cairo_rectangle(cr, 0, t->h - 44, t->w, 44);
+			cairo_fill(cr);
+			cairo_pattern_destroy(shade);
+		}
+	} else if (t->live_image[0]) {
 		int pw = (int)ceil((t->size == TILE_WIDE ? t->h : t->w) * server->scale), ph = (int)ceil(t->h * server->scale);
 		struct stat st;
 		cairo_surface_t *art = stat(t->live_image, &st) == 0 && st.st_size < (4 << 20) ?
@@ -7440,6 +7463,21 @@ static const char *signal_short(struct zt_server *server, const char *command, c
 	return out;
 }
 
+/* Photos' tile shows the pictures (ztphotos --tile picks one and signals
+ * it). Asked for at start, each time the tile has turned back to its front,
+ * and every few minutes while it has nothing (no pictures yet); never more
+ * than one every 10 s. */
+#define PHOTO_TILE_IDLE_MS	(5 * 60 * 1000)
+static void photo_tile_next(struct zt_server *server, bool now) {
+	static uint32_t asked;
+	uint32_t t = now_ms();
+	if (asked && t - asked < (now ? 10000u : PHOTO_TILE_IDLE_MS)) return;
+	if (tile_for_key(server, "ztphotos") < 0) return;
+	asked = t;
+	wlr_log(WLR_INFO, "photos tile: the next picture");
+	run_detached("ztphotos", "--tile", NULL, NULL);
+}
+
 /* a live tile turns to its back (or its front) */
 static void tile_flip_to(struct zt_server *server, struct tile *t, bool to_back) {
 	uint32_t now = now_ms();
@@ -7455,6 +7493,12 @@ static void tile_flip_to(struct zt_server *server, struct tile *t, bool to_back)
 	/* the Windows Phone live-tile notify flip: the face turns in and rocks
 	 * back a little (NotificationCycleShow overshoots -180 -> 35 -> -6 -> 0) */
 	animate_spring(server, &t->flip, to_back ? 180.0f : 0.0f, 520, 0.08f);
+	if (!to_back) {
+		/* Photos: back on its front, the next picture is made ready for the next turn */
+		char key[128];
+		tile_key(t, key, sizeof(key));
+		if (!strcmp(key, "ztphotos")) photo_tile_next(server, true);
+	}
 	/* the back stays up a while to be read; the front a random while */
 	t->next_flip_ms = now + (to_back ? 5000 + (uint32_t)(rand() % 3000) :
 		4000 + (uint32_t)(rand() % 6000));
@@ -7475,6 +7519,7 @@ static void live_tick(struct zt_server *server) {
 	if (!server->live_started) {
 		server->live_started = true;
 		live_read(server);
+		photo_tile_next(server, true);
 	}
 	if (shell_in_motion(server) || server->rot_phase != ROT_IDLE) {
 		/* nothing painted while Start moves or turns: the power tile's two
@@ -7484,10 +7529,25 @@ static void live_tick(struct zt_server *server) {
 		return;
 	}
 	power_tick(server, false);
+	{
+		/* back on Start from Camera or Photos: there may be new pictures */
+		static bool from_pictures;
+		if (server->shown) {
+			const char *c = server->shown->launch_command;
+			from_pictures = from_pictures || strstr(c, "ztcamera") || strstr(c, "ztphotos");
+		} else if (from_pictures) {
+			from_pictures = false;
+			photo_tile_next(server, true);
+		}
+	}
 	if (server->shown || !server->screen_on || server->locked || server->editing) {
 		return;
 	}
 	uint32_t now = now_ms();
+	{
+		int pi = tile_for_key(server, "ztphotos");
+		if (pi >= 0 && !server->tiles[pi].live) photo_tile_next(server, false);
+	}
 	for (int i = 0; i < server->n_tiles; i++) {
 		struct tile *t = &server->tiles[i];
 		if ((t->front_stale || t->back_stale) && !retro_on(server) && tile_on_screen(server, t)) {

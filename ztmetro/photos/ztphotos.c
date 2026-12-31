@@ -904,14 +904,91 @@ static const struct zmc_app photos = {
 	.overlay = overlay, .touch = touch, .multitouch = true, .resized = resized,
 };
 
+/* ---- the Start tile's picture (ztphotos --tile) ------------------------------------
+ *
+ * Run by the shell each time the Photos tile has turned back to its front:
+ * one of the pictures (at random, not the last one again) made the tile's
+ * size once, in the cache, and handed to the tile as a signal
+ * ($XDG_RUNTIME_DIR/ztos-live/ztphotos, "image="), so the tile's next turn
+ * shows it. With no pictures the signal goes, and the tile keeps still. */
+#define TILE_PX 720		/* the short side of the tile's copy, pixels */
+
+static int tile_next(void) {
+	if (nice(15) < 0) { /* (as it is) */ }
+	const char *run = getenv("XDG_RUNTIME_DIR");
+	char live_dir[PATH_MAX], live[PATH_MAX + 16], tmp[PATH_MAX + 64], last_path[PATH_MAX + 16];
+	snprintf(live_dir, sizeof(live_dir), "%s/ztos-live", run && run[0] ? run : "/tmp");
+	snprintf(live, sizeof(live), "%s/ztphotos", live_dir);
+	snprintf(last_path, sizeof(last_path), "%s/tile-last", cache_dir);
+	scan_all();
+	if (n_items == 0) {
+		unlink(live);
+		return 0;
+	}
+	char last[PATH_MAX] = "";
+	FILE *f = fopen(last_path, "r");
+	if (f) {
+		if (!fgets(last, sizeof(last), f)) last[0] = 0;
+		last[strcspn(last, "\n")] = 0;
+		fclose(f);
+	}
+	srand((unsigned)time(NULL) ^ (unsigned)getpid());
+	/* a few tries: a picture that will not open is passed over */
+	for (int tries = 0; tries < 6; tries++) {
+		int i = rand() % n_items;
+		if (n_items > 1 && !strcmp(items[i].path, last)) i = (i + 1) % n_items;
+		uint64_t h = 1469598103934665603ull;
+		for (const char *c = items[i].path; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211ull;
+		h = (h ^ (uint64_t)items[i].mtime) * 1099511628211ull;
+		char copy[PATH_MAX + 48];
+		snprintf(copy, sizeof(copy), "%s/tile-%016llx.jpg", cache_dir, (unsigned long long)h);
+		if (access(copy, R_OK) != 0) {
+			int w = 0, hh = 0;
+			if (!gdk_pixbuf_get_file_info(items[i].path, &w, &hh) || w <= 0 || hh <= 0) continue;
+			double k = (double)TILE_PX / (w < hh ? w : hh);
+			if (k > 1) k = 1;
+			GdkPixbuf *pb = load_box(items[i].path, fmax(1, w * k), fmax(1, hh * k));
+			if (!pb) pb = load_box(items[i].path, fmax(1, hh * k), fmax(1, w * k));
+			if (!pb) continue;
+			if (gdk_pixbuf_get_has_alpha(pb)) {
+				/* (JPEG has none: a transparent one on black) */
+				GdkPixbuf *flat = gdk_pixbuf_composite_color_simple(pb, gdk_pixbuf_get_width(pb),
+					gdk_pixbuf_get_height(pb), GDK_INTERP_NEAREST, 255, 16, 0, 0);
+				g_object_unref(pb);
+				pb = flat;
+				if (!pb) continue;
+			}
+			snprintf(tmp, sizeof(tmp), "%s.new", copy);
+			bool saved = gdk_pixbuf_save(pb, tmp, "jpeg", NULL, "quality", "85", NULL);
+			g_object_unref(pb);
+			if (!saved || rename(tmp, copy) != 0) { unlink(tmp); continue; }
+		}
+		mkdir(live_dir, 0700);
+		snprintf(tmp, sizeof(tmp), "%s.new", live);
+		f = fopen(tmp, "w");
+		if (!f) return 1;
+		fprintf(f, "image=%s\n", copy);
+		if (fclose(f) != 0 || rename(tmp, live) != 0) { unlink(tmp); return 1; }
+		f = fopen(last_path, "w");
+		if (f) { fprintf(f, "%s\n", items[i].path); fclose(f); }
+		return 0;
+	}
+	return 1;
+}
+
 int main(int argc, char **argv) {
 	const char *home = getenv("HOME");
 	if (!home) home = ".";
+	bool tile = false;
 	const char *file = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-			printf("usage: ztphotos [FILE | --pick FILE APP]\n");
+			printf("usage: ztphotos [FILE | --pick FILE APP | --tile]\n");
 			return 0;
+		}
+		if (!strcmp(argv[i], "--tile")) {
+			tile = true;
+			continue;
 		}
 		if (!strcmp(argv[i], "--pick") && i + 2 < argc && argv[i + 2][0] &&
 				strspn(argv[i + 2], "abcdefghijklmnopqrstuvwxyz0123456789.-_") == strlen(argv[i + 2])) {
@@ -928,6 +1005,7 @@ int main(int argc, char **argv) {
 	snprintf(parent, sizeof(parent), "%s/.cache", home);
 	mkdir(parent, 0700);
 	mkdir(cache_dir, 0700);
+	if (tile) return tile_next();
 	int first = 0;
 	if (file && !pick_file) {
 		char *real = realpath(file, NULL);
