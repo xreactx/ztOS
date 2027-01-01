@@ -7568,26 +7568,36 @@ static void live_tick(struct zt_server *server) {
 	if (last_flip && now - last_flip < LIVE_FLIP_GAP_MS) {
 		return;
 	}
+	/* the one that has waited longest: the first due in Start's order, it
+	 * was, and Phone and Weather (due again within the gap) took every turn,
+	 * the Photos tile after them stuck on its back (2026-12-31) */
+	int pick = -1;
 	for (int i = 0; i < server->n_tiles; i++) {
 		struct tile *t = &server->tiles[i];
 		if (!t->live || !t->back_layer.tex || now < t->next_flip_ms) {
 			continue;
 		}
-		bool to_back = t->flip < 90.0f;
-		if ((to_back && t->back_stale) || (!to_back && t->front_stale)) {
-			/* the face it turns to painted now, at rest, and the turn on the
-			 * next tick: painted (3-5 ms), uploaded and the frost made again
-			 * in the turn's first frame, it missed a vblank (30 ms, 2026-11-22) */
-			if (to_back) draw_tile_back(server, i);
-			else { draw_tile(server, i); t->front_stale = false; }
-			t->next_flip_ms = now + 900;
-			damage(server);
-			break;
+		if (pick < 0 || (int32_t)(t->next_flip_ms - server->tiles[pick].next_flip_ms) < 0) {
+			pick = i;
 		}
-		tile_flip_to(server, t, to_back);
-		last_flip = now;
-		break;
 	}
+	if (pick < 0) {
+		return;
+	}
+	struct tile *t = &server->tiles[pick];
+	bool to_back = t->flip < 90.0f;
+	if ((to_back && t->back_stale) || (!to_back && t->front_stale)) {
+		/* the face it turns to painted now, at rest, and the turn on the
+		 * next tick: painted (3-5 ms), uploaded and the frost made again
+		 * in the turn's first frame, it missed a vblank (30 ms, 2026-11-22) */
+		if (to_back) draw_tile_back(server, pick);
+		else { draw_tile(server, pick); t->front_stale = false; }
+		t->next_flip_ms = now + 900;
+		damage(server);
+		return;
+	}
+	tile_flip_to(server, t, to_back);
+	last_flip = now;
 }
 
 /* Back on Start from an app with a live tile: 1 s after the tiles have come
