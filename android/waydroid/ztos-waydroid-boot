@@ -4,11 +4,6 @@ set -u
 # its marker (/run/ztos-waydroid-boot-ready) is made by `ztos-waydroid-recover
 # ready`, as root: /run is not ours to write in, and is empty at every boot
 
-if ! sudo -n /usr/local/libexec/ztos-waydroid-recover prepare; then
-	logger -t ztos-waydroid-boot 'container prepare failed; lazy launch remains available'
-	exit 0
-fi
-
 wayland_socket=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}
 for ((i=0; i<100; i++)); do
 	[[ -S $wayland_socket ]] && break
@@ -18,19 +13,39 @@ if [[ ! -S $wayland_socket ]]; then
 	logger -t ztos-waydroid-boot 'Wayland socket unavailable; lazy launch remains available'
 	exit 0
 fi
+
+# Android's composer keeps the connection it made when its session started. A
+# session from before this compositor (the shell was restarted) shows nothing:
+# replaced, as ztos-waydroid-launch does, by the same file
+session_generation=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ztos-waydroid-compositor
+compositor_generation=$(stat -Lc '%d:%i:%z' -- "$wayland_socket")
+if systemctl --user --quiet is-active ztos-waydroid-session.service &&
+   [[ $(cat "$session_generation" 2>/dev/null) != "$compositor_generation" ]]; then
+	logger -t ztos-waydroid-boot 'the compositor changed; replacing the Android session'
+	timeout 25 waydroid session stop || true
+	systemctl --user stop ztos-waydroid-session.service || true
+	sudo -n /usr/local/libexec/ztos-waydroid-recover recover || true
+fi
+if ! sudo -n /usr/local/libexec/ztos-waydroid-recover prepare; then
+	logger -t ztos-waydroid-boot 'container prepare failed; lazy launch remains available'
+	exit 0
+fi
 systemctl --user reset-failed ztos-waydroid-session.service 2>/dev/null || true
 if ! systemctl --user start ztos-waydroid-session.service; then
 	logger -t ztos-waydroid-boot 'session start failed; lazy launch remains available'
 	exit 0
 fi
+printf '%s\n' "$compositor_generation" > "$session_generation"
 
-if timeout --signal=TERM --kill-after=2 45 \
+# (a first start after a clean flash took 47 s on the OnePlus 6T: 45 was too
+# short by two; `ready` gives up by itself after 90)
+if timeout --signal=TERM --kill-after=2 100 \
 	 sudo -n /usr/local/libexec/ztos-waydroid-recover ready; then
 	if ! ztos-waydroid-power idle; then
 		logger -t ztos-waydroid-boot 'Android ready; idle freeze deferred to normal policy'
 	fi
 	logger -t ztos-waydroid-boot 'Android ready; boot marker set'
 else
-	logger -t ztos-waydroid-boot 'Android not ready within 45 seconds; continuing boot'
+	logger -t ztos-waydroid-boot 'Android not ready in time; continuing boot'
 fi
 exit 0

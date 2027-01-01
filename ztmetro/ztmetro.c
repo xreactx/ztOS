@@ -14912,12 +14912,14 @@ static void cf_icon_bake(struct zt_server *server, int i) {
 #define WD_GO_NAME		"ztmetro-android-go"	/* in XDG_RUNTIME_DIR */
 #define WD_MSG_BOOTING		"ztOSARTv1 Android Virtual Runtime is still booting up..."
 #define WD_MSG_DOWN		"ztOSARTv1 Android Virtual Runtime is not running."
-#define WD_MSG_STOPPED		"ztOSARTv1 Android Virtual Runtime has stopped."
+#define WD_MSG_STOPPED		"ztOSARTv1 Android Virtual Runtime has stopped. Please reboot."
 
 enum { WD_NONE, WD_READY, WD_STARTING, WD_DOWN, WD_FAILED };
 static const char *const WD_NAMES[] = { "not set up", "ready", "starting", "not running", "failed" };
 static int g_wd_state = -1;
 static bool g_wd_pending;		/* the start after the boot is still to come */
+static bool g_wd_stale;			/* its session is from before this shell: it draws on a display that
+					 * is gone, and is to be replaced (the boot unit does) */
 static bool g_wd_was_ready;		/* ready once in this session */
 static uint32_t g_wd_start_ms;		/* this shell started it then (0: never) */
 static uint32_t g_wd_unready_ms;	/* the session seen running without the marker since */
@@ -14977,7 +14979,12 @@ static int wd_eval(struct zt_server *server) {
 		bool booting = wd_unit_runs(WD_BOOT_UNIT), marker = access(WD_READY_MARKER, F_OK) == 0;
 		session = wd_unit_runs(WD_SESSION_UNIT);
 		uint32_t now = now_ms();
-		if (session && marker && !booting) {
+		if (booting || !session) {
+			g_wd_stale = false;
+		}
+		if (g_wd_stale) {
+			st = g_wd_pending || (g_wd_start_ms && now - g_wd_start_ms < 5000) ? WD_STARTING : WD_DOWN;
+		} else if (session && marker && !booting) {
 			st = WD_READY;
 		} else if (booting || (g_wd_start_ms && now - g_wd_start_ms < 5000)) {
 			st = WD_STARTING;	/* (asked for: its unit not there yet) */
@@ -15081,9 +15088,11 @@ static void wd_init(struct zt_server *server) {
 		g_wd_fd = fd;
 		g_wd_source = wl_event_loop_add_fd(server->loop, fd, WL_EVENT_READABLE, wd_changed, server);
 	}
-	/* not up: started once the lock screen has settled, the word not given
-	 * yet; or, not at boot (waydroid_at_boot), when an Android app is opened */
-	if (!wd_unit_runs(WD_SESSION_UNIT)) {
+	/* not up, or up for the shell before this one: started once the lock
+	 * screen has settled, the word not given yet; or, not at boot
+	 * (waydroid_at_boot), when an Android app is opened */
+	g_wd_stale = wd_unit_runs(WD_SESSION_UNIT) && !wd_unit_runs(WD_BOOT_UNIT);
+	if (g_wd_stale || !wd_unit_runs(WD_SESSION_UNIT)) {
 		char path[256];
 		unlink(runtime_file(path, sizeof(path), WD_GO_NAME));
 		g_wd_pending = wd_at_boot(server);
@@ -15107,7 +15116,11 @@ static void wd_start(struct zt_server *server, const char *why) {
 			close(gfd);
 		}
 	}
-	if (g_wd_state == WD_NONE || wd_unit_runs(WD_BOOT_UNIT) || wd_unit_runs(WD_SESSION_UNIT) ||
+	/* (its session up without the marker: Android came up after the boot
+	 * unit had given up on it, and nothing would ever say it is ready. The
+	 * unit again: it leaves the session as it is, and asks Android once more) */
+	if (g_wd_state == WD_NONE || wd_unit_runs(WD_BOOT_UNIT) ||
+			(!g_wd_stale && wd_unit_runs(WD_SESSION_UNIT) && access(WD_READY_MARKER, F_OK) == 0) ||
 			(g_wd_start_ms && now_ms() - g_wd_start_ms < 5000)) {
 		g_wd_pending = false;
 		return;	/* (running, or on its way) */
@@ -15205,6 +15218,8 @@ static bool wd_launch_blocked(struct zt_server *server, const char *command) {
 		wd_toast(server, WD_MSG_BOOTING);
 		if (g_wd_pending) {
 			wd_start(server, "an Android app was tapped before the start was due");
+		} else if (!wd_unit_runs(WD_BOOT_UNIT)) {
+			wd_start(server, "its session runs, but nothing waits for it; an Android app was tapped");
 		}
 	} else {
 		bool stopped = st == WD_FAILED;
