@@ -52,6 +52,23 @@ def validate(zone, region, automatic, stamp):
 
 NTP_CONFIG = Path('/etc/systemd/timesyncd.conf.d/50-ztos.conf')
 
+ZONE_CONFIG = Path('/etc/ztos/timezone.conf')
+ZONE_FINDER = '/usr/local/libexec/ztos-auto-timezone'
+
+def zone_auto():
+    """the time zone found by the phone (ztos-auto-timezone), unless turned off"""
+    try:
+        return 'auto=no' not in ZONE_CONFIG.read_text().split()
+    except OSError:
+        return True
+
+def save_zone_auto(value):
+    ZONE_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    temp = ZONE_CONFIG.with_suffix('.tmp')
+    temp.write_text('# Settings, date + region: "Set time zone automatically"\nauto=' + value + '\n')
+    temp.chmod(0o644)
+    temp.replace(ZONE_CONFIG)
+
 def validate_servers(servers):
     values = servers.split()
     if not 1 <= len(values) <= 4 or len(servers) > 240:
@@ -81,6 +98,7 @@ def save_servers(servers):
 
 def status():
     print(run('timedatectl', 'show', '-p', 'Timezone', '-p', 'NTP', '-p', 'NTPSynchronized'))
+    print('ZoneAuto=' + ('yes' if zone_auto() else 'no'))
     print('Servers=' + ntp_servers())
     values = locale_values()
     print('Region=' + values.get('LC_TIME', values.get('LANG', 'C.UTF-8')))
@@ -93,14 +111,19 @@ if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['status']:
             status()
-        elif len(sys.argv) in (7, 8) and sys.argv[1] == 'apply':
+        elif len(sys.argv) in (7, 8, 9) and sys.argv[1] == 'apply':
             zone, region, automatic, stamp = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] + ' ' + sys.argv[6]
             validate(zone, region, automatic, stamp)
-            servers = validate_servers(sys.argv[7] if len(sys.argv) == 8 else ntp_servers())
+            servers = validate_servers(sys.argv[7] if len(sys.argv) >= 8 else ntp_servers())
+            find_zone = sys.argv[8] if len(sys.argv) == 9 else 'no'
+            if find_zone not in ('yes', 'no'):
+                raise ValueError('Invalid date and region request.')
             if os.geteuid() != 0:
                 raise ValueError('Administrator access is required to save these settings.')
             ensure_locale(region)
-            run('timedatectl', 'set-timezone', zone)
+            save_zone_auto(find_zone)
+            if find_zone == 'no':
+                run('timedatectl', 'set-timezone', zone)
             values = locale_values()
             values.update({key: region for key in ('LC_TIME', 'LC_NUMERIC', 'LC_MONETARY', 'LC_MEASUREMENT')})
             set_locale(values)
@@ -110,8 +133,11 @@ if __name__ == '__main__':
                 run('systemctl', 'restart', 'systemd-timesyncd.service')
             if automatic == 'no':
                 run('timedatectl', 'set-time', stamp + ':00')
+            found = find_zone == 'no' or subprocess.run([ZONE_FINDER, 'now'], stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL, timeout=60).returncode == 0
             status()
-            print('Note=Saved. Regional formats apply to newly opened applications.')
+            print('Note=' + ('Saved. Regional formats apply to newly opened applications.' if found else
+                'Saved. The time zone is set when the phone is next online.'))
         elif len(sys.argv) == 3 and sys.argv[1] == 'language':
             language = sys.argv[2]
             if language not in LANGUAGES:

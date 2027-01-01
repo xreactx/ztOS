@@ -1,0 +1,11 @@
+[Unit]
+Description=ztOS: set the time zone from the network
+Documentation=file:///usr/local/libexec/ztos-auto-timezone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ztos-auto-timezone
+RuntimeDirectory=ztos-timezone
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=5min
+Nice=10

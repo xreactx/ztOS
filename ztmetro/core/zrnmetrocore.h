@@ -185,7 +185,7 @@ struct zmc_state {
 	bool anim_back;		/* going back or closing: the old page turns away */
 	bool entrance;		/* the app's first page arriving: it also glides in */
 	double entrance_rate;	/* shell animation speed, including slow motion */
-	uint32_t picker_until;	/* a list picker is opening or closing until then */
+	bool picker_moving;	/* a list picker was drawn part way open or shut: draw it again */
 	int anim_from, anim_to;
 	int anim_dir;
 	uint32_t anim_start;

@@ -1,0 +1,206 @@
+#!/usr/bin/python3
+"""ztos-auto-timezone: the time zone of where the phone is, set by itself.
+
+Started when Wi-Fi or mobile data connects (NetworkManager's dispatcher,
+90-ztos-timezone), and by Settings ("now": one try) when "Set time zone
+automatically" is saved. Off with auto=no in /etc/ztos/timezone.conf.
+
+Two sources:
+  - the internet address: geoip.kde.org, the lookup KDE's installer uses. It
+    is sent nothing but the request itself, and is asked once per network and
+    12 hours. A VPN or a mobile network's far away gateway can make it wrong.
+  - the cell network: its offset from UTC and its country, kept on the phone.
+    It knows where the phone is, but an offset is not yet a city.
+The address's zone is taken when the cell network's offset agrees with it, or
+there is no cell network. When they disagree the cell network is right: then
+the country's first zone (zone.tab has the largest first) with that offset.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+CONFIG = Path('/etc/ztos/timezone.conf')
+CACHE = Path('/run/ztos-timezone/last')
+PROVIDERS = '/usr/share/mobile-broadband-provider-info/serviceproviders.xml'
+ZONES = Path('/usr/share/zoneinfo')
+LOOKUP = 'https://geoip.kde.org/v1/calamares'
+KEEP = 12 * 3600
+UTC = datetime.timezone.utc
+
+
+def run(*args, timeout=15):
+    try:
+        return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=dict(os.environ, LC_ALL='C'), timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def zone_ok(name):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+', name):
+        return False
+    try:
+        return (ZONES / name).read_bytes()[:4] == b'TZif'
+    except OSError:
+        return False
+
+
+def offset(zone, at):
+    """minutes from UTC, and of those the daylight saving's"""
+    local = at.astimezone(ZoneInfo(zone))
+    return local.utcoffset().total_seconds() / 60, (local.dst() or datetime.timedelta()).total_seconds() / 60
+
+
+def parse_network_time(text):
+    """qmicli --nas-get-network-time: (when it was sent, minutes, DST minutes)"""
+    def field(name):
+        m = re.search(r'3GPP ' + name + r":\s*'([^']*)'", text)
+        return m.group(1) if m else ''
+    try:
+        at = datetime.datetime.strptime(field('Date') + ' ' + field('Time'), '%Y-%m-%d %H:%M:%S').replace(tzinfo=UTC)
+        minutes = int(field('Timezone Offset'))
+        dst = field('Daylight Saving Time Adjustment')
+        return at, minutes, int(dst) * 60 if dst else None
+    except ValueError:
+        return None
+
+
+def cell():
+    """(when, minutes, DST minutes or None, mcc) from the cell network the phone is on, or None"""
+    modem = dict(re.findall(r'^(\S+)\s*: (.*)$', run('mmcli', '-m', 'any', '--output-keyvalue'), re.M))
+    if modem.get('modem.3gpp.registration-state') not in ('home', 'roaming'):
+        return None		# (what a modem off the network last heard may be old)
+    mcc = modem.get('modem.3gpp.operator-code', '')[:3]
+    sent = parse_network_time(run('qmicli', '-d', 'qrtr://0', '--nas-get-network-time'))
+    return sent + (mcc,) if sent else None
+
+
+def countries(mcc):
+    try:
+        root = ET.parse(PROVIDERS).getroot()
+    except (OSError, ET.ParseError):
+        return []
+    return [c.get('code', '').upper() for c in root.iter('country')
+            if any(n.get('mcc') == mcc for n in c.iter('network-id'))]
+
+
+def agrees(zone, sent):
+    at, minutes, dst = sent[:3]
+    have = offset(zone, at)
+    return have[0] == minutes and (dst is None or have[1] == dst)
+
+
+def zone_of_cell(sent):
+    """the first zone of the network's country with its offset (and the same
+    daylight saving, when one has it: Phoenix is not Los Angeles in summer)"""
+    wanted = countries(sent[3])
+    listed = []
+    for line in (ZONES / 'zone.tab').read_text().splitlines():
+        f = line.split('\t')
+        if not line.startswith('#') and len(f) >= 3 and f[0] in wanted and zone_ok(f[2]):
+            listed.append(f[2])
+    same = [z for z in listed if offset(z, sent[0])[0] == sent[1]]
+    return next((z for z in same if agrees(z, sent)), same[0] if same else None)
+
+
+def network():
+    """the connection the phone is online with"""
+    for line in run('nmcli', '-t', '-f', 'UUID,TYPE,STATE', 'connection', 'show', '--active').splitlines():
+        f = line.split(':')
+        if len(f) >= 3 and f[1] in ('802-11-wireless', 'gsm') and f[2] == 'activated':
+            return f[0]		# (the one routed by comes first)
+    return None
+
+
+def zone_of_address(fresh):
+    net = network()
+    if not net:
+        return None
+    try:
+        last = json.loads(CACHE.read_text())
+        if not fresh and last['net'] == net and 0 <= time.clock_gettime(time.CLOCK_BOOTTIME) - last['at'] < KEEP:
+            return last['zone']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        req = urllib.request.Request(LOOKUP, headers={'User-Agent': 'ztOS'})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            zone = json.loads(r.read(4096)).get('time_zone')
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not zone_ok(zone):
+        return None
+    try:
+        CACHE.parent.mkdir(exist_ok=True)
+        CACHE.write_text(json.dumps({'net': net, 'at': time.clock_gettime(time.CLOCK_BOOTTIME), 'zone': zone}))
+    except OSError:
+        pass
+    return zone
+
+
+def choose(address, sent, now):
+    """the zone to have, or None to leave it as it is"""
+    if not sent:
+        return address
+    if address and agrees(address, sent):
+        return address
+    if zone_ok(now) and not now.startswith('Etc/') and agrees(now, sent):
+        return now		# (already one that fits: not moved about within it)
+    return zone_of_cell(sent) or address
+
+
+def current():
+    try:
+        return os.readlink('/etc/localtime').split('zoneinfo/', 1)[1]
+    except (OSError, IndexError):
+        return 'UTC'
+
+
+def tell():
+    """the clock on screen and the weather, now rather than at their next turn"""
+    for pipe in Path('/run/user').glob('*/ztmetro.ctl'):
+        try:
+            fd = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            os.write(fd, b'clock\n')
+        except OSError:
+            pass
+        os.close(fd)
+    run('pkill', '-USR1', '-x', 'ztweatherd')
+
+
+def main():
+    try:
+        if 'auto=no' in CONFIG.read_text().split():
+            return 0
+    except OSError:
+        pass
+    once = sys.argv[1:] == ['now']
+    for wait in (0,) if once else (0, 10, 30, 60):	# (names and routes come a little after "connected")
+        time.sleep(wait)
+        address, sent = zone_of_address(once), cell()
+        zone = choose(address, sent, current())
+        if zone:
+            break
+    if not zone:
+        print('no time zone found')
+        return 1 if once else 0
+    if zone != current():
+        subprocess.run(['timedatectl', 'set-timezone', zone], check=True, timeout=30)
+        tell()
+    print('%s (address: %s, cell network: %s)' % (zone, address or 'none', 'UTC%+d min' % sent[1] if sent else 'none'))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

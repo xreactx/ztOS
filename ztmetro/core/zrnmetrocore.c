@@ -946,7 +946,11 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t time) 
 	}
 	double p = press_amount();
 	bool tilting = p != zmc.press_to;
-	if (zmc.picker_until && (int32_t)(zmc.picker_until - now_ms()) > 0 && !zmc.anim_active) {
+	if (zmc.picker_moving && !zmc.anim_active) {
+		/* (until it has been drawn at rest, however long a drawing takes: with
+		 * a time limit of 100 ms a list of 103 cities, slower than that to
+		 * draw, stopped just short of open, where its options take no tap) */
+		zmc.picker_moving = false;
 		zmc.cache_stale = true;	/* a list picker is opening or closing: draw the page again */
 		zmc.dirty = true;
 	}
@@ -5162,7 +5166,7 @@ double zmc_picker(cairo_t *cr, double y, const char *caption, const char *const 
 	/* (by the clock, not by p: the first frame is still all shut, or all open,
 	 * and one that asked for no other stayed so until something else drew) */
 	if (zmc.configured && moving == action && now - since < (opening ? PICKER_OPEN_MS : PICKER_CLOSE_MS)) {
-		zmc.picker_until = now + 100;
+		zmc.picker_moving = true;
 	}
 	cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
 	zmc_text(cr, caption, FONT_REGULAR, 15, x, y, w);

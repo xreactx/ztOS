@@ -1,0 +1,9 @@
+#!/bin/sh
+# Wi-Fi or mobile data has connected: find the time zone (ztos-auto-timezone).
+# Not waited for, so the connection is not held up.
+[ "$2" = up ] || exit 0
+type=$(nmcli -g connection.type connection show uuid "$CONNECTION_UUID" 2>/dev/null)
+case "$type" in
+802-11-wireless|gsm) exec systemctl start --no-block ztos-auto-timezone.service ;;
+esac
+exit 0

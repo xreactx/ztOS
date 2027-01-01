@@ -104,7 +104,7 @@ enum action {
 	ACT_APP_SELECT = 600, ACT_APP_BACKGROUND, ACT_APP_BATCH, ACT_CORNER_APP, ACT_CORNER_START,
 	ACT_FIND_TOGGLE, ACT_FIND_WORD, ACT_FIND_SAVE, ACT_STORAGE_CLEAN,
 	ACT_DATE_AUTO = 500, ACT_DATE_FIELD, ACT_DATE_REGION, ACT_DATE_SAVE, ACT_DATE_SYNC, ACT_DATE_LANG,
-	ACT_TZ_AREA, ACT_TZ_CITY, ACT_TEMP_UNIT,
+	ACT_TZ_AREA, ACT_TZ_CITY, ACT_TZ_AUTO, ACT_TEMP_UNIT,
 	ACT_NONE = 0,
 	ACT_OPEN_PAGE,
 	ACT_BACK,
@@ -3447,6 +3447,7 @@ static bool date_synced;
 static char date_region[96] = "C.UTF-8", date_note[384];
 static int date_focus = -1, date_selected = 10;
 static bool date_auto = true;
+static bool tz_auto = true;	/* the zone found when Wi-Fi or mobile data connects (ztos-auto-timezone) */
 static FILE *date_pipe;
 static char date_result[4096];
 static size_t date_result_len;
@@ -3630,6 +3631,7 @@ static void date_ready(int fd, void *data) {
         }
         else if (!strcmp(line, "Date")) snprintf(date_fields[0], sizeof(date_fields[0]), "%s", eq);
         else if (!strcmp(line, "Time")) snprintf(date_fields[1], sizeof(date_fields[1]), "%s", eq);
+        else if (!strcmp(line, "ZoneAuto")) tz_auto = !strcmp(eq, "yes");
         else if (!strcmp(line, "NTP")) date_auto = !strcmp(eq, "yes");
         else if (!strcmp(line, "NTPSynchronized")) date_synced = !strcmp(eq, "yes");
         else if (!strcmp(line, "Servers")) snprintf(date_fields[3], sizeof(date_fields[3]), "%s", eq);
@@ -3669,8 +3671,8 @@ static void date_job(int operation) {
         else if (operation == 2)
             snprintf(command, sizeof(command), "ztos-auth /usr/local/libexec/ztos-date-region sync %s 2>&1", servers);
         else
-            snprintf(command, sizeof(command), "ztos-auth /usr/local/libexec/ztos-date-region apply %s %s %s %s %s %s 2>&1",
-                zone, region, date_auto ? "yes" : "no", date, clock, servers);
+            snprintf(command, sizeof(command), "ztos-auth /usr/local/libexec/ztos-date-region apply %s %s %s %s %s %s %s 2>&1",
+                zone, region, date_auto ? "yes" : "no", date, clock, servers, tz_auto ? "yes" : "no");
         snprintf(date_note, sizeof(date_note), "Saving...");
     } else {
         snprintf(command, sizeof(command), "/usr/local/libexec/ztos-date-region status 2>&1");
@@ -3691,10 +3693,18 @@ static double draw_date(cairo_t *cr) {
         y = zmc_textbox(cr, y, "Date (YYYY-MM-DD)", date_fields[0], date_focus == 0, ACT_DATE_FIELD, 0);
         y = zmc_textbox(cr, y, "Time (HH:MM)", date_fields[1], date_focus == 1, ACT_DATE_FIELD, 1);
     }
-    if (tz_area < 0 && date_fields[2][0]) tz_from_zone(date_fields[2]);
-    y = picker(cr, y, "Time zone: region", TZ_AREAS, N_TZ_AREAS, tz_area, ACT_TZ_AREA);
-    if (tz_area >= 0 && tz_n > 0) {
-        y = picker(cr, y, "Time zone: city", tz_names, tz_n, tz_city, ACT_TZ_CITY);
+    y = zmc_switch(cr, y, "Set time zone automatically", tz_auto, ACT_TZ_AUTO);
+    if (tz_auto) {
+        char now[256];
+        snprintf(now, sizeof(now), "%s", date_fields[2][0] ? date_fields[2] : "Not known yet");
+        for (char *c = now; *c; c++) if (*c == '_') *c = ' ';
+        y = zmc_entry(cr, y, "time zone", now, ACT_NONE, 0);
+    } else {
+        if (tz_area < 0 && date_fields[2][0]) tz_from_zone(date_fields[2]);
+        y = picker(cr, y, "Time zone: region", TZ_AREAS, N_TZ_AREAS, tz_area, ACT_TZ_AREA);
+        if (tz_area >= 0 && tz_n > 0) {
+            y = picker(cr, y, "Time zone: city", tz_names, tz_n, tz_city, ACT_TZ_CITY);
+        }
     }
     y = picker(cr, y, "Display language", LANG_NAMES, 11, date_lang, ACT_DATE_LANG);
     y = picker(cr, y, "Regional formats", DATE_REGIONS, 11, date_selected, ACT_DATE_REGION);
@@ -4634,6 +4644,12 @@ static void activate(int action, int arg) {
             snprintf(date_region, sizeof(date_region), "%s", DATE_LOCALES[arg]);
             static const char *const pools[] = { "us", "uk", "lk", "lk", "in", "de", "fr", "jp", "au", "cn", "" };
             snprintf(date_fields[3], sizeof(date_fields[3]), "%s%spool.ntp.org", pools[arg], pools[arg][0] ? "." : "");
+        }
+        break;
+    case ACT_TZ_AUTO:
+        if (!date_pipe) {
+            tz_auto = !tz_auto;
+            snprintf(date_note, sizeof(date_note), "%s", tz_auto ? "Tap save to find the time zone" : "Choose a region and a city, then tap save");
         }
         break;
     case ACT_TZ_AREA:
