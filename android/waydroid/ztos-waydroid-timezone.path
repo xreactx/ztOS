@@ -1,0 +1,12 @@
+[Unit]
+Description=Give Android the phone's time zone when it changes
+
+# /etc, not /etc/localtime: a changed time zone is another link put in its
+# place, and systemd watches the file the old one leads to. Anything else that
+# changes in /etc costs one look: ztos-waydroid-recover gives Android only what
+# is new. A frozen Android is given it when it is next thawed.
+[Path]
+PathChanged=/etc
+
+[Install]
+WantedBy=multi-user.target

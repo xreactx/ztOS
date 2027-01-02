@@ -1,0 +1,7 @@
+[Unit]
+Description=Give Android the phone's time zone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ztos-waydroid-recover settings
+Nice=10

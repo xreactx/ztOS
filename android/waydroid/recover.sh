@@ -32,12 +32,15 @@ android_sh() {
 #   Android 13: IInputManager's setCurrentKeyboardLayoutForInputDevice is
 #   transaction 18 there (17 reads it), InputDeviceIdentifier written as
 #   descriptor, vendor, product.
+# - Android's time zone is the phone's (/etc/localtime): it has no SIM or
+#   location service to find one by, and stayed on GMT. Its own search is off.
 # What was given is kept by Android across boots; it is given again when the
-# ringer changes or Android has started again since (its init's pid is in the
-# stamp). A frozen Android is left as it is: thaw() calls this again.
+# ringer or the time zone changes (ztos-waydroid-timezone.path), or Android has
+# started again since (its init's pid is in the stamp). A frozen Android is left
+# as it is: thaw() calls this again.
 settings() {
     [[ $(lxc-info "${lxc_args[@]}" -sH 2>/dev/null) == RUNNING ]] || return 0
-    local stamp=/run/ztos-waydroid-settings percent ring want
+    local stamp=/run/ztos-waydroid-settings percent ring want zone
     exec 9>"$stamp.lock"
     flock -w 15 9 || return 0
     percent=$(sed -n 's/^[[:space:]]*ring_volume[[:space:]]*=[[:space:]]*\([0-9]\{1,3\}\)[[:space:]]*$/\1/p' \
@@ -47,7 +50,13 @@ settings() {
     (( percent <= 100 )) || percent=100
     ring=$(( (percent * 7 + 50) / 100 ))
     (( percent == 0 || ring > 0 )) || ring=1
-    want="$(lxc-info "${lxc_args[@]}" -pH 2>/dev/null) $ring"
+    zone=$(readlink /etc/localtime) || true
+    case $zone in
+        */zoneinfo/*) zone=${zone#*/zoneinfo/} ;;
+        *) zone=UTC ;;	# (no such file: systemd's own default)
+    esac
+    [[ $zone =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || zone=UTC
+    want="$(lxc-info "${lxc_args[@]}" -pH 2>/dev/null) $ring $zone"
     if [[ $(cat "$stamp" 2>/dev/null) != "$want" ]] &&
        [[ $(android_sh '
             [ "$(getprop sys.boot_completed)" = 1 ] || exit
@@ -59,6 +68,8 @@ settings() {
             # media at its top: the ztOS volume (keys, slider) is the one the user
             # sees and sets; at the Android default 5 of 15 an app played at a third
             cmd media_session volume --stream 3 --set 15 || exit
+            settings put global auto_time_zone 0
+            [ "$(getprop persist.sys.timezone)" = "$2" ] || cmd alarm set-timezone "$2" >/dev/null
             settings put system sound_effects_enabled 0
             settings put system lockscreen_sounds_enabled 0
             settings put system dtmf_tone 0
@@ -77,7 +88,7 @@ settings() {
                     esac
                 fi
             fi
-            echo zrn-settings=ok' sh "$ring" 2>/dev/null) == *zrn-settings=ok* ]]; then
+            echo zrn-settings=ok' sh "$ring" "$zone" 2>/dev/null) == *zrn-settings=ok* ]]; then
         printf '%s\n' "$want" > "$stamp"
     fi
     exec 9>&-

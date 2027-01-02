@@ -120,6 +120,9 @@ with working policy routing is installed, Android netd keeps route ownership.
 It never flushes the host firewall or alters the host default route. This deployment
 uses the existing 192.168.240.0/24 subnet and nftables firewall configuration.
 
+Android's time zone is the phone's: `ztos-waydroid-recover settings` gives it, at
+each start and thaw and, through `ztos-waydroid-timezone.path`, when it changes.
+
 After Android boot, the service sets `restricted_networking_mode=0`, sets the
 Android screen timeout to 15000 ms and reconciles configured persistent runtime
 properties. This matters because old properties in retained Android data override

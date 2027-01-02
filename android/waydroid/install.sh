@@ -72,6 +72,8 @@ install -Dm755 "$here/launch.sh" /usr/local/bin/ztos-waydroid-launch
 install -Dm755 "$here/power.sh" /usr/local/bin/ztos-waydroid-power
 install -Dm755 "$here/ztos-waydroid-boot" /usr/local/libexec/ztos-waydroid-boot
 install -Dm644 "$here/ztos-waydroid-network.service" /etc/systemd/system/ztos-waydroid-network.service
+install -Dm644 "$here/ztos-waydroid-timezone.path" /etc/systemd/system/ztos-waydroid-timezone.path
+install -Dm644 "$here/ztos-waydroid-timezone.service" /etc/systemd/system/ztos-waydroid-timezone.service
 install -Dm644 "$here/ztos-waydroid-session.service" /etc/systemd/user/ztos-waydroid-session.service
 install -Dm644 "$here/ztos-waydroid-boot.service" /etc/systemd/user/ztos-waydroid-boot.service
 install -Dm644 "$here/ztos-android-sync.path" /etc/systemd/user/ztos-android-sync.path
@@ -91,7 +93,7 @@ visudo -cf "$sudoers"
 install -m440 "$sudoers" /etc/sudoers.d/ztos-waydroid
 waydroid upgrade -o
 systemctl daemon-reload
-systemctl enable --now waydroid-container.service ztos-waydroid-network.service
+systemctl enable --now waydroid-container.service ztos-waydroid-network.service ztos-waydroid-timezone.path
 systemctl restart ztos-waydroid-network.service
 systemctl --global enable ztos-waydroid-audio-reconnect.service
 systemctl --global enable ztos-waydroid-boot.service
